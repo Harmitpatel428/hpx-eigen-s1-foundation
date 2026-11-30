@@ -1025,6 +1025,14 @@ enum DocDocumentStatus {
   MANAGER_APPROVED
 }
 
+// Phase 1d — Process-owned annotation on a requirement, orthogonal to the Documentation-owned
+// DocDocumentStatus (which the Process side never reads or writes).
+enum ProcessRequirementStatus {
+  PENDING_EXTERNAL
+  BLOCKED
+  RECEIVED_BY_PROCESS
+}
+
 enum DocCaseStatus {
   // INCOMING — handed off from Sales, awaiting Documentation acceptance.
   INCOMING
@@ -1439,6 +1447,7 @@ model DocCaseDocument {
   expiryTrackingEnabled Boolean           @default(false)
   expiryDate            DateTime?
   status                DocDocumentStatus @default(PENDING_COLLECTION)
+  processRequirementStatus ProcessRequirementStatus? // Phase 1d — Process annotation; never touches `status`
   receivedAt            DateTime?
   verifiedAt            DateTime?
   verifiedBy            String?           @db.Uuid

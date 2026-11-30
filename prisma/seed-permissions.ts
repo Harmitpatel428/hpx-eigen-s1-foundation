@@ -129,6 +129,8 @@ const PERMISSIONS = [
   { slug: 'process:assignable',    module: 'Process', description: 'Marker: eligible to be assigned Process cases (the Process assignee pool).' },
   // Process department Phase 1b — write a case's Process activity feed (follow-ups / notes).
   { slug: 'process:activity:write', module: 'Process', description: 'Create, edit, and complete Process activities on a case.' },
+  // Process department Phase 1d — annotate a requirement with a Process status (never touches DocDocumentStatus).
+  { slug: 'process:requirement:annotate', module: 'Process', description: 'Set a Process status (Pending External / Blocked / Received) on a case requirement.' },
   // Case Operations Engine (Phase 1 (A) — new)
   { slug: 'case-engine:manage',      module: 'Case Engine', description: 'Enable or disable the Case Operations Engine for the tenant' },
   { slug: 'case-field:view',         module: 'Case Engine', description: 'View custom case field definitions' },
@@ -183,6 +185,7 @@ const PRESET_ROLES: Record<string, string[]> = {
     'case-timeline:view', 'case-timeline:manage', 'case-type:view',
     'case-stage:start', 'case-stage:complete', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume',
     'case-stage:override', 'sla:unlock',
+    'process:requirement:annotate', // Phase 1d
   ],
   'Process Executive': [
     'process:view', 'process:accept', 'process:return',
@@ -191,6 +194,7 @@ const PRESET_ROLES: Record<string, string[]> = {
     // Phase 1c — stage execution only (no manage / unlock / override).
     'case-timeline:view', 'case-type:view',
     'case-stage:start', 'case-stage:complete', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume',
+    'process:requirement:annotate', // Phase 1d
   ],
   // Documentation department — the role that can assign Documentation-department leads
   // (mirrors Sales Manager's assign capability, scoped to Documentation). Least privilege.

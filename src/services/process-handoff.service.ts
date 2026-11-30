@@ -7,6 +7,7 @@ import {
   NotificationType,
   UserStatus,
   CaseTypeStatus,
+  ProcessRequirementStatus,
   Prisma,
 } from '@prisma/client';
 import { AuditService } from './audit.service';
@@ -419,6 +420,34 @@ export class ProcessHandoffService {
     if (type.status !== CaseTypeStatus.ACTIVE) throw new BusinessRuleViolationError('The selected case type is not ACTIVE.');
     await this.prisma.docCase.update({ where: { id: caseId }, data: { caseTypeId } });
     return new CaseTimelineService(this.prisma).createTimeline({ tenantId: ctx.tenantId, userId: ctx.userId }, caseId);
+  }
+
+  /**
+   * Phase 1d — set a Process status on a requirement. Writes ONLY processRequirementStatus (the
+   * Documentation-owned DocDocumentStatus and progress counters are never touched). Visibility-scoped
+   * to the parent case (404 if invisible); null clears the annotation.
+   */
+  async annotateRequirement(
+    ctx: TenantContext, caseId: string, reqId: string,
+    status: ProcessRequirementStatus | null, restrictToUserId?: string,
+  ) {
+    const c = await this.prisma.docCase.findFirst({
+      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
+      select: { id: true },
+    });
+    if (!c) throw new ResourceNotFoundError();
+    const req = await this.prisma.docCaseDocument.findFirst({
+      where: { id: reqId, caseId, tenantId: ctx.tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!req) throw new ResourceNotFoundError();
+    const updated = await this.prisma.docCaseDocument.update({ where: { id: reqId }, data: { processRequirementStatus: status } });
+    await this.audit.log({
+      tenantId: ctx.tenantId, actorUserId: ctx.userId,
+      eventType: 'PROCESS_REQUIREMENT_ANNOTATED', entityType: 'DocCaseDocument', entityId: reqId,
+      operation: 'UPDATE', payload: { caseId, processRequirementStatus: status },
+    });
+    return updated;
   }
 
   /**

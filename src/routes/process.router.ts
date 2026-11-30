@@ -155,6 +155,21 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
+  /** PATCH /api/v1/process/cases/:caseId/requirements/:reqId — set a Process status on a requirement
+   *  (Phase 1d). Writes ONLY processRequirementStatus; visibility-scoped (404 if case invisible). */
+  router.patch('/cases/:caseId/requirements/:reqId', authMiddleware, permissionMiddleware('process:requirement:annotate'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.caseId) || !UUID_RE.test(req.params.reqId)) throw new ValidationError('Invalid id.');
+        const { processRequirementStatus } = req.body as { processRequirementStatus?: string | null };
+        const VALID = ['PENDING_EXTERNAL', 'BLOCKED', 'RECEIVED_BY_PROCESS'];
+        if (processRequirementStatus != null && !VALID.includes(processRequirementStatus)) throw new ValidationError('Invalid processRequirementStatus.');
+        const data = await svc.annotateRequirement({ tenantId, userId }, req.params.caseId, req.params.reqId, (processRequirementStatus ?? null) as 'PENDING_EXTERNAL' | 'BLOCKED' | 'RECEIVED_BY_PROCESS' | null, restrictTo(req));
+        res.json({ success: true, data });
+      } catch (err) { next(err); }
+    });
+
   /** POST /api/v1/process/cases/:id/accept — Process takes ownership. */
   router.post('/cases/:id/accept', authMiddleware, permissionMiddleware('process:accept'),
     async (req: Request, res: Response, next: NextFunction) => {
