@@ -417,7 +417,7 @@ export class ProcessHandoffService {
       await this.notifications.createMany(recipients.map((recipientUserId) => ({
         tenantId: ctx.tenantId,
         recipientUserId,
-        type: NotificationType.SYSTEM_ANNOUNCEMENT,
+        type: NotificationType.PROCESS_CASE_RETURNED,
         title: `Case ${caseRow.caseNumber ?? ''}`.trim() + ` ${titleSuffix}`,
         message,
         actionUrl: '/process',

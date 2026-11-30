@@ -1,0 +1,128 @@
+import { PrismaClient, ProcessActivityType, ProcessActivityState, Prisma } from '@prisma/client';
+import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
+import { processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import type { TenantContext } from './documentation.service';
+
+/**
+ * Per-case Process activity feed. Physically separate table from DocActivity, so Process
+ * rows never appear on Documentation surfaces and vice-versa. Every operation checks that
+ * the parent case is visible to the caller (processAssignedTo = self unless view-all) — an
+ * out-of-scope or other-tenant case reads as not-found (404).
+ */
+export class ProcessActivitiesService {
+  constructor(private readonly prisma: PrismaClient) {}
+
+  /** The parent case, restricted to the caller's Process visibility. Throws 404 if invisible. */
+  private async assertCaseVisible(ctx: TenantContext, caseId: string, restrictToUserId?: string) {
+    const c = await this.prisma.docCase.findFirst({
+      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
+      select: { id: true },
+    });
+    if (!c) throw new ResourceNotFoundError();
+  }
+
+  /** The activity by id, only if its case is visible to the caller. Throws 404 otherwise. */
+  private async loadVisible(ctx: TenantContext, id: string, restrictToUserId?: string) {
+    const a = await this.prisma.processActivity.findFirst({
+      where: {
+        id, tenantId: ctx.tenantId, deletedAt: null,
+        case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
+      },
+    });
+    if (!a) throw new ResourceNotFoundError();
+    return a;
+  }
+
+  /** ProcessActivity has no actor relation — resolve display names with a manual map. */
+  private async withActors<T extends { actorUserId: string | null }>(ctx: TenantContext, rows: T[]) {
+    const ids = [...new Set(rows.map((r) => r.actorUserId).filter((x): x is string => !!x))];
+    const users = ids.length
+      ? await this.prisma.user.findMany({ where: { id: { in: ids }, tenantId: ctx.tenantId }, select: { id: true, firstName: true, lastName: true } })
+      : [];
+    const byId = new Map(users.map((u) => [u.id, u]));
+    return rows.map((r) => ({ ...r, actor: r.actorUserId ? byId.get(r.actorUserId) ?? null : null }));
+  }
+
+  /** All (non-deleted) activities on one visible case, pending first (by schedule), then the log. */
+  async listForCase(ctx: TenantContext, caseId: string, restrictToUserId?: string) {
+    await this.assertCaseVisible(ctx, caseId, restrictToUserId);
+    const rows = await this.prisma.processActivity.findMany({
+      where: { tenantId: ctx.tenantId, caseId, deletedAt: null },
+      orderBy: [{ state: 'asc' }, { scheduledAt: 'asc' }, { createdAt: 'desc' }],
+      take: 200,
+    });
+    return this.withActors(ctx, rows);
+  }
+
+  /** Create an activity on a visible case. scheduledAt => PENDING (a follow-up); else COMPLETED (a log entry). */
+  async create(
+    ctx: TenantContext, caseId: string, restrictToUserId: string | undefined,
+    input: { type: string; subject: string; scheduledAt?: string; metadata?: Record<string, unknown> },
+  ) {
+    if (!Object.values(ProcessActivityType).includes(input.type as ProcessActivityType)) throw new ValidationError('Invalid activity type.');
+    const subject = (input.subject ?? '').trim();
+    if (!subject) throw new ValidationError('Subject is required.');
+    let scheduledAt: Date | null = null;
+    if (input.scheduledAt) {
+      scheduledAt = new Date(input.scheduledAt);
+      if (Number.isNaN(scheduledAt.getTime())) throw new ValidationError('scheduledAt is not a valid date.');
+    }
+    await this.assertCaseVisible(ctx, caseId, restrictToUserId);
+    return this.prisma.processActivity.create({
+      data: {
+        tenantId: ctx.tenantId,
+        caseId,
+        actorUserId: ctx.userId,
+        type: input.type as ProcessActivityType,
+        subject,
+        state: scheduledAt ? ProcessActivityState.PENDING : ProcessActivityState.COMPLETED,
+        scheduledAt,
+        completedAt: scheduledAt ? null : new Date(),
+        metadata: (input.metadata ?? {}) as Prisma.InputJsonValue,
+      },
+    });
+  }
+
+  /** Edit a PENDING activity in place (reschedule / notes). Notes live on metadata.notes. */
+  async update(ctx: TenantContext, id: string, restrictToUserId: string | undefined, patch: { scheduledAt?: string; notes?: string }) {
+    const a = await this.loadVisible(ctx, id, restrictToUserId);
+    if (a.state !== ProcessActivityState.PENDING) throw new ValidationError('Only pending activities can be edited.');
+    const data: Prisma.ProcessActivityUpdateInput = {};
+    if (patch.scheduledAt !== undefined) {
+      const d = new Date(patch.scheduledAt);
+      if (Number.isNaN(d.getTime())) throw new ValidationError('scheduledAt is not a valid date.');
+      data.scheduledAt = d;
+    }
+    if (patch.notes !== undefined) {
+      data.metadata = { ...(a.metadata as Record<string, unknown>), notes: patch.notes.trim() || undefined } as Prisma.InputJsonValue;
+    }
+    return this.prisma.processActivity.update({ where: { id: a.id }, data });
+  }
+
+  /** Complete a visible activity; optionally spawn a follow-up PENDING activity. */
+  async complete(ctx: TenantContext, id: string, restrictToUserId: string | undefined, opts: { nextFollowUp?: string; note?: string }) {
+    const a = await this.loadVisible(ctx, id, restrictToUserId);
+    return this.prisma.$transaction(async (tx) => {
+      const completed = await tx.processActivity.update({
+        where: { id: a.id },
+        data: {
+          state: ProcessActivityState.COMPLETED,
+          completedAt: new Date(),
+          ...(opts.note ? { metadata: { ...(a.metadata as Record<string, unknown>), completionNote: opts.note.trim() } as Prisma.InputJsonValue } : {}),
+        },
+      });
+      if (opts.nextFollowUp) {
+        const d = new Date(opts.nextFollowUp);
+        if (Number.isNaN(d.getTime())) throw new ValidationError('nextFollowUp is not a valid date.');
+        await tx.processActivity.create({
+          data: {
+            tenantId: ctx.tenantId, caseId: a.caseId, actorUserId: ctx.userId,
+            type: ProcessActivityType.FOLLOW_UP, subject: a.subject,
+            state: ProcessActivityState.PENDING, scheduledAt: d,
+          },
+        });
+      }
+      return completed;
+    });
+  }
+}

@@ -127,6 +127,8 @@ const PERMISSIONS = [
   { slug: 'process:assign',        module: 'Process', description: 'Assign a Process case to a Process Executive (writes processAssignedTo)' },
   // Process department Phase 1a — marker for the assignee pool (mirrors lead:receive:documentation).
   { slug: 'process:assignable',    module: 'Process', description: 'Marker: eligible to be assigned Process cases (the Process assignee pool).' },
+  // Process department Phase 1b — write a case's Process activity feed (follow-ups / notes).
+  { slug: 'process:activity:write', module: 'Process', description: 'Create, edit, and complete Process activities on a case.' },
   // Case Operations Engine (Phase 1 (A) — new)
   { slug: 'case-engine:manage',      module: 'Case Engine', description: 'Enable or disable the Case Operations Engine for the tenant' },
   { slug: 'case-field:view',         module: 'Case Engine', description: 'View custom case field definitions' },
@@ -175,10 +177,12 @@ const PRESET_ROLES: Record<string, string[]> = {
     'process:case:view-all', 'process:assign',
     'user:view', // read the tenant user list to populate the assignee picker (mirrors Sales Manager)
     'process:assignable', // Phase 1a: a Manager is itself an assignable Process-case owner
+    'process:activity:write', // Phase 1b
   ],
   'Process Executive': [
     'process:view', 'process:accept', 'process:return',
     'process:assignable', // Phase 1a: Executives are the primary assignee pool
+    'process:activity:write', // Phase 1b
   ],
   // Documentation department — the role that can assign Documentation-department leads
   // (mirrors Sales Manager's assign capability, scoped to Documentation). Least privilege.

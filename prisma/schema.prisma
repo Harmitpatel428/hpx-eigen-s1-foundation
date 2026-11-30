@@ -143,6 +143,8 @@ enum NotificationType {
   MANDATE_UPLOAD_RECEIVED
   CASE_STAGE_AT_RISK
   CASE_STAGE_OVERDUE
+  PROCESS_CASE_IN_QUEUE
+  PROCESS_CASE_RETURNED
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1329,6 +1331,7 @@ model DocCase {
   reminders DocReminder[]
   overrides DocManagerOverride[]
   docActivities DocActivity[]
+  processActivities ProcessActivity[]
 
   portalSessions        PortalSession[]
   contactChangeRequests PortalContactChangeRequest[]
@@ -1747,6 +1750,48 @@ model DocActivity {
   completedAt DateTime?
   createdAt   DateTime         @default(now())
   updatedAt   DateTime         @updatedAt
+  deletedAt   DateTime?
+
+  case DocCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, caseId])
+  @@index([tenantId, caseId, createdAt(sort: Desc)])
+  @@index([tenantId, scheduledAt])
+  @@index([caseId, state])
+  @@index([deletedAt])
+}
+
+// ─── ProcessActivity — Process-department case timeline / follow-ups ───────────
+// Field-for-field clone of DocActivity in its OWN table, so Process rows can never
+// bleed onto Documentation surfaces (and vice-versa) — the same physical-separation
+// isolation doctrine DocActivity uses against Sales. Anchored to DocCase.
+enum ProcessActivityType {
+  FOLLOW_UP
+  CALL
+  MEETING
+  NOTE
+  OTHER
+}
+
+enum ProcessActivityState {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
+model ProcessActivity {
+  id          String               @id @default(uuid()) @db.Uuid
+  tenantId    String               @db.Uuid
+  caseId      String               @db.Uuid
+  actorUserId String?              @db.Uuid
+  type        ProcessActivityType
+  state       ProcessActivityState @default(COMPLETED)
+  subject     String
+  metadata    Json                 @default("{}")
+  scheduledAt DateTime?
+  completedAt DateTime?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
   deletedAt   DateTime?
 
   case DocCase @relation(fields: [caseId], references: [id], onDelete: Cascade)

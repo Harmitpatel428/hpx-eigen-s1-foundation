@@ -1836,7 +1836,7 @@ export class DocumentationService {
         await new NotificationService(this.prisma).createMany(recipients.map((recipientUserId) => ({
           tenantId: ctx.tenantId,
           recipientUserId,
-          type: NotificationType.SYSTEM_ANNOUNCEMENT,
+          type: NotificationType.PROCESS_CASE_IN_QUEUE,
           title: `Case ${result?.caseNumber ?? ''}`.trim() + ' entered the Process queue',
           message: 'A case is pending Process review.',
           actionUrl: '/process',

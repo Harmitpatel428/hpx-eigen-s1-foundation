@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, ProcessReturnReason } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
+import { ProcessActivitiesService } from '../services/process-activities.service';
 import { ValidationError } from '../types/exceptions';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -19,6 +20,7 @@ function restrictTo(req: Request): string | undefined {
 export function createProcessRouter(prisma: PrismaClient): Router {
   const router = Router();
   const svc = new ProcessHandoffService(prisma);
+  const activities = new ProcessActivitiesService(prisma);
 
   /**
    * GET /api/v1/process/cases — Process case queue (the three Process statuses).
@@ -86,6 +88,51 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         res.json({ success: true, data: await svc.listAssignees({ tenantId, userId }) });
+      } catch (err) { next(err); }
+    });
+
+  // ─── Per-case Process activity feed (Phase 1b) ───────────────────────────────
+  /** GET /api/v1/process/cases/:caseId/activities — the case's Process activity feed. */
+  router.get('/cases/:caseId/activities', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.caseId)) throw new ValidationError('Invalid case id.');
+        res.json({ success: true, data: await activities.listForCase({ tenantId, userId }, req.params.caseId, restrictTo(req)) });
+      } catch (err) { next(err); }
+    });
+
+  /** POST /api/v1/process/cases/:caseId/activities — add an activity to the case. */
+  router.post('/cases/:caseId/activities', authMiddleware, permissionMiddleware('process:activity:write'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.caseId)) throw new ValidationError('Invalid case id.');
+        const { type, subject, scheduledAt, metadata } = req.body as { type?: string; subject?: string; scheduledAt?: string; metadata?: Record<string, unknown> };
+        const created = await activities.create({ tenantId, userId }, req.params.caseId, restrictTo(req), { type: type ?? '', subject: subject ?? '', scheduledAt, metadata });
+        res.status(201).json({ success: true, data: created });
+      } catch (err) { next(err); }
+    });
+
+  /** PATCH /api/v1/process/activities/:id — reschedule / note a pending activity. */
+  router.patch('/activities/:id', authMiddleware, permissionMiddleware('process:activity:write'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid activity id.');
+        const { scheduledAt, notes } = req.body as { scheduledAt?: string; notes?: string };
+        res.json({ success: true, data: await activities.update({ tenantId, userId }, req.params.id, restrictTo(req), { scheduledAt, notes }) });
+      } catch (err) { next(err); }
+    });
+
+  /** PATCH /api/v1/process/activities/:id/complete — complete, optionally spawning a follow-up. */
+  router.patch('/activities/:id/complete', authMiddleware, permissionMiddleware('process:activity:write'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid activity id.');
+        const { nextFollowUp, note } = req.body as { nextFollowUp?: string; note?: string };
+        res.json({ success: true, data: await activities.complete({ tenantId, userId }, req.params.id, restrictTo(req), { nextFollowUp, note }) });
       } catch (err) { next(err); }
     });
 
