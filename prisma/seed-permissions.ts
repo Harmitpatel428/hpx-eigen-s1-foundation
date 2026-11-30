@@ -125,6 +125,8 @@ const PERMISSIONS = [
   // Process department Phase 0 (seeded via migration <TS>_process_rbac_phase0)
   { slug: 'process:case:view-all', module: 'Process', description: 'View the full Process case queue; without it a process:view user sees only cases where processAssignedTo = self' },
   { slug: 'process:assign',        module: 'Process', description: 'Assign a Process case to a Process Executive (writes processAssignedTo)' },
+  // Process department Phase 1a — marker for the assignee pool (mirrors lead:receive:documentation).
+  { slug: 'process:assignable',    module: 'Process', description: 'Marker: eligible to be assigned Process cases (the Process assignee pool).' },
   // Case Operations Engine (Phase 1 (A) — new)
   { slug: 'case-engine:manage',      module: 'Case Engine', description: 'Enable or disable the Case Operations Engine for the tenant' },
   { slug: 'case-field:view',         module: 'Case Engine', description: 'View custom case field definitions' },
@@ -172,9 +174,11 @@ const PRESET_ROLES: Record<string, string[]> = {
     'process:view', 'process:accept', 'process:return',
     'process:case:view-all', 'process:assign',
     'user:view', // read the tenant user list to populate the assignee picker (mirrors Sales Manager)
+    'process:assignable', // Phase 1a: a Manager is itself an assignable Process-case owner
   ],
   'Process Executive': [
     'process:view', 'process:accept', 'process:return',
+    'process:assignable', // Phase 1a: Executives are the primary assignee pool
   ],
   // Documentation department — the role that can assign Documentation-department leads
   // (mirrors Sales Manager's assign capability, scoped to Documentation). Least privilege.

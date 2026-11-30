@@ -4,9 +4,12 @@ import {
   DocEventType,
   ProcessHandoffState,
   ProcessReturnReason,
+  NotificationType,
+  UserStatus,
   Prisma,
 } from '@prisma/client';
 import { AuditService } from './audit.service';
+import { NotificationService } from './notification.service';
 import {
   ValidationError,
   ResourceNotFoundError,
@@ -15,6 +18,7 @@ import {
 } from '../types/exceptions';
 import { canTransition, checkReturnReason, precondition } from '../domain/process-handoff';
 import { processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import type { TenantContext } from './documentation.service';
 
 /** The three Process-relevant case statuses the Process queue surfaces. */
@@ -38,6 +42,15 @@ const TERMINAL_STATUSES: DocCaseStatus[] = [
  */
 export type ProcessBucket = 'incoming' | 'processing' | 'returned' | 'overdue';
 
+/** FE-facing assignee shape (matches the frontend DocCase.assignedUser; never leaks full email). */
+type AssigneeUser = { id: string; firstName: string | null; lastName: string | null; emailHandle: string | null };
+function assigneeShape(
+  u?: { id: string; firstName: string | null; lastName: string | null; email: string } | null,
+): AssigneeUser | null {
+  if (!u) return null;
+  return { id: u.id, firstName: u.firstName, lastName: u.lastName, emailHandle: u.email ? u.email.split('@')[0] : null };
+}
+
 /**
  * Process-side of the Documentation → Process handover (Option B).
  * Mirrors handoff.service.ts (the Sales→Doc inbound side). Pure state rules live
@@ -47,9 +60,11 @@ export type ProcessBucket = 'incoming' | 'processing' | 'returned' | 'overdue';
  */
 export class ProcessHandoffService {
   private readonly audit: AuditService;
+  private readonly notifications: NotificationService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.audit = new AuditService(prisma);
+    this.notifications = new NotificationService(prisma);
   }
 
   /** Process accepts a pending case → Process-owned (TRANSFERRED_TO_PROCESS). */
@@ -98,7 +113,7 @@ export class ProcessHandoffService {
     const reasonCheck = checkReturnReason(reasonCode, note);
     if (!reasonCheck.allowed) throw new ValidationError(reasonCheck.reason!);
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const docCase = await this.load(tx, ctx, caseId);
 
       const check = canTransition('RETURN', docCase.status, docCase.processHandoffState);
@@ -132,6 +147,33 @@ export class ProcessHandoffService {
         operation: 'UPDATE', payload: { caseNumber: docCase.caseNumber, reasonCode, processReturnCount: docCase.processReturnCount + 1 },
       });
       return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
+    });
+
+    // Post-commit, best-effort: notify the Process side a case was returned to Documentation.
+    await this.notifyProcess(ctx, result, 'returned to Documentation', 'A Process case was returned to Documentation.');
+    return result;
+  }
+
+  /** Active tenant users eligible to be assigned Process cases (hold the `process:assignable` marker). */
+  async listAssignees(ctx: TenantContext) {
+    return this.prisma.user.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        deletedAt: null,
+        status: UserStatus.ACTIVE,
+        userRoles: {
+          some: {
+            role: {
+              tenantId: ctx.tenantId,
+              deletedAt: null,
+              isSystem: false,
+              permissions: { some: { permission: { slug: 'process:assignable' } } },
+            },
+          },
+        },
+      },
+      select: { id: true, firstName: true, lastName: true, email: true },
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }, { id: 'asc' }],
     });
   }
 
@@ -214,25 +256,32 @@ export class ProcessHandoffService {
       this.prisma.docCase.count({ where: { ...countsWhere, dueDate: { lt: new Date() } } }),
     ]);
 
-    // DocCase has no user relation for processHandoffBy — resolve display names with a
-    // manual map (cf. the Lead ownerMap pattern). Falls back to null (FE shows the id).
-    const byIds = [...new Set(cases.map((c) => c.processHandoffBy).filter((x): x is string => !!x))];
-    const users = byIds.length
+    // DocCase has no user relation for processHandoffBy / processAssignedTo — resolve both from
+    // ONE tenant-scoped lookup (cf. the Lead ownerMap pattern). processHandoffByName is a display
+    // string; assignedUser matches the FE shape so the "Assigned" column/field renders a name.
+    const userIds = [...new Set(
+      cases.flatMap((c) => [c.processHandoffBy, c.processAssignedTo]).filter((x): x is string => !!x),
+    )];
+    const users = userIds.length
       ? await this.prisma.user.findMany({
-          where: { id: { in: byIds }, tenantId: ctx.tenantId },
+          where: { id: { in: userIds }, tenantId: ctx.tenantId },
           select: { id: true, firstName: true, lastName: true, email: true },
         })
       : [];
     const nameOf = (u: { firstName: string | null; lastName: string | null; email: string }) =>
       [u.firstName, u.lastName].filter(Boolean).join(' ') || u.email;
-    const nameById = new Map(users.map((u) => [u.id, nameOf(u)]));
+    const userById = new Map(users.map((u) => [u.id, u]));
     const n = (s: DocCaseStatus) => grouped.find((g) => g.status === s)?._count._all ?? 0;
 
     return {
-      cases: cases.map((c) => ({
-        ...c,
-        processHandoffByName: c.processHandoffBy ? nameById.get(c.processHandoffBy) ?? null : null,
-      })),
+      cases: cases.map((c) => {
+        const hb = c.processHandoffBy ? userById.get(c.processHandoffBy) : undefined;
+        return {
+          ...c,
+          processHandoffByName: hb ? nameOf(hb) : null,
+          assignedUser: assigneeShape(c.processAssignedTo ? userById.get(c.processAssignedTo) : undefined),
+        };
+      }),
       counts: {
         incoming: n(DocCaseStatus.PENDING_PROCESS_REVIEW),
         processing: n(DocCaseStatus.TRANSFERRED_TO_PROCESS),
@@ -279,7 +328,13 @@ export class ProcessHandoffService {
       },
     });
     if (!docCase) throw new ResourceNotFoundError();
-    return docCase;
+    const assignee = docCase.processAssignedTo
+      ? await this.prisma.user.findFirst({
+          where: { id: docCase.processAssignedTo, tenantId: ctx.tenantId },
+          select: { id: true, firstName: true, lastName: true, email: true },
+        })
+      : null;
+    return { ...docCase, assignedUser: assigneeShape(assignee) };
   }
 
   /**
@@ -344,6 +399,31 @@ export class ProcessHandoffService {
   }
 
   // ─── Internals ─────────────────────────────────────────────────────────────
+
+  /**
+   * Best-effort Process notification (queue / return). Recipient = assigned executive when set,
+   * else the Process Manager pool, minus the actor. Never throws (notifications are side-effects).
+   */
+  private async notifyProcess(
+    ctx: TenantContext,
+    caseRow: { caseNumber: string | null; processAssignedTo: string | null } | null,
+    titleSuffix: string,
+    message: string,
+  ) {
+    if (!caseRow) return;
+    try {
+      const recipients = await resolveProcessRecipients(this.prisma, ctx.tenantId, caseRow.processAssignedTo, ctx.userId);
+      if (!recipients.length) return;
+      await this.notifications.createMany(recipients.map((recipientUserId) => ({
+        tenantId: ctx.tenantId,
+        recipientUserId,
+        type: NotificationType.SYSTEM_ANNOUNCEMENT,
+        title: `Case ${caseRow.caseNumber ?? ''}`.trim() + ` ${titleSuffix}`,
+        message,
+        actionUrl: '/process',
+      })));
+    } catch { /* notifications are best-effort */ }
+  }
 
   private async load(tx: Prisma.TransactionClient, ctx: TenantContext, caseId: string) {
     const docCase = await tx.docCase.findFirst({

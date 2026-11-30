@@ -10,10 +10,13 @@ import {
   CaseFieldType,
   CaseFieldConditionOperator,
   ProcessHandoffState,
+  NotificationType,
 } from '@prisma/client';
 import { operatorAllowedForType, validateScalarConditionValue } from './case-field.validation';
 import { normalizeDedupeKey } from './case-type.service';
 import { AuditService } from './audit.service';
+import { NotificationService } from './notification.service';
+import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import { PortalService } from './portal.service';
 import { logger } from '../utils/logger';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
@@ -1761,7 +1764,7 @@ export class DocumentationService {
    * 0-row result means another actor moved the case first → ConflictError).
    */
   async transferToProcess(ctx: TenantContext, caseId: string, remarks?: string) {
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const docCase = await tx.docCase.findFirst({
         where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null },
         select: { status: true, processHandoffState: true, isReady: true },
@@ -1822,6 +1825,25 @@ export class DocumentationService {
 
       return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
     });
+
+    // Post-commit, best-effort: tell the Process side a case entered the queue. Assigned exec if
+    // pre-assigned, else the Process Manager pool. Never blocks or rolls back the transfer.
+    try {
+      const recipients = await resolveProcessRecipients(
+        this.prisma, ctx.tenantId, result?.processAssignedTo ?? null, ctx.userId,
+      );
+      if (recipients.length) {
+        await new NotificationService(this.prisma).createMany(recipients.map((recipientUserId) => ({
+          tenantId: ctx.tenantId,
+          recipientUserId,
+          type: NotificationType.SYSTEM_ANNOUNCEMENT,
+          title: `Case ${result?.caseNumber ?? ''}`.trim() + ' entered the Process queue',
+          message: 'A case is pending Process review.',
+          actionUrl: '/process',
+        })));
+      }
+    } catch { /* notifications are best-effort */ }
+    return result;
   }
 
   /**

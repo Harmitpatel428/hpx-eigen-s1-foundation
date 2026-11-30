@@ -80,6 +80,15 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
+  /** GET /api/v1/process/assignees — active users eligible to be assigned Process cases. */
+  router.get('/assignees', authMiddleware, permissionMiddleware('process:assign'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await svc.listAssignees({ tenantId, userId }) });
+      } catch (err) { next(err); }
+    });
+
   /** POST /api/v1/process/cases/:id/accept — Process takes ownership. */
   router.post('/cases/:id/accept', authMiddleware, permissionMiddleware('process:accept'),
     async (req: Request, res: Response, next: NextFunction) => {
