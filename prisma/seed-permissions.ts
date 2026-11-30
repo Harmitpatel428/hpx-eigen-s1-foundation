@@ -178,11 +178,19 @@ const PRESET_ROLES: Record<string, string[]> = {
     'user:view', // read the tenant user list to populate the assignee picker (mirrors Sales Manager)
     'process:assignable', // Phase 1a: a Manager is itself an assignable Process-case owner
     'process:activity:write', // Phase 1b
+    // Phase 1c — Case Ops Engine stage execution (perms already in the catalog). Manager also
+    // configures timelines + unlocks/overrides; engine endpoints stay gated by caseOperationsEngineEnabled.
+    'case-timeline:view', 'case-timeline:manage', 'case-type:view',
+    'case-stage:start', 'case-stage:complete', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume',
+    'case-stage:override', 'sla:unlock',
   ],
   'Process Executive': [
     'process:view', 'process:accept', 'process:return',
     'process:assignable', // Phase 1a: Executives are the primary assignee pool
     'process:activity:write', // Phase 1b
+    // Phase 1c — stage execution only (no manage / unlock / override).
+    'case-timeline:view', 'case-type:view',
+    'case-stage:start', 'case-stage:complete', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume',
   ],
   // Documentation department — the role that can assign Documentation-department leads
   // (mirrors Sales Manager's assign capability, scoped to Documentation). Least privilege.

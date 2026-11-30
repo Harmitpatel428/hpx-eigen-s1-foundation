@@ -3,6 +3,7 @@ import { PrismaClient, ProcessReturnReason } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
 import { ProcessActivitiesService } from '../services/process-activities.service';
+import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { ValidationError } from '../types/exceptions';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -133,6 +134,24 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid activity id.');
         const { nextFollowUp, note } = req.body as { nextFollowUp?: string; note?: string };
         res.json({ success: true, data: await activities.complete({ tenantId, userId }, req.params.id, restrictTo(req), { nextFollowUp, note }) });
+      } catch (err) { next(err); }
+    });
+
+  // ─── Stage timeline initialization (Phase 1c) ────────────────────────────────
+  /**
+   * POST /api/v1/process/cases/:id/timeline/initialize — Manager sets the case's primary CaseType
+   * and materializes the engine timeline. Engine-gated (403 when the tenant flag is off); the
+   * engine's createTimeline 409s if a timeline already exists, so no duplicate stages. Stage reads
+   * and actions use the existing Case Ops Engine endpoints with the Phase-1c perm grants.
+   */
+  router.post('/cases/:id/timeline/initialize', authMiddleware, requireCaseEngineEnabled(prisma), permissionMiddleware('case-timeline:manage'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid case id.');
+        const { caseTypeId } = req.body as { caseTypeId?: string };
+        if (!caseTypeId || !UUID_RE.test(caseTypeId)) throw new ValidationError('caseTypeId must be a valid uuid.');
+        res.status(201).json({ success: true, data: await svc.initializeTimeline({ tenantId, userId }, req.params.id, caseTypeId) });
       } catch (err) { next(err); }
     });
 

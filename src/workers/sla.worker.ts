@@ -3,6 +3,7 @@ import { computeStageSlaState, shouldHardBlock, SlaStageInput } from '../service
 import { loadPlanningCalendar } from '../services/case-calendar.service';
 import { NotificationService } from '../services/notification.service';
 import { AuditService } from '../services/audit.service';
+import { findProcessManagerIds } from '../utils/process-notify.helper';
 import { logger } from '../utils/logger';
 
 let isRunning = false;
@@ -38,7 +39,7 @@ export async function runSlaSweep(prisma: PrismaClient, now: Date = new Date()):
         tenantId: true,
         caseId: true,
         exceptionApproved: true,
-        case: { select: { assignedTo: true, createdBy: true, caseNumber: true } },
+        case: { select: { assignedTo: true, createdBy: true, caseNumber: true, processAssignedTo: true } },
         stages: {
           where: { status: { notIn: TERMINAL } },
           select: {
@@ -61,6 +62,9 @@ export async function runSlaSweep(prisma: PrismaClient, now: Date = new Date()):
     for (const [tenantId, tls] of byTenant) {
       try {
         const audit = new AuditService(prisma);
+        // Phase 1c — for Process-owned cases, SLA breaches also notify processAssignedTo + the
+        // Process Manager pool (§11 Q5 routing). Computed once per tenant.
+        const processManagers = await findProcessManagerIds(prisma, tenantId);
         // Notifications to emit AFTER the tenant tx commits (recipients keyed by stageId).
         const notifyQueue: { stageId: string; caseId: string; caseRef: string; stageLabel: string; recipients: string[]; state: CaseStageSlaState }[] = [];
 
@@ -69,7 +73,10 @@ export async function runSlaSweep(prisma: PrismaClient, now: Date = new Date()):
           const cal = await loadPlanningCalendar(tx, tenantId);
 
           for (const tl of tls) {
-            const recipients = [...new Set([tl.case.assignedTo, tl.case.createdBy].filter((u): u is string => !!u))];
+            const recipients = [...new Set([
+              tl.case.assignedTo, tl.case.createdBy,
+              ...(tl.case.processAssignedTo ? [tl.case.processAssignedTo, ...processManagers] : []),
+            ].filter((u): u is string => !!u))];
 
             for (const stage of tl.stages) {
               const input: SlaStageInput = {

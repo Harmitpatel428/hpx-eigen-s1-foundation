@@ -6,14 +6,17 @@ import {
   ProcessReturnReason,
   NotificationType,
   UserStatus,
+  CaseTypeStatus,
   Prisma,
 } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
+import { CaseTimelineService } from './case-timeline.service';
 import {
   ValidationError,
   ResourceNotFoundError,
   BusinessRuleViolationError,
+  DuplicateResourceError,
   ConflictError,
 } from '../types/exceptions';
 import { canTransition, checkReturnReason, precondition } from '../domain/process-handoff';
@@ -399,6 +402,24 @@ export class ProcessHandoffService {
   }
 
   // ─── Internals ─────────────────────────────────────────────────────────────
+
+  /**
+   * Phase 1c — "Initialize timeline" (Manager): set the case's primary CaseType (Q1) and
+   * materialize the engine timeline. A dedicated Process entry point because the Documentation
+   * set-case-type endpoint is doc:edit-gated. 409 if a timeline already exists (no duplicate
+   * stages — the check runs before any write). Reuses the engine's createTimeline.
+   */
+  async initializeTimeline(ctx: TenantContext, caseId: string, caseTypeId: string) {
+    const docCase = await this.prisma.docCase.findFirst({ where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null }, select: { id: true } });
+    if (!docCase) throw new ResourceNotFoundError();
+    const existing = await this.prisma.caseTimeline.findUnique({ where: { caseId } });
+    if (existing) throw new DuplicateResourceError('This case already has a timeline.');
+    const type = await this.prisma.caseType.findFirst({ where: { id: caseTypeId, tenantId: ctx.tenantId } });
+    if (!type) throw new ResourceNotFoundError();
+    if (type.status !== CaseTypeStatus.ACTIVE) throw new BusinessRuleViolationError('The selected case type is not ACTIVE.');
+    await this.prisma.docCase.update({ where: { id: caseId }, data: { caseTypeId } });
+    return new CaseTimelineService(this.prisma).createTimeline({ tenantId: ctx.tenantId, userId: ctx.userId }, caseId);
+  }
 
   /**
    * Best-effort Process notification (queue / return). Recipient = assigned executive when set,
