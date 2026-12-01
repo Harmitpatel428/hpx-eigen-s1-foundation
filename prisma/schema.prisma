@@ -1504,6 +1504,8 @@ model DocCaseDocument {
   @@index([tenantId, caseId, policyComponentId])
   @@index([tenantId, policyAssignmentId])
   @@index([tenantId, caseId, requirementDedupeKey])
+  // Phase 2b — the blocked-requirements report counts/filters by processRequirementStatus.
+  @@index([tenantId, processRequirementStatus])
 }
 
 // ─── CaseTypeComponent — reusable document-requirement template under a policy ──

@@ -3,6 +3,7 @@ import { PrismaClient, ProcessReturnReason } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
 import { ProcessActivitiesService } from '../services/process-activities.service';
+import { ProcessReportsService } from '../services/process-reports.service';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { ValidationError } from '../types/exceptions';
 
@@ -22,6 +23,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   const router = Router();
   const svc = new ProcessHandoffService(prisma);
   const activities = new ProcessActivitiesService(prisma);
+  const reports = new ProcessReportsService(prisma);
 
   /**
    * GET /api/v1/process/cases — Process case queue (the three Process statuses).
@@ -80,6 +82,28 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         res.json({ success: true, data: await svc.dashboard({ tenantId, userId }, { restrictToUserId: restrictTo(req) }) });
+      } catch (err) { next(err); }
+    });
+
+  /**
+   * GET /api/v1/process/reports/summary — Process operational metrics (view-all/self scoped).
+   * Query: from?, to? (ISO dates; default = last 30 days for the window-based metrics).
+   */
+  router.get('/reports/summary', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        const parse = (v: unknown): Date | undefined => {
+          if (typeof v !== 'string') return undefined;
+          const d = new Date(v);
+          if (isNaN(d.getTime())) throw new ValidationError('Invalid date in from/to.');
+          return d;
+        };
+        const q = req.query as { from?: string; to?: string };
+        res.json({ success: true, data: await reports.summary(
+          { tenantId, userId },
+          { from: parse(q.from), to: parse(q.to), restrictToUserId: restrictTo(req) },
+        ) });
       } catch (err) { next(err); }
     });
 
