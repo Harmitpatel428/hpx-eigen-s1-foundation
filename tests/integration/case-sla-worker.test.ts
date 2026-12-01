@@ -10,7 +10,7 @@ import * as crypto from 'crypto';
 import * as bcryptjs from 'bcryptjs';
 import { PrismaClient, UserStatus, CaseTypeStatus, CaseStageStatus, CaseStageSlaState } from '@prisma/client';
 
-import { runSlaSweep } from '../../src/workers/sla.worker';
+import { runSlaSweep, sweepCaseOverdue } from '../../src/workers/sla.worker';
 import { NotificationService } from '../../src/services/notification.service';
 import { AuditService } from '../../src/services/audit.service';
 
@@ -99,6 +99,64 @@ afterEach(async () => {
 });
 
 afterAll(async () => { await prisma.$disconnect(); });
+
+// ─── Phase 2b — case-level overdue escalation ────────────────────────────────
+async function mkProcessCase(tenantId: string, opts: { dueDate: Date | null; processHandoffState?: string; status?: string; processAssignedTo: string }) {
+  const lead = await prisma.lead.create({ data: { tenantId, firstName: 'T', lastName: 'C' }, select: { id: true } });
+  return prisma.docCase.create({
+    data: {
+      tenantId, leadId: lead.id, createdBy: opts.processAssignedTo,
+      status: (opts.status ?? 'TRANSFERRED_TO_PROCESS') as any,
+      processHandoffState: (opts.processHandoffState ?? 'ACCEPTED') as any,
+      processAssignedTo: opts.processAssignedTo,
+      dueDate: opts.dueDate,
+    },
+    select: { id: true },
+  });
+}
+const caseOverdueNotifs = (tenantId: string, recipientUserId: string) =>
+  prisma.notification.count({ where: { tenantId, recipientUserId, type: 'CASE_OVERDUE' } });
+
+describe('case-level overdue escalation (Phase 2b)', () => {
+  const PAST = d('2026-06-10');   // before NOW (2026-06-15)
+  const FUTURE = d('2026-07-01'); // after NOW
+
+  it('notifies the assignee once per breach; resets + re-notifies on re-slip', async () => {
+    const { tenantId } = await mkTenant();
+    const assignee = await mkUser(tenantId);
+    const c = await mkProcessCase(tenantId, { dueDate: PAST, processAssignedTo: assignee });
+    const notifier = new NotificationService(prisma);
+
+    expect(await sweepCaseOverdue(prisma, notifier, NOW)).toBe(1);
+    expect(await caseOverdueNotifs(tenantId, assignee)).toBe(1);
+    expect((await prisma.docCase.findUniqueOrThrow({ where: { id: c.id } })).overdueNotifiedAt).not.toBeNull();
+
+    // idempotent — same breach does not re-notify
+    expect(await sweepCaseOverdue(prisma, notifier, NOW)).toBe(0);
+    expect(await caseOverdueNotifs(tenantId, assignee)).toBe(1);
+
+    // dueDate pushed to the future → the sweep resets the edge, no notification
+    await prisma.docCase.update({ where: { id: c.id }, data: { dueDate: FUTURE } });
+    expect(await sweepCaseOverdue(prisma, notifier, NOW)).toBe(0);
+    expect((await prisma.docCase.findUniqueOrThrow({ where: { id: c.id } })).overdueNotifiedAt).toBeNull();
+
+    // slips back into the past → re-notifies (second breach)
+    await prisma.docCase.update({ where: { id: c.id }, data: { dueDate: PAST } });
+    expect(await sweepCaseOverdue(prisma, notifier, NOW)).toBe(1);
+    expect(await caseOverdueNotifs(tenantId, assignee)).toBe(2);
+  });
+
+  it('ignores completed, returned, and closed cases (not Process-owned / open)', async () => {
+    const { tenantId } = await mkTenant();
+    const u = await mkUser(tenantId);
+    await mkProcessCase(tenantId, { dueDate: PAST, processHandoffState: 'COMPLETED', processAssignedTo: u });
+    await mkProcessCase(tenantId, { dueDate: PAST, processHandoffState: 'RETURNED', status: 'RETURNED_TO_DOCUMENTATION', processAssignedTo: u });
+    await mkProcessCase(tenantId, { dueDate: PAST, status: 'CLOSED', processAssignedTo: u });
+    const notifier = new NotificationService(prisma);
+    expect(await sweepCaseOverdue(prisma, notifier, NOW)).toBe(0);
+    expect(await caseOverdueNotifs(tenantId, u)).toBe(0);
+  });
+});
 
 describe('classification per boundary', () => {
   it('ON_TRACK / AT_RISK / OVERDUE', async () => {

@@ -1,4 +1,4 @@
-import { PrismaClient, CaseStageStatus, CaseStageSlaState } from '@prisma/client';
+import { PrismaClient, CaseStageStatus, CaseStageSlaState, DocCaseStatus, ProcessHandoffState } from '@prisma/client';
 import { computeStageSlaState, shouldHardBlock, SlaStageInput } from '../services/case-sla.compute';
 import { loadPlanningCalendar } from '../services/case-calendar.service';
 import { NotificationService } from '../services/notification.service';
@@ -10,6 +10,11 @@ let isRunning = false;
 
 const TERMINAL: CaseStageStatus[] = ['COMPLETED', 'SKIPPED'];
 const TX_OPTS = { maxWait: 5000, timeout: 15000 };
+
+// Case-level overdue escalation (Phase 2b): a case is "overdue" iff its dueDate has passed while it
+// is still Process-owned and open. Mirrors the stage SLA edge logic via DocCase.overdueNotifiedAt.
+const CASE_TERMINAL: DocCaseStatus[] = [DocCaseStatus.CLOSED, DocCaseStatus.CANCELLED, DocCaseStatus.CLOSED_NO_DOCS];
+const PROCESS_OWNED: ProcessHandoffState[] = [ProcessHandoffState.PENDING_REVIEW, ProcessHandoffState.ACCEPTED];
 
 /**
  * Phase 9 — periodic SLA sweep. Reclassifies non-terminal stages of ACTIVE
@@ -156,6 +161,14 @@ export async function runSlaSweep(prisma: PrismaClient, now: Date = new Date()):
       }
     }
 
+    // Phase 2b — case-level overdue escalation, independent of stage timelines. Isolated so a
+    // failure here can't affect the stage-reclassification result above.
+    try {
+      await sweepCaseOverdue(prisma, notifier, now);
+    } catch (err) {
+      logger.error({ err }, 'SLA worker: case-overdue sweep failed');
+    }
+
     if (changed > 0) logger.info({ changed, runAt: now.toISOString() }, 'SLA worker: reclassified stages');
     return changed;
   } catch (err) {
@@ -164,4 +177,80 @@ export async function runSlaSweep(prisma: PrismaClient, now: Date = new Date()):
   } finally {
     isRunning = false;
   }
+}
+
+/**
+ * Phase 2b — case-level overdue escalation. A Process-owned, open case whose dueDate has passed
+ * gets ONE CASE_OVERDUE notification (to processAssignedTo + the Process Manager pool), edge-tracked
+ * by DocCase.overdueNotifiedAt so it fires once per breach. The same sweep resets the flag once the
+ * case is no longer overdue, so a later re-slip (dueDate pushed out then back) re-notifies.
+ * Notifications go through a NotificationService on the top-level `prisma` (own connection), each
+ * stamp wrapped so a failure retries next tick (at-least-once). Returns cases notified this tick.
+ */
+export async function sweepCaseOverdue(
+  prisma: PrismaClient,
+  notifier: NotificationService,
+  now: Date = new Date(),
+): Promise<number> {
+  // 1. Reset the edge for anything that is no longer overdue (left Process ownership, closed,
+  //    dueDate cleared/pushed to the future, or soft-deleted) so the next breach notifies again.
+  await prisma.docCase.updateMany({
+    where: {
+      overdueNotifiedAt: { not: null },
+      OR: [
+        { dueDate: null },
+        { dueDate: { gte: now } },
+        { status: { in: CASE_TERMINAL } },
+        { processHandoffState: { notIn: PROCESS_OWNED } },
+        { deletedAt: { not: null } },
+      ],
+    },
+    data: { overdueNotifiedAt: null },
+  });
+
+  // 2. Overdue + not yet notified for this breach → edge-triggered notify.
+  const overdue = await prisma.docCase.findMany({
+    where: {
+      deletedAt: null,
+      dueDate: { lt: now },
+      status: { notIn: CASE_TERMINAL },
+      processHandoffState: { in: PROCESS_OWNED },
+      overdueNotifiedAt: null,
+    },
+    select: { id: true, tenantId: true, caseNumber: true, processAssignedTo: true },
+  });
+  if (overdue.length === 0) return 0;
+
+  const byTenant = new Map<string, typeof overdue>();
+  for (const c of overdue) {
+    const list = byTenant.get(c.tenantId) ?? [];
+    list.push(c);
+    byTenant.set(c.tenantId, list);
+  }
+
+  let notified = 0;
+  for (const [tenantId, cases] of byTenant) {
+    const managers = await findProcessManagerIds(prisma, tenantId); // once per tenant
+    for (const c of cases) {
+      const recipients = [...new Set([c.processAssignedTo, ...managers].filter((u): u is string => !!u))];
+      try {
+        if (recipients.length > 0) {
+          await notifier.createMany(recipients.map((u) => ({
+            tenantId,
+            recipientUserId: u,
+            type: 'CASE_OVERDUE' as const,
+            title: 'Case overdue',
+            message: `Case ${c.caseNumber ?? c.id} is past its due date.`,
+            actionUrl: '/process',
+          })));
+        }
+        // Stamp AFTER a successful emit (or when there is no one to notify) so a failure retries next tick.
+        await prisma.docCase.update({ where: { id: c.id }, data: { overdueNotifiedAt: now } });
+        notified++;
+      } catch (err) {
+        logger.error({ err, caseId: c.id }, 'case-overdue sweep: notification emit failed — will retry next tick');
+      }
+    }
+  }
+  return notified;
 }

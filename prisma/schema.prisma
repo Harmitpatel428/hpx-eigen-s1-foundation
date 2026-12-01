@@ -145,6 +145,8 @@ enum NotificationType {
   CASE_STAGE_OVERDUE
   PROCESS_CASE_IN_QUEUE
   PROCESS_CASE_RETURNED
+  // Case-level overdue (dueDate passed) on a Process-owned case — Phase 2b escalation.
+  CASE_OVERDUE
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1322,6 +1324,9 @@ model DocCase {
   processAcceptedBy       String?              @db.Uuid
   processCompletedAt      DateTime?
   processCompletedBy      String?              @db.Uuid // Process Manager who marked the case complete
+  // Edge flag for the case-level overdue sweep (Phase 2b): set when CASE_OVERDUE was emitted for the
+  // current breach, reset to null by the same sweep once the case is no longer overdue (re-notify on re-slip).
+  overdueNotifiedAt       DateTime?
   processReturnedAt       DateTime?
   processReturnCount      Int                  @default(0)
   processReturnReasonCode ProcessReturnReason?
@@ -1370,6 +1375,8 @@ model DocCase {
   @@index([deletedAt])
   @@index([tenantId, handoffState])
   @@index([tenantId, processHandoffState])
+  // The 10-min case-overdue sweep (Phase 2b) scans by (tenant, dueDate) every tick.
+  @@index([tenantId, dueDate])
   @@index([autoDropAt])
   // Composite index for closed-case queries (status + closedAt). Hand-written in
   // migration 20260909100000_case_id_and_close_no_docs; this line only catches the
