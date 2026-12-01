@@ -76,7 +76,9 @@ async function makeCase(tenantId: string, createdBy: string, caseTypeId?: string
   return prisma.docCase.create({ data: { tenantId, leadId: lead.id, createdBy, caseTypeId: caseTypeId ?? null }, select: { id: true, status: true, completionPercent: true, isReady: true } });
 }
 
-const ALL_STAGE_PERMS = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume', 'case-stage:override', 'doc:view', 'doc:edit'];
+// process:case:view-all exempts these engine operators from the Phase-1e Process visibility guard
+// (in production the engine is driven by Managers/Admins who hold it; only Process Executives are scoped).
+const ALL_STAGE_PERMS = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume', 'case-stage:override', 'doc:view', 'doc:edit', 'process:case:view-all'];
 
 let tenantId: string, otherTenantId: string, disabledTenantId: string;
 let admin: { id: string; token: string }, viewer: { token: string }, limited: { token: string }, otherAdmin: { token: string }, disabledAdmin: { token: string };
@@ -105,8 +107,8 @@ beforeAll(async () => {
     { tenantId: disabledTenantId, caseOperationsEngineEnabled: false },
   ]});
   admin = await grant(tenantId, ALL_STAGE_PERMS);
-  viewer = await grant(tenantId, ['case-timeline:view']);
-  limited = await grant(tenantId, ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete']); // no pause/resume/override
+  viewer = await grant(tenantId, ['case-timeline:view', 'process:case:view-all']);
+  limited = await grant(tenantId, ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'process:case:view-all']); // no pause/resume/override
   otherAdmin = await grant(otherTenantId, ALL_STAGE_PERMS);
   disabledAdmin = await grant(disabledTenantId, ALL_STAGE_PERMS);
 

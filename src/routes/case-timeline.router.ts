@@ -2,6 +2,7 @@ import { Router, Request } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
+import { requireProcessCaseVisible } from '../middleware/process-case-scope.middleware';
 import { AuthorizationError, ValidationError } from '../types/exceptions';
 import { CaseTimelineService, UserContext } from '../services/case-timeline.service';
 import { forecastCase } from '../services/case-forecast.service';
@@ -49,6 +50,7 @@ export function createCaseTimelineRouter(prisma: PrismaClient): Router {
   const svc = new CaseTimelineService(prisma);
   router.use(authMiddleware);
   router.use(requireCaseEngineEnabled(prisma));
+  router.use(requireProcessCaseVisible(prisma)); // Phase 1e — non-view-all callers see only their assigned case
 
   router.get('/', permissionMiddleware(T_VIEW), async (req, res, next) => {
     try { res.json({ success: true, data: await svc.getTimeline(ctxOf(req), (req.params as any).caseId) }); } catch (e) { next(e); }
@@ -80,6 +82,7 @@ export function createCaseStageActionsRouter(prisma: PrismaClient): Router {
   const svc = new CaseTimelineService(prisma);
   router.use(authMiddleware);
   router.use(requireCaseEngineEnabled(prisma));
+  router.use(requireProcessCaseVisible(prisma)); // Phase 1e — non-view-all callers see only their assigned case
   const caseId = (req: Request) => (req.params as any).caseId as string;
 
   router.get('/:stageId/events', permissionMiddleware(T_VIEW), async (req, res, next) => {
