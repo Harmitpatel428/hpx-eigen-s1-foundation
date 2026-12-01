@@ -3,6 +3,8 @@ import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
 import type { TenantContext } from './documentation.service';
 
+export type ProcessActivityFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
+
 /**
  * Per-case Process activity feed. Physically separate table from DocActivity, so Process
  * rows never appear on Documentation surfaces and vice-versa. Every operation checks that
@@ -52,6 +54,59 @@ export class ProcessActivitiesService {
       take: 200,
     });
     return this.withActors(ctx, rows);
+  }
+
+  /**
+   * Phase 2c — department-wide Process activity feed for the /process Activities toggle.
+   * Scoped by the SAME view-all/self rule as the queue (processCaseVisibilityWhere on the parent
+   * case), so a non-view-all caller only sees activities on cases assigned to them. Each row carries
+   * its case identity (company/person/caseNumber) for the shared ActivitiesView. MINE narrows to the
+   * caller's OWN assigned cases (processAssignedTo = self) regardless of view-all — the Process
+   * analogue of Documentation's actor-based MINE (Process scopes by assignment, not by who logged it).
+   */
+  async listGlobal(
+    ctx: TenantContext,
+    restrictToUserId: string | undefined,
+    filter: ProcessActivityFilter = 'ALL',
+    page = 1,
+    pageSize = 50,
+  ) {
+    const now = new Date();
+    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const todayEnd = new Date(todayStart.getTime() + 86_400_000);
+
+    const where: Prisma.ProcessActivityWhereInput = {
+      tenantId: ctx.tenantId,
+      deletedAt: null,
+      case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
+    };
+    if (filter === 'DUE_TODAY') {
+      where.scheduledAt = { gte: todayStart, lt: todayEnd };
+      where.state = ProcessActivityState.PENDING;
+    } else if (filter === 'UPCOMING') {
+      where.scheduledAt = { gte: todayEnd };
+      where.state = ProcessActivityState.PENDING;
+    } else if (filter === 'OVERDUE') {
+      where.scheduledAt = { lt: todayStart };
+      where.state = ProcessActivityState.PENDING;
+    } else if (filter === 'MINE') {
+      where.case = { deletedAt: null, processAssignedTo: ctx.userId };
+      where.state = ProcessActivityState.PENDING;
+    }
+
+    const skip = (page - 1) * pageSize;
+    const [rows, total] = await Promise.all([
+      this.prisma.processActivity.findMany({
+        where,
+        orderBy: { scheduledAt: 'asc' },
+        skip,
+        take: pageSize,
+        include: { case: { select: { id: true, caseNumber: true, lead: { select: { id: true, company: true, firstName: true, lastName: true } } } } },
+      }),
+      this.prisma.processActivity.count({ where }),
+    ]);
+    const data = await this.withActors(ctx, rows);
+    return { data, total, page, pageSize };
   }
 
   /** Create an activity on a visible case. scheduledAt => PENDING (a follow-up); else COMPLETED (a log entry). */

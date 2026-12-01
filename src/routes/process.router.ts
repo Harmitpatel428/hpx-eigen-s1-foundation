@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, ProcessReturnReason } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
-import { ProcessActivitiesService } from '../services/process-activities.service';
+import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { ValidationError } from '../types/exceptions';
@@ -113,6 +113,23 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         res.json({ success: true, data: await svc.listAssignees({ tenantId, userId }) });
+      } catch (err) { next(err); }
+    });
+
+  /**
+   * GET /api/v1/process/activities — department-wide Process activity feed (Phase 2c).
+   * Query: filter? (ALL|DUE_TODAY|UPCOMING|OVERDUE|MINE), page?, pageSize?. View-all/self scoped.
+   */
+  router.get('/activities', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        const q = req.query as { filter?: string; page?: string; pageSize?: string };
+        const ALLOWED = ['ALL', 'DUE_TODAY', 'UPCOMING', 'OVERDUE', 'MINE'] as const;
+        const filter = (ALLOWED as readonly string[]).includes(q.filter ?? '') ? (q.filter as ProcessActivityFilter) : 'ALL';
+        const page = Math.max(1, Number(q.page) || 1);
+        const pageSize = Math.min(100, Math.max(1, Number(q.pageSize) || 50));
+        res.json({ success: true, data: await activities.listGlobal({ tenantId, userId }, restrictTo(req), filter, page, pageSize) });
       } catch (err) { next(err); }
     });
 
