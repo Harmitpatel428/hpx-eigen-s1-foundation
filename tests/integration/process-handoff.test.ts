@@ -72,7 +72,7 @@ async function seed() {
 
   // Admin is the full-visibility actor: include process:case:view-all so the queue is
   // unscoped (Phase 0 self-scopes non-view-all callers to processAssignedTo = self).
-  const slugs = ['doc:transfer', 'process:view', 'process:accept', 'process:return', 'process:case:view-all'];
+  const slugs = ['doc:transfer', 'process:view', 'process:accept', 'process:return', 'process:case:view-all', 'process:case:complete'];
   const perms = await prisma.permission.findMany({ where: { slug: { in: slugs } } });
   if (perms.length !== slugs.length) {
     throw new Error(`process/doc permissions not seeded (found ${perms.length}/${slugs.length}) — run prisma migrate deploy`);
@@ -117,6 +117,7 @@ function get(path: string, token?: string) {
 const transfer = (id: string, token = adminToken, remarks?: string) =>
   post(`/api/v1/documentation/cases/${id}/transfer`, token, remarks ? { remarks } : {});
 const accept = (id: string, token = adminToken) => post(`/api/v1/process/cases/${id}/accept`, token);
+const complete = (id: string, token = adminToken) => post(`/api/v1/process/cases/${id}/complete`, token);
 const ret = (id: string, reasonCode?: string, note?: string, token = adminToken) =>
   post(`/api/v1/process/cases/${id}/return`, token, { reasonCode, note });
 
@@ -152,13 +153,16 @@ describe('Doc → Process handover', () => {
 
     // Header counts travel in the process:view response and equal direct status counts.
     const PROCESS_QUEUE = ['PENDING_PROCESS_REVIEW', 'TRANSFERRED_TO_PROCESS', 'RETURNED_TO_DOCUMENTATION'] as const;
-    const [inc, proc, ret, ovd] = await Promise.all([
+    const [inc, proc, comp, ret, ovd] = await Promise.all([
       prisma.docCase.count({ where: { tenantId: TENANT_ID, deletedAt: null, status: 'PENDING_PROCESS_REVIEW' } }),
       prisma.docCase.count({ where: { tenantId: TENANT_ID, deletedAt: null, status: 'TRANSFERRED_TO_PROCESS' } }),
+      // Completed = Process-owned (TRANSFERRED_TO_PROCESS) with processHandoffState COMPLETED; these are
+      // carved out of the processing bucket (processing = TRANSFERRED_TO_PROCESS minus completed).
+      prisma.docCase.count({ where: { tenantId: TENANT_ID, deletedAt: null, status: 'TRANSFERRED_TO_PROCESS', processHandoffState: 'COMPLETED' } }),
       prisma.docCase.count({ where: { tenantId: TENANT_ID, deletedAt: null, status: 'RETURNED_TO_DOCUMENTATION' } }),
       prisma.docCase.count({ where: { tenantId: TENANT_ID, deletedAt: null, status: { in: PROCESS_QUEUE as unknown as string[] }, dueDate: { lt: new Date() } } }),
     ]);
-    expect(queue.body.data.counts).toEqual({ incoming: inc, processing: proc, returned: ret, overdue: ovd });
+    expect(queue.body.data.counts).toEqual({ incoming: inc, processing: proc - comp, completed: comp, returned: ret, overdue: ovd });
     expect(inc).toBeGreaterThanOrEqual(1);
 
     expect((await accept(c.id)).status).toBe(200);
@@ -172,6 +176,37 @@ describe('Doc → Process handover', () => {
     expect(queue2.body.data.cases.some((x: any) => x.id === c.id)).toBe(false);
     // The accepted case moved out of incoming and into processing.
     expect(queue2.body.data.counts.processing).toBeGreaterThanOrEqual(1);
+  });
+
+  it('accept → complete marks Process done without closing the case', async () => {
+    const c = await createCase();
+    await transfer(c.id);
+    await accept(c.id);
+
+    expect((await complete(c.id)).status).toBe(200);
+
+    const done = await prisma.docCase.findUnique({ where: { id: c.id } });
+    expect(done?.processHandoffState).toBe(ProcessHandoffState.COMPLETED);
+    expect(done?.processCompletedAt).not.toBeNull();
+    expect(done?.processCompletedBy).toBe(ADMIN_ID);
+    // Completion does NOT close the case — status stays Process-owned.
+    expect(done?.status).toBe(DocCaseStatus.TRANSFERRED_TO_PROCESS);
+
+    // Completed cases are carved out of processing and surfaced under `completed`.
+    const dash = await get('/api/v1/process/dashboard', adminToken);
+    expect(dash.body.data.completed).toBeGreaterThanOrEqual(1);
+    const inProc = await get('/api/v1/process/cases?status=processing', adminToken);
+    expect(inProc.body.data.cases.some((x: any) => x.id === c.id)).toBe(false);
+
+    // A second complete is an illegal transition (no longer ACCEPTED) → 422.
+    expect((await complete(c.id)).status).toBe(422);
+  });
+
+  it('complete is gated on process:case:complete (403 without it)', async () => {
+    const c = await createCase();
+    await transfer(c.id);
+    await accept(c.id);
+    expect((await complete(c.id, noPermsToken)).status).toBe(403);
   });
 
   it('transfer → return (reason) → RETURNED_TO_DOCUMENTATION → re-transfer', async () => {

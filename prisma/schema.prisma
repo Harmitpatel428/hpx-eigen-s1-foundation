@@ -1095,6 +1095,9 @@ enum ProcessHandoffState {
   NONE
   PENDING_REVIEW
   ACCEPTED
+  // COMPLETED — Process finished its work. Case status stays TRANSFERRED_TO_PROCESS
+  // (Process-owned, not closed); explicit closure remains a separate staff action.
+  COMPLETED
   RETURNED
 }
 
@@ -1178,6 +1181,8 @@ enum DocEventType {
   DOCUMENT_UPLOADED
   DOCUMENT_REPLACED
   DOCUMENT_REMOVED
+  PROCESS_CASE_ASSIGNED
+  PROCESS_CASE_COMPLETED
 }
 
 // ─── DocPreset — reusable document requirement template ───────────
@@ -1315,6 +1320,8 @@ model DocCase {
   processAssignedTo       String?              @db.Uuid // Process owner after acceptance
   processAcceptedAt       DateTime?
   processAcceptedBy       String?              @db.Uuid
+  processCompletedAt      DateTime?
+  processCompletedBy      String?              @db.Uuid // Process Manager who marked the case complete
   processReturnedAt       DateTime?
   processReturnCount      Int                  @default(0)
   processReturnReasonCode ProcessReturnReason?

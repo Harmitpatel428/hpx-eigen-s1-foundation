@@ -17,6 +17,7 @@ import type { TransitionCheck } from './handoff';
 export type ProcessHandoffAction =
   | 'TRANSFER' // Documentation hands a ready case to Process
   | 'ACCEPT'   // Process takes ownership
+  | 'COMPLETE' // Process marks its work done (case stays TRANSFERRED_TO_PROCESS, not closed)
   | 'RETURN';  // Process sends it back to Documentation (reason required)
 
 const ALLOW: TransitionCheck = { allowed: true };
@@ -36,6 +37,9 @@ const TRANSFER_FROM_PHSTATE: ProcessHandoffState[] = [
 ];
 const PENDING_STATUS: DocCaseStatus[] = [DocCaseStatus.PENDING_PROCESS_REVIEW];
 const PENDING_PHSTATE: ProcessHandoffState[] = [ProcessHandoffState.PENDING_REVIEW];
+// COMPLETE is legal only on an accepted, Process-owned case.
+const COMPLETE_FROM_STATUS: DocCaseStatus[] = [DocCaseStatus.TRANSFERRED_TO_PROCESS];
+const COMPLETE_FROM_PHSTATE: ProcessHandoffState[] = [ProcessHandoffState.ACCEPTED];
 
 export interface StatusPrecondition {
   status: DocCaseStatus[];
@@ -58,6 +62,8 @@ export function precondition(action: ProcessHandoffAction): StatusPrecondition {
     case 'ACCEPT':
     case 'RETURN':
       return { status: [...PENDING_STATUS], processHandoffState: [...PENDING_PHSTATE] };
+    case 'COMPLETE':
+      return { status: [...COMPLETE_FROM_STATUS], processHandoffState: [...COMPLETE_FROM_PHSTATE] };
   }
 }
 
@@ -95,6 +101,12 @@ export function canTransition(
     case 'RETURN':
       if (!PENDING_STATUS.includes(status) || !PENDING_PHSTATE.includes(processHandoffState))
         return deny('Only a case pending Process review can be returned to Documentation.');
+      return ALLOW;
+
+    // Complete is valid only on an accepted, Process-owned case.
+    case 'COMPLETE':
+      if (!COMPLETE_FROM_STATUS.includes(status) || !COMPLETE_FROM_PHSTATE.includes(processHandoffState))
+        return deny('Only an accepted Process case can be marked complete.');
       return ALLOW;
 
     default:

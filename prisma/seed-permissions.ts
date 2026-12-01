@@ -131,6 +131,8 @@ const PERMISSIONS = [
   { slug: 'process:activity:write', module: 'Process', description: 'Create, edit, and complete Process activities on a case.' },
   // Process department Phase 1d — annotate a requirement with a Process status (never touches DocDocumentStatus).
   { slug: 'process:requirement:annotate', module: 'Process', description: 'Set a Process status (Pending External / Blocked / Received) on a case requirement.' },
+  // Process department Phase 2a — mark a Process case complete (Manager review gate; case stays open).
+  { slug: 'process:case:complete', module: 'Process', description: 'Mark a Process case complete (Process finished its work; the case stays open until closed separately).' },
   // Case Operations Engine (Phase 1 (A) — new)
   { slug: 'case-engine:manage',      module: 'Case Engine', description: 'Enable or disable the Case Operations Engine for the tenant' },
   { slug: 'case-field:view',         module: 'Case Engine', description: 'View custom case field definitions' },
@@ -186,6 +188,7 @@ const PRESET_ROLES: Record<string, string[]> = {
     'case-stage:start', 'case-stage:complete', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume',
     'case-stage:override', 'sla:unlock',
     'process:requirement:annotate', // Phase 1d
+    'process:case:complete', // Phase 2a — Manager-only completion gate (Executives cannot complete)
   ],
   'Process Executive': [
     'process:view', 'process:accept', 'process:return',

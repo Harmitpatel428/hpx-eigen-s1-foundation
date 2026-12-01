@@ -180,6 +180,16 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
+  /** POST /api/v1/process/cases/:id/complete — Process marks its work done (Manager-only). */
+  router.post('/cases/:id/complete', authMiddleware, permissionMiddleware('process:case:complete'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid case id.');
+        res.json({ success: true, data: await svc.complete({ tenantId, userId }, req.params.id) });
+      } catch (err) { next(err); }
+    });
+
   /** POST /api/v1/process/cases/:id/return — send back to Documentation (reason required). */
   router.post('/cases/:id/return', authMiddleware, permissionMiddleware('process:return'),
     async (req: Request, res: Response, next: NextFunction) => {

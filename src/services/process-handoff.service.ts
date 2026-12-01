@@ -44,7 +44,7 @@ const TERMINAL_STATUSES: DocCaseStatus[] = [
  * KPI counts — NOT raw DocCaseStatus values. `overdue` is a cross-cutting predicate over
  * the (non-terminal) Process queue, not a status.
  */
-export type ProcessBucket = 'incoming' | 'processing' | 'returned' | 'overdue';
+export type ProcessBucket = 'incoming' | 'processing' | 'completed' | 'returned' | 'overdue';
 
 /** FE-facing assignee shape (matches the frontend DocCase.assignedUser; never leaks full email). */
 type AssigneeUser = { id: string; firstName: string | null; lastName: string | null; emailHandle: string | null };
@@ -102,6 +102,44 @@ export class ProcessHandoffService {
         tenantId: ctx.tenantId, actorUserId: ctx.userId,
         eventType: 'PROCESS_HANDOFF_ACCEPTED', entityType: 'DocCase', entityId: caseId,
         operation: 'UPDATE', payload: { caseNumber: docCase.caseNumber, processAssignedTo: docCase.processAssignedTo ?? ctx.userId },
+      });
+      return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
+    });
+  }
+
+  /**
+   * Process marks its work complete. The case stays TRANSFERRED_TO_PROCESS (Process-owned,
+   * NOT closed — explicit closure is a separate staff action); only processHandoffState flips
+   * ACCEPTED → COMPLETED with processCompletedAt/By stamped. Manager-gated at the route.
+   * ponytail: no un-complete flow yet — a mis-complete is undone only by closing/reopening the
+   * case. Add a REOPEN action (COMPLETED → ACCEPTED, clear timestamps) if that corner is hit.
+   */
+  async complete(ctx: TenantContext, caseId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const docCase = await this.load(tx, ctx, caseId);
+
+      const check = canTransition('COMPLETE', docCase.status, docCase.processHandoffState);
+      if (!check.allowed) throw new BusinessRuleViolationError(check.reason);
+
+      const pre = precondition('COMPLETE');
+      const result = await tx.docCase.updateMany({
+        where: {
+          id: caseId, tenantId: ctx.tenantId, deletedAt: null,
+          status: { in: pre.status }, processHandoffState: { in: pre.processHandoffState },
+        },
+        data: {
+          processHandoffState: ProcessHandoffState.COMPLETED,
+          processCompletedAt:  new Date(),
+          processCompletedBy:  ctx.userId,
+        },
+      });
+      if (result.count === 0) throw new ConflictError();
+
+      await this.event(tx, ctx, caseId, DocEventType.PROCESS_CASE_COMPLETED, {});
+      await this.audit.appendInTx(tx, {
+        tenantId: ctx.tenantId, actorUserId: ctx.userId,
+        eventType: 'PROCESS_CASE_COMPLETED', entityType: 'DocCase', entityId: caseId,
+        operation: 'UPDATE', payload: { caseNumber: docCase.caseNumber },
       });
       return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
     });
@@ -221,7 +259,8 @@ export class ProcessHandoffService {
     // the (non-terminal) queue rather than a single status.
     const bucketWhere: Prisma.DocCaseWhereInput =
       opts.bucket === 'incoming'   ? { status: DocCaseStatus.PENDING_PROCESS_REVIEW } :
-      opts.bucket === 'processing' ? { status: DocCaseStatus.TRANSFERRED_TO_PROCESS } :
+      opts.bucket === 'processing' ? { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } } :
+      opts.bucket === 'completed'  ? { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.COMPLETED } :
       opts.bucket === 'returned'   ? { status: DocCaseStatus.RETURNED_TO_DOCUMENTATION } :
       opts.bucket === 'overdue'    ? { dueDate: { lt: new Date() } } :
       {};
@@ -240,7 +279,7 @@ export class ProcessHandoffService {
       AND: [...conjuncts, statusSet],
     };
 
-    const [cases, grouped, overdueCount] = await Promise.all([
+    const [cases, grouped, overdueCount, completedCount] = await Promise.all([
       this.prisma.docCase.findMany({
         where,
         include: {
@@ -258,6 +297,9 @@ export class ProcessHandoffService {
         _count: { _all: true },
       }),
       this.prisma.docCase.count({ where: { ...countsWhere, dueDate: { lt: new Date() } } }),
+      // Completed cases keep status=TRANSFERRED_TO_PROCESS, so the status groupBy can't split
+      // them out — one extra scoped count, subtracted from processing below.
+      this.prisma.docCase.count({ where: { ...countsWhere, status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.COMPLETED } }),
     ]);
 
     // DocCase has no user relation for processHandoffBy / processAssignedTo — resolve both from
@@ -288,7 +330,8 @@ export class ProcessHandoffService {
       }),
       counts: {
         incoming: n(DocCaseStatus.PENDING_PROCESS_REVIEW),
-        processing: n(DocCaseStatus.TRANSFERRED_TO_PROCESS),
+        processing: n(DocCaseStatus.TRANSFERRED_TO_PROCESS) - completedCount,
+        completed: completedCount,
         returned: n(DocCaseStatus.RETURNED_TO_DOCUMENTATION),
         overdue: overdueCount,
       },
@@ -363,12 +406,8 @@ export class ProcessHandoffService {
         data: { processAssignedTo: assigneeUserId },
       });
 
-      // ponytail: no PROCESS_CASE_ASSIGNED value in the DocEventType enum and this phase
-      // forbids enum changes, so the case-timeline event rides on NOTE_ADDED with a
-      // structured payload. The hash-chain audit row below carries the precise free-text
-      // eventType. Upgrade: add a PROCESS_CASE_ASSIGNED enum value in a schema-touching phase.
-      await this.event(tx, ctx, caseId, DocEventType.NOTE_ADDED, {
-        action: 'PROCESS_CASE_ASSIGNED', processAssignedTo: assigneeUserId, previous,
+      await this.event(tx, ctx, caseId, DocEventType.PROCESS_CASE_ASSIGNED, {
+        processAssignedTo: assigneeUserId, previous,
       });
       await this.audit.appendInTx(tx, {
         tenantId: ctx.tenantId, actorUserId: ctx.userId,
@@ -383,7 +422,8 @@ export class ProcessHandoffService {
   /**
    * Process dashboard KPI counts, scoped by the same view-all/self rule.
    *   incoming   = PENDING_PROCESS_REVIEW
-   *   processing = TRANSFERRED_TO_PROCESS
+   *   processing = TRANSFERRED_TO_PROCESS, not yet completed
+   *   completed  = processHandoffState COMPLETED (Process done; case still open)
    *   returned   = processHandoffState RETURNED
    *   overdue    = dueDate < now AND status not terminal
    */
@@ -391,15 +431,16 @@ export class ProcessHandoffService {
     const scope = processCaseVisibilityWhere(opts.restrictToUserId);
     const base: Prisma.DocCaseWhereInput = { tenantId: ctx.tenantId, deletedAt: null, ...scope };
 
-    const [incoming, processing, returned, overdue] = await Promise.all([
+    const [incoming, processing, completed, returned, overdue] = await Promise.all([
       this.prisma.docCase.count({ where: { ...base, status: DocCaseStatus.PENDING_PROCESS_REVIEW } }),
-      this.prisma.docCase.count({ where: { ...base, status: DocCaseStatus.TRANSFERRED_TO_PROCESS } }),
+      this.prisma.docCase.count({ where: { ...base, status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } } }),
+      this.prisma.docCase.count({ where: { ...base, processHandoffState: ProcessHandoffState.COMPLETED } }),
       this.prisma.docCase.count({ where: { ...base, processHandoffState: ProcessHandoffState.RETURNED } }),
       this.prisma.docCase.count({
         where: { ...base, dueDate: { lt: new Date() }, status: { notIn: TERMINAL_STATUSES } },
       }),
     ]);
-    return { incoming, processing, returned, overdue };
+    return { incoming, processing, completed, returned, overdue };
   }
 
   // ─── Internals ─────────────────────────────────────────────────────────────

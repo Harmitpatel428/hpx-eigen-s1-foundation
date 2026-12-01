@@ -31,12 +31,13 @@ const ALL_PH = Object.values(P);
 const LEGAL: Record<ProcessHandoffAction, DocCaseStatus[]> = {
   TRANSFER: [S.ACTIVE, S.DOCUMENTATION_READY, S.RETURNED_TO_DOCUMENTATION],
   ACCEPT: [S.PENDING_PROCESS_REVIEW],
+  COMPLETE: [S.TRANSFERRED_TO_PROCESS],
   RETURN: [S.PENDING_PROCESS_REVIEW],
 };
 
 describe('process-handoff state machine (Doc → Process, Option B)', () => {
   describe('exhaustive transition matrix (natural status/state pairing)', () => {
-    (['TRANSFER', 'ACCEPT', 'RETURN'] as ProcessHandoffAction[]).forEach((action) => {
+    (['TRANSFER', 'ACCEPT', 'COMPLETE', 'RETURN'] as ProcessHandoffAction[]).forEach((action) => {
       ALL_STATUS.forEach((status) => {
         const expected = LEGAL[action].includes(status);
         it(`${action} from ${status} → ${expected ? 'allowed' : 'denied'}`, () => {
@@ -51,7 +52,7 @@ describe('process-handoff state machine (Doc → Process, Option B)', () => {
   describe('guard ⇔ precondition coherence (the concurrency contract)', () => {
     // canTransition must be allowed IFF the current (status, processHandoffState)
     // satisfies the precondition descriptor Phase 3 feeds into updateMany.
-    (['TRANSFER', 'ACCEPT', 'RETURN'] as ProcessHandoffAction[]).forEach((action) => {
+    (['TRANSFER', 'ACCEPT', 'COMPLETE', 'RETURN'] as ProcessHandoffAction[]).forEach((action) => {
       it(`${action}: allowed iff inside precondition sets, across the full grid`, () => {
         const pre = precondition(action);
         for (const status of ALL_STATUS) {
@@ -75,6 +76,10 @@ describe('process-handoff state machine (Doc → Process, Option B)', () => {
       expect(precondition('RETURN')).toEqual({
         status: [S.PENDING_PROCESS_REVIEW],
         processHandoffState: [P.PENDING_REVIEW],
+      });
+      expect(precondition('COMPLETE')).toEqual({
+        status: [S.TRANSFERRED_TO_PROCESS],
+        processHandoffState: [P.ACCEPTED],
       });
     });
   });
