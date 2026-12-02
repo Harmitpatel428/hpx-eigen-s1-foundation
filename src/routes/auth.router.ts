@@ -477,6 +477,21 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       const hashed = await bcrypt.hash(newPassword, 12);
       await prisma.user.update({ where: { id: userId }, data: { password: hashed } });
 
+      // A password change revokes every session, this one included — the whole point is
+      // that a leaked password stops working everywhere, so the caller re-authenticates
+      // too. Same primitive as POST /logout-all; the session row is the gate, so old
+      // access tokens die on their next request and old refresh tokens die on their next
+      // /refresh (middleware + AuthService.refresh both require ACTIVE|CREATED).
+      // Deliberately NOT inside a transaction with the password write: if it throws, the
+      // caller gets a 500 on an already-changed password and retries, which re-invalidates.
+      // Failing that way round leaves no session alive that the new password did not create.
+      const invalidatedCount = await authService.invalidateAllSessions(
+        userId,
+        tenantId,
+        'PASSWORD_CHANGED',
+        userId
+      );
+
       // Security email + notification (best-effort)
       await emailService.sendPasswordChangedEmail(user.email).catch(e =>
         console.error('[CHANGE-PASSWORD] Security email failed:', e)
@@ -505,7 +520,11 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         console.error('[AUDIT_DELIVERY_FAILURE]', e);
       }
 
-      res.json({ success: true, message: 'Password changed successfully.' });
+      res.json({
+        success: true,
+        message: 'Password changed successfully. Please sign in again.',
+        sessionsInvalidated: invalidatedCount,
+      });
     } catch (err) {
       next(err);
     }
