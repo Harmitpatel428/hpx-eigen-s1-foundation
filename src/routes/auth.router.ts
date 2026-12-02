@@ -523,6 +523,23 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     }
   });
 
+  // ─── POST /api/v1/auth/logout-all ─────────────────────────────────
+  /**
+   * Protected — invalidates EVERY active session of the caller, including the one making
+   * this request (its token is dead on the next call). No epoch/denylist is needed:
+   * authMiddleware re-reads the Session row on each request and refresh() requires
+   * CREATED|ACTIVE, so INVALIDATED rows kill all access and refresh tokens at once.
+   */
+  router.post('/logout-all', authMiddleware, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { userId, tenantId } = (req as AuthenticatedRequest).user;
+      const count = await authService.invalidateAllSessions(userId, tenantId, 'USER_LOGOUT_ALL');
+      res.json({ success: true, message: 'Signed out of all devices.', count });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // ─── GET /api/auth/me ─────────────────────────────────────────────
   /** Protected — returns the authenticated user's profile */
   router.get('/me', authMiddleware, async (req: Request, res: Response, next: NextFunction) => {

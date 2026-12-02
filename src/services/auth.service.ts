@@ -140,15 +140,20 @@ export class AuthService {
       }
     });
 
-    await this.auditService.log({
-      tenantId,
-      eventType: 'ALL_SESSIONS_INVALIDATED',
-      entityType: 'User',
-      entityId: userId,
-      actorUserId: actorUserId ?? userId,
-      operation: 'UPDATE',
-      payload: { reason, count: result.count }
-    });
+    // Sessions are already invalidated; an audit-delivery failure must not turn that into a 500.
+    try {
+      await this.auditService.log({
+        tenantId,
+        eventType: 'ALL_SESSIONS_INVALIDATED',
+        entityType: 'User',
+        entityId: userId,
+        actorUserId: actorUserId ?? userId,
+        operation: 'UPDATE',
+        payload: { reason, count: result.count }
+      });
+    } catch (e) {
+      console.error('[AUDIT_DELIVERY_FAILURE]', e);
+    }
 
     return result.count;
   }
