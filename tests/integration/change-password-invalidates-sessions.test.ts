@@ -243,6 +243,28 @@ describe('POST /auth/change-password invalidates every session', () => {
     expect(await bcrypt.compare(CURRENT, stored.password)).toBe(true);
   });
 
+  it('5b. FAIL CLOSED: if the invalidation throws, the password write rolls back', async () => {
+    const devices = [await mintDevice(), await mintDevice()];
+    const spy = jest
+      .spyOn(AuthService.prototype, 'invalidateAllSessionsInTx')
+      .mockRejectedValue(new Error('INJECTED_INVALIDATION_FAILURE'));
+
+    try {
+      const res = await changePassword(devices[0].accessToken, CURRENT, NEXT);
+      expect(res.status).toBe(500);
+
+      // The whole point: no half-done state. Old password still works...
+      const stored = await prisma.user.findUniqueOrThrow({ where: { id: USER_ID } });
+      expect(await bcrypt.compare(CURRENT, stored.password)).toBe(true);
+      expect(await bcrypt.compare(NEXT, stored.password)).toBe(false);
+      // ...and the sessions it protects are still live, consistent with it.
+      for (const d of devices) expect((await me(d.accessToken)).status).toBe(200);
+      expect(await liveCount(USER_ID)).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('6. a too-short new password is rejected and invalidates nothing', async () => {
     const d = await mintDevice();
     expect((await changePassword(d.accessToken, CURRENT, 'short')).status).toBe(400);

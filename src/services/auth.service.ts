@@ -1,4 +1,4 @@
-import { PrismaClient, SessionStatus } from '@prisma/client';
+import { Prisma, PrismaClient, SessionStatus } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
@@ -28,6 +28,11 @@ const ACCESS_TOKEN_TTL_SECONDS = 604800; // 7 days
 // Session-row / refresh lifetime — matches the live login & signup/accept-invite behavior (7d).
 // Distinct from ACCESS_TOKEN_TTL_SECONDS: this is how long the Session row (and thus the refresh token) lives.
 const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+
+// The statuses a session can still be USED from — exactly what authMiddleware and refresh()
+// accept. Single source of truth so a bulk invalidation can never silently miss a status that
+// the auth path would still honour (CREATED was the one that mattered).
+const NON_TERMINAL_SESSION_STATUSES = [SessionStatus.CREATED, SessionStatus.ACTIVE];
 
 // Fixed 32-byte buffer for constant-time dummy comparisons on the no-session / malformed-token
 // path, so timing does not reveal which failure mode occurred.
@@ -118,8 +123,40 @@ export class AuthService {
   }
 
   /**
-   * Invalidate all sessions for a user (e.g. password reset, account suspension).
-   * Transitions all CREATED/ACTIVE sessions to INVALIDATED.
+   * Transaction-aware bulk invalidation — same effect as invalidateAllSessions, but on the
+   * caller's transaction client, so a password write and the revocation commit or roll back
+   * TOGETHER. That makes the operation fail closed: if the revocation cannot be written, the
+   * new password is not written either, rather than leaving a changed password with live
+   * sessions still holding usable tokens.
+   *
+   * Writes no audit entry: it cannot know whether the surrounding transaction will commit.
+   * Callers log after commit (change-password and reset-password both record the count on
+   * their own audit event).
+   */
+  async invalidateAllSessionsInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    tenantId: string
+  ): Promise<number> {
+    const result = await tx.session.updateMany({
+      where: {
+        userId,
+        tenantId,
+        status: { in: NON_TERMINAL_SESSION_STATUSES },
+        deletedAt: { equals: null }
+      },
+      data: {
+        status: SessionStatus.INVALIDATED,
+        invalidatedAt: new Date()
+      }
+    });
+    return result.count;
+  }
+
+  /**
+   * Invalidate all sessions for a user (e.g. account suspension), outside a transaction.
+   * Transitions every non-terminal session to INVALIDATED and writes its own audit entry.
+   * Where the invalidation must be atomic with another write, use invalidateAllSessionsInTx.
    */
   async invalidateAllSessions(
     userId: string,
@@ -131,7 +168,7 @@ export class AuthService {
       where: {
         userId,
         tenantId,
-        status: { in: [SessionStatus.CREATED, SessionStatus.ACTIVE] },
+        status: { in: NON_TERMINAL_SESSION_STATUSES },
         deletedAt: { equals: null }
       },
       data: {

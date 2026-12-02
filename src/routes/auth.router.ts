@@ -412,13 +412,19 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       if (newPassword.length < 8) return res.status(400).json({ error: 'Min 8 chars' });
 
       const hashedPassword = await bcrypt.hash(newPassword, 12);
+      // Same fail-closed path as change-password. This replaces an inline updateMany that
+      // matched only status ACTIVE — it missed CREATED sessions, which authMiddleware and
+      // refresh() both still honour, so a never-yet-used session survived a password reset.
+      // It was also not tenant-scoped. The shared primitive fixes both.
+      let resetInvalidatedCount = 0;
       await prisma.$transaction(async (tx) => {
         await tx.user.update({ where: { id: resetToken.userId }, data: { password: hashedPassword } });
         await tx.passwordResetToken.update({ where: { id: resetToken.id }, data: { status: 'USED', usedAt: new Date() } });
-        await tx.session.updateMany({
-          where: { userId: resetToken.userId, status: 'ACTIVE' },
-          data: { status: 'REVOKED', revokedAt: new Date() }
-        });
+        resetInvalidatedCount = await authService.invalidateAllSessionsInTx(
+          tx,
+          resetToken.userId,
+          resetToken.user.tenantId
+        );
       });
 
       // Security email + notification (best-effort, after commit)
@@ -440,7 +446,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
           entityType: 'User',
           entityId: resetToken.userId,
           operation: 'PASSWORD_RESET',
-          payload: { tokenId: resetToken.id },
+          payload: { tokenId: resetToken.id, sessionsInvalidated: resetInvalidatedCount },
         });
       } catch (e) {
         console.error('[AUDIT_DELIVERY_FAILURE]', e);
@@ -475,22 +481,22 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       }
 
       const hashed = await bcrypt.hash(newPassword, 12);
-      await prisma.user.update({ where: { id: userId }, data: { password: hashed } });
 
-      // A password change revokes every session, this one included — the whole point is
-      // that a leaked password stops working everywhere, so the caller re-authenticates
-      // too. Same primitive as POST /logout-all; the session row is the gate, so old
-      // access tokens die on their next request and old refresh tokens die on their next
-      // /refresh (middleware + AuthService.refresh both require ACTIVE|CREATED).
-      // Deliberately NOT inside a transaction with the password write: if it throws, the
-      // caller gets a 500 on an already-changed password and retries, which re-invalidates.
-      // Failing that way round leaves no session alive that the new password did not create.
-      const invalidatedCount = await authService.invalidateAllSessions(
-        userId,
-        tenantId,
-        'PASSWORD_CHANGED',
-        userId
-      );
+      // A password change revokes every session, this one included — the whole point is that
+      // a leaked password stops working everywhere, so the caller re-authenticates too. The
+      // session row is the gate, so old access tokens die on their next request and old
+      // refresh tokens die on their next /refresh (authMiddleware and AuthService.refresh
+      // both require ACTIVE|CREATED).
+      //
+      // FAIL CLOSED: the revocation shares the password write's transaction. If it cannot be
+      // written, the new password is not written either. The alternative — a 500 after the
+      // hash has already changed — leaves a changed password with live sessions still holding
+      // usable tokens, which is the worse failure for a security operation.
+      let invalidatedCount = 0;
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({ where: { id: userId }, data: { password: hashed } });
+        invalidatedCount = await authService.invalidateAllSessionsInTx(tx, userId, tenantId);
+      });
 
       // Security email + notification (best-effort)
       await emailService.sendPasswordChangedEmail(user.email).catch(e =>
@@ -514,7 +520,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
           actorIp: req.ip,
           actorUserAgent: req.headers['user-agent'],
           operation: 'PASSWORD_CHANGE',
-          payload: {},
+          payload: { sessionsInvalidated: invalidatedCount },
         });
       } catch (e) {
         console.error('[AUDIT_DELIVERY_FAILURE]', e);
