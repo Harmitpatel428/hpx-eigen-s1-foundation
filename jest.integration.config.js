@@ -9,6 +9,11 @@ module.exports = {
   // newly-added permission slug in beforeAll don't fail on an unseeded DB.
   globalSetup: '<rootDir>/tests/integration-bootstrap.js',
   setupFiles: ['./tests/setup-env.js'],
+  // Each integration suite file opens its own PrismaClient. Without these two the
+  // whole-batch run dies at ~30 suites with "FATAL: sorry, too many clients already",
+  // which looks like a regression and isn't. Mirrors jest.config.js (unit).
+  maxWorkers: 1,
+  setupFilesAfterEnv: ['./tests/disconnect-clients.js'],
   testTimeout: 60000,
   transform: {
     '^.+\\.tsx?$': [
