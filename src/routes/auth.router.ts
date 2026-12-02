@@ -533,7 +533,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   router.post('/logout-all', authMiddleware, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, tenantId } = (req as AuthenticatedRequest).user;
-      const count = await authService.invalidateAllSessions(userId, tenantId, 'USER_LOGOUT_ALL');
+      const count = await authService.invalidateAllSessions(userId, tenantId, 'USER_INITIATED_LOGOUT_ALL', userId);
       res.json({ success: true, message: 'Signed out of all devices.', count });
     } catch (err) {
       next(err);
