@@ -24,6 +24,7 @@ jest.mock('../../src/services/auth/RateLimitService', () => ({
 import { createAuthRouter } from '../../src/routes/auth.router';
 import { AuthService } from '../../src/services/auth.service';
 import { AppException } from '../../src/types/exceptions';
+import { prisma as sharedPrisma } from '../../src/db';
 
 const prisma = new PrismaClient();
 const authService = new AuthService(prisma);
@@ -275,6 +276,54 @@ describe('POST /auth/logout-all', () => {
 
     // None of the failures touched the live session.
     expect((await rows([live.sessionId]))[0].status).toBe(SessionStatus.ACTIVE);
+  });
+
+  it('10. a CREATED session mid-promotion is not resurrected by a concurrent logout-all', async () => {
+    const assertDead = async (d: Device) => {
+      expect((await rows([d.sessionId]))[0].status).toBe(SessionStatus.INVALIDATED);
+      expect((await me(d.accessToken)).status).toBe(401);
+      const r = await refresh(d.refreshToken);
+      expect(r.status).toBe(401);
+      expect(r.body.code).toBe('AUTHENTICATION_FAILED');
+    };
+
+    // (a) Deterministic interleave: the middleware has read the row as CREATED; hold ONLY its
+    // CREATED -> ACTIVE write until logout-all has fully committed, then release it.
+    const d = await mintDevice({ status: SessionStatus.CREATED });
+    const store = sharedPrisma.session as any;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let reachedPromote!: () => void;
+    const reached = new Promise<void>((r) => (reachedPromote = r));
+    let gated = false;
+    const spies = (['update', 'updateMany'] as const).map((name) => {
+      const orig = store[name].bind(store);
+      return jest.spyOn(store, name).mockImplementation(async (args: any) => {
+        if (args?.data?.status !== SessionStatus.ACTIVE || gated) return orig(args);
+        gated = true; // only the first request's promote is held
+        reachedPromote();
+        await gate;
+        return orig(args);
+      });
+    });
+    try {
+      const meInFlight = me(d.accessToken);
+      await reached;
+      expect((await logoutAll(d.accessToken)).status).toBe(200);
+      release();
+      await meInFlight; // stale promote runs now, after the invalidation
+    } finally {
+      release();
+      spies.forEach((sp) => sp.mockRestore());
+    }
+    await assertDead(d);
+
+    // (b) Free race on a fresh CREATED session: /me and logout-all fired together.
+    const e = await mintDevice({ status: SessionStatus.CREATED });
+    const [meRes, outRes] = await Promise.all([me(e.accessToken), logoutAll(e.accessToken)]);
+    expect([200, 401]).toContain(meRes.status);
+    expect(outRes.status === 200 || outRes.status === 401).toBe(true);
+    await assertDead(e);
   });
 
   it('9. isolation: other users (same tenant and other tenant) keep their sessions', async () => {

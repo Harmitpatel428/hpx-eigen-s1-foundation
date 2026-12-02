@@ -123,11 +123,13 @@ export async function authMiddleware(
           })
         : Promise.resolve();
 
-    // Promote CREATED → ACTIVE on first authenticated request (rare)
+    // Promote CREATED → ACTIVE on first authenticated request (rare).
+    // Conditional write: a concurrent invalidation (logout-all) between our read and this
+    // write must not be overwritten back to ACTIVE.
     const promote =
       session.status === SessionStatus.CREATED
-        ? prisma.session.update({
-            where: { id: sessionId },
+        ? prisma.session.updateMany({
+            where: { id: sessionId, status: SessionStatus.CREATED },
             data: { status: SessionStatus.ACTIVE },
           })
         : Promise.resolve();
