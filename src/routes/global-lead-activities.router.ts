@@ -27,10 +27,12 @@ export function createGlobalLeadActivitiesRouter(prisma: PrismaClient): Router {
         if (page < 1 || isNaN(page)) throw new ValidationError('page must be a positive integer.');
         if (pageSize < 1 || pageSize > 200 || isNaN(pageSize)) throw new ValidationError('pageSize must be between 1 and 200.');
         const search = (req.query.search as string | undefined)?.trim() || undefined;
+        const ownerId = req.query.ownerId as string | undefined;
+        const roleId = req.query.roleId as string | undefined;
         const result = await service.listGlobal(
           { tenantId, userId }, filter, page, pageSize,
           { scope: (scope ?? 'OWN') as ScopeType, teamId: teamId ?? null, departmentId: departmentId ?? null },
-          search,
+          search, ownerId, roleId,
         );
         res.json(result);
       } catch (err) {

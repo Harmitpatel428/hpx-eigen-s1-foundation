@@ -9,7 +9,7 @@
  * DEPARTMENT   → records owned by any member of the user's department
  * ORGANIZATION → all tenant records (no ownership filter)
  */
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, Prisma } from '@prisma/client';
 
 export type ScopeType = 'OWN' | 'TEAM' | 'DEPARTMENT' | 'ORGANIZATION';
 
@@ -86,4 +86,39 @@ export async function buildOwnerFilter(
       // No ownership filter — user sees all tenant records
       return {};
   }
+}
+
+/**
+ * Build the "assignee" narrowing conjuncts (Role/Assignee filter in the UI) —
+ * AND'd onto the caller's own ABAC scope filter (buildOwnerFilter above),
+ * never replacing it. Targets lead.ownerId specifically — the same field the
+ * Leads page's Assignee filter uses — not an activity's actorUserId (who
+ * logged it, a different question answered elsewhere, e.g. the MINE filter).
+ *
+ * Shared by the Leads list/export/stage-count endpoints and the Lead
+ * Activities list endpoint so the two stay in sync instead of drifting.
+ */
+export async function buildAssigneeConjuncts(
+  ownerId: string | undefined,
+  roleId: string | undefined,
+  tenantId: string,
+  prisma: PrismaClient
+): Promise<Prisma.LeadWhereInput[]> {
+  const conjuncts: Prisma.LeadWhereInput[] = [];
+  if (ownerId === 'UNASSIGNED') {
+    conjuncts.push({ ownerId: null });
+  } else if (ownerId) {
+    conjuncts.push({ ownerId });
+  }
+  if (roleId) {
+    // User/UserRole/Role are NOT tenant-scoped by db.ts — explicit tenant +
+    // soft-delete filters here are load-bearing.
+    const roleUsers = await prisma.userRole.findMany({
+      where: { roleId, role: { tenantId, deletedAt: null } },
+      select: { userId: true },
+    });
+    // `in: []` intentionally matches nothing when the role has no users.
+    conjuncts.push({ ownerId: { in: roleUsers.map((u) => u.userId) } });
+  }
+  return conjuncts;
 }

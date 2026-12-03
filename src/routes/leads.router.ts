@@ -13,7 +13,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { LeadService, FOLLOW_UP_REQUIRED_STAGES } from '../services/lead.service';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { checkImportRateLimit, checkBulkOperationLimit } from '../services/auth/RateLimitService';
-import { buildOwnerFilter, ScopeType } from '../utils/scope.helper';
+import { buildOwnerFilter, buildAssigneeConjuncts, ScopeType } from '../utils/scope.helper';
 import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { normalizePhone } from '../utils/phone.util';
@@ -154,22 +154,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
 
     // Role/assignee narrowing goes through AND so it composes with — and can
     // never widen — the scope's ownerFilter above.
-    const conjuncts: Prisma.LeadWhereInput[] = [];
-    if (ownerId === 'UNASSIGNED') {
-      conjuncts.push({ ownerId: null });
-    } else if (ownerId) {
-      conjuncts.push({ ownerId });
-    }
-    if (roleId) {
-      // User/UserRole/Role are NOT tenant-scoped by db.ts — explicit tenant +
-      // soft-delete filters here are load-bearing.
-      const roleUsers = await prisma.userRole.findMany({
-        where: { roleId, role: { tenantId, deletedAt: null } },
-        select: { userId: true },
-      });
-      // `in: []` intentionally matches nothing when the role has no users.
-      conjuncts.push({ ownerId: { in: roleUsers.map((u) => u.userId) } });
-    }
+    const conjuncts = await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma);
     if (conjuncts.length > 0) whereClause.AND = conjuncts;
 
     if (search) {
@@ -1010,19 +995,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         if (source) where.source = source as any;
         if (priority) where.priority = priority as any;
 
-        const conjuncts: Prisma.LeadWhereInput[] = [];
-        if (ownerId === 'UNASSIGNED') {
-          conjuncts.push({ ownerId: null });
-        } else if (ownerId) {
-          conjuncts.push({ ownerId });
-        }
-        if (roleId) {
-          const roleUsers = await prisma.userRole.findMany({
-            where: { roleId, role: { tenantId, deletedAt: null } },
-            select: { userId: true },
-          });
-          conjuncts.push({ ownerId: { in: roleUsers.map((u) => u.userId) } });
-        }
+        const conjuncts = await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma);
         if (search) {
           conjuncts.push({
             OR: [

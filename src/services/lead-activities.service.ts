@@ -1,7 +1,7 @@
 import { PrismaClient, Prisma } from '@prisma/client';
 import { TenantContext } from './lead.service';
 import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
-import { buildOwnerFilter, ScopeType, LeadOwnerFilter } from '../utils/scope.helper';
+import { buildOwnerFilter, buildAssigneeConjuncts, ScopeType, LeadOwnerFilter } from '../utils/scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 
 export type GlobalFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
@@ -19,6 +19,8 @@ export class LeadActivitiesService {
     ctx: TenantContext, filter: GlobalFilter, page: number, pageSize: number,
     scopeCtx?: ActivityScopeContext,
     search?: string,
+    ownerId?: string,
+    roleId?: string,
   ) {
     // Use UTC boundaries — follow-up dates are stored as UTC midnight
     const now = new Date();
@@ -32,6 +34,13 @@ export class LeadActivitiesService {
 
     // Exclude activities whose lead has been soft-deleted
     const leadFilter: any = { deletedAt: null, ...ownerFilter };
+
+    // Role/Assignee filter (Sales Leads page) — ANDs onto lead.ownerId, the
+    // same field Leads' own Assignee filter targets. Composes with, never
+    // widens, the ABAC ownerFilter above. Distinct from MINE's actorUserId
+    // (who logged the activity) below.
+    const assigneeConjuncts = await buildAssigneeConjuncts(ownerId, roleId, ctx.tenantId, this.prisma);
+    if (assigneeConjuncts.length > 0) leadFilter.AND = assigneeConjuncts;
 
     // R3: shared phone + text search on the lead, same abstraction as leads list
     if (search) {
