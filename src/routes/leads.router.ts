@@ -1085,7 +1085,8 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         // soft-delete filters are load-bearing here.
         const allUsers = await prisma.user.findMany({
           where: { tenantId, deletedAt: null },
-          select: { id: true, firstName: true, lastName: true },
+          // email is the fallback label for name-less users in the assignee dropdown
+          select: { id: true, firstName: true, lastName: true, email: true },
         });
         const userById = new Map(allUsers.map((u) => [u.id, u]));
         const userRoles = allUsers.length > 0
@@ -1099,7 +1100,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           : [];
         const countByOwner = new Map(ownerGroups.map((g) => [g.ownerId, g._count.id]));
 
-        type AssigneeUser = { userId: string; firstName: string | null; lastName: string | null; count: number };
+        type AssigneeUser = { userId: string; firstName: string | null; lastName: string | null; email: string | null; count: number };
         const roleGroupsMap = new Map<string, { roleId: string; roleName: string; users: AssigneeUser[] }>();
         for (const ur of userRoles) {
           let group = roleGroupsMap.get(ur.role.id);
@@ -1112,6 +1113,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             userId: ur.userId,
             firstName: u?.firstName ?? null,
             lastName: u?.lastName ?? null,
+            email: u?.email ?? null,
             count: countByOwner.get(ur.userId) ?? 0,
           });
         }
