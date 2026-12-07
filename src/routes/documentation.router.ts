@@ -17,10 +17,14 @@ const FIRM_SOURCE_CHANNELS = ['WHATSAPP', 'EMAIL', 'PHYSICAL', 'FIRM_UPLOAD', 'O
 const DOC_MIME_ALLOWLIST = ['application/pdf', 'image/jpeg', 'image/png'];
 const DOC_MAX_BYTES = 5 * 1024 * 1024;
 
-/** One safe ZIP path segment: strip path separators + control chars, collapse whitespace, reject a dot-only
+/** One safe ZIP path segment: map every character illegal in a Windows filename
+ *  (/ \ : * ? " < > |) to '_', the same set sanitizeFileName() applies to storage keys. The colon is
+ *  not cosmetic: PowerShell's Expand-Archive throws "The given path's format is not supported" and aborts
+ *  the WHOLE archive, so one odd originalFilename would break the download for every file in the case.
+ *  Then strip control chars, collapse whitespace, reject a dot-only
  *  name (".", ".."), fall back if empty. A real filename and its extension pass through untouched. */
 function safeSegment(s: string, fallback: string): string {
-  const cleaned = String(s ?? '').replace(/[/\\]/g, '_').replace(/[\x00-\x1f\x7f]/g, '').replace(/\s+/g, ' ').trim().replace(/^\.+$/, '');
+  const cleaned = String(s ?? '').replace(/[/\\:*?"<>|]/g, '_').replace(/[\x00-\x1f\x7f]/g, '').replace(/\s+/g, ' ').trim().replace(/^\.+$/, '');
   return cleaned || fallback;
 }
 

@@ -207,6 +207,67 @@ describe('download-all ZIP integrity', () => {
     expect(Object.keys(files)).not.toContain('Byte Fidelity Co/PAN Card');
   }, 60_000);
 
+  // Risk introduced by naming entries from originalFilename: labels were distinct per requirement,
+  // uploaded filenames are not. Two "scan.pdf" in one case must both survive, extension intact.
+  it('dedupes identical originalFilenames by suffixing the basename, never the extension', async () => {
+    const u = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
+    const c = await makeCase(tenantId, 'Collision Co');
+    const front = crypto.randomBytes(1024);
+    const back = crypto.randomBytes(2048);
+    await addDoc(tenantId, c, 'Aadhaar Front', front, 'scan.pdf');
+    await addDoc(tenantId, c, 'Aadhaar Back', back, 'scan.pdf');
+
+    const files = unzipSync(new Uint8Array((await getZip(c, u.token)).buf));
+    const names = Object.keys(files).sort();
+    expect(names).toEqual(['Collision Co/scan (2).pdf', 'Collision Co/scan.pdf']);
+    for (const n of names) expect(n.endsWith('.pdf')).toBe(true);          // extension on BOTH
+    expect([sha(files['Collision Co/scan.pdf']), sha(files['Collision Co/scan (2).pdf'])].sort())
+      .toEqual([sha(front), sha(back)].sort());                            // both hash-match
+  });
+
+  // originalFilename is client-supplied at upload (validated only for length, 1-255), so the entry name
+  // is hostile input. Order-independent assertions: shape, no traversal, no dot-only, byte multiset.
+  it('neutralises hostile originalFilenames without losing bytes', async () => {
+    const u = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
+    const c = await makeCase(tenantId, 'Hostile Co');
+    const BS = String.fromCharCode(92);
+    // 0x00 is NOT tested: Postgres rejects it in TEXT (SQLSTATE 22021), so no row can carry it.
+    // 0x01-0x1f DO persist, so those are the reachable control-char case.
+    const CTRL = String.fromCharCode(1) + String.fromCharCode(31);
+    const hostile: Array<[string, string]> = [
+      ['../../evil.pdf',        '.._.._evil.pdf'],
+      // a colon would make PowerShell's Expand-Archive abort the entire archive
+      [`C:${BS}x${BS}y.pdf`,     'C__x_y.pdf'],
+      ['..',                    'document'],
+      ['.',                     'document (2)'],   // second dot-only name hits the same fallback
+      [`a${CTRL}b.pdf`,          'ab.pdf'],
+      ['/etc/passwd',           '_etc_passwd'],
+      [`${BS}${BS}srv${BS}share${BS}f.png`, '__srv_share_f.png'],
+      ['  spaced   out .pdf ',  'spaced out .pdf'],
+    ];
+    const blobs: Buffer[] = [];
+    for (const [raw] of hostile) {
+      const b = crypto.randomBytes(256 + blobs.length);
+      blobs.push(b);
+      await addDoc(tenantId, c, `Label ${blobs.length}`, b, raw);
+    }
+
+    const files = unzipSync(new Uint8Array((await getZip(c, u.token)).buf));
+    const names = Object.keys(files);
+    expect(names.length).toBe(hostile.length);
+    for (const n of names) {
+      const parts = n.split('/');
+      expect(parts.length).toBe(2);                      // exactly folder/name — no nesting, no traversal
+      expect(parts[0]).toBe('Hostile Co');
+      expect(['.', '..']).not.toContain(parts[1]);       // no dot-only entry
+      expect(parts[1]).not.toContain(BS);
+      expect(parts[1]).not.toMatch(/[:*?"<>|]/);   // illegal on Windows -> breaks Expand-Archive
+      expect(parts[1]).not.toMatch(/[ -]/);
+    }
+    expect(names.sort()).toEqual(hostile.map(([, want]) => `Hostile Co/${want}`).sort());
+    expect(names.map(n => sha(files[n])).sort()).toEqual(blobs.map(b => sha(b)).sort());
+  });
+
   it('streams a >=32MB file with byte-intact content (streamed, not truncated)', async () => {
     const u = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
     const c = await makeCase(tenantId, 'Big Co');
