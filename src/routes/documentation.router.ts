@@ -17,9 +17,10 @@ const FIRM_SOURCE_CHANNELS = ['WHATSAPP', 'EMAIL', 'PHYSICAL', 'FIRM_UPLOAD', 'O
 const DOC_MIME_ALLOWLIST = ['application/pdf', 'image/jpeg', 'image/png'];
 const DOC_MAX_BYTES = 5 * 1024 * 1024;
 
-/** One safe ZIP path segment: strip path separators + control chars, collapse whitespace, fall back if empty. */
+/** One safe ZIP path segment: strip path separators + control chars, collapse whitespace, reject a dot-only
+ *  name (".", ".."), fall back if empty. A real filename and its extension pass through untouched. */
 function safeSegment(s: string, fallback: string): string {
-  const cleaned = String(s ?? '').replace(/[/\\]/g, '_').replace(/[\x00-\x1f\x7f]/g, '').replace(/\s+/g, ' ').trim();
+  const cleaned = String(s ?? '').replace(/[/\\]/g, '_').replace(/[\x00-\x1f\x7f]/g, '').replace(/\s+/g, ' ').trim().replace(/^\.+$/, '');
   return cleaned || fallback;
 }
 
@@ -591,7 +592,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
 
         const used = new Set<string>();
         for (const doc of documents) {
-          const name = dedupeName(used, safeSegment(doc.name, 'document'));
+          const name = dedupeName(used, safeSegment(doc.originalFilename, 'document'));
           archive.append(await docFiles.streamDocument(doc.storageKey), { name: `${folder}/${name}` });
         }
         await archive.finalize();

@@ -272,10 +272,12 @@ export class DocumentService {
   /** Documents for a staff "Download All", using the SAME view predicate as getViewUrl: doc:view + the optional
    *  (assignedTo | processAssignedTo | lead.ownerId) union-scope, resolved within the tenant. A case the caller
    *  may not see (or another tenant's) resolves as not-found → 404. Returns the sanitize-source company name and
-   *  each doc's storage key / name / size. */
+   *  each doc's storage key / original upload filename / size.
+   *  The ZIP entry name MUST come from originalFilename, never the display `name` (a requirement label such
+   *  as "PAN Card", which carries no file extension). */
   async listCaseDocumentsForDownload(
     ctx: TenantContext, caseId: string, opts: { restrictToUserId?: string } = {},
-  ): Promise<{ company: string; documents: Array<{ storageKey: string; name: string; sizeBytes: number }> }> {
+  ): Promise<{ company: string; documents: Array<{ storageKey: string; originalFilename: string; sizeBytes: number }> }> {
     const docCase = await this.prisma.docCase.findFirst({
       where: {
         id: caseId, tenantId: ctx.tenantId, deletedAt: null,
@@ -290,7 +292,7 @@ export class DocumentService {
     if (!docCase) throw new ResourceNotFoundError();
     const documents = await this.prisma.document.findMany({
       where: { caseId, tenantId: ctx.tenantId, deletedAt: null },
-      select: { storageKey: true, name: true, sizeBytes: true },
+      select: { storageKey: true, originalFilename: true, sizeBytes: true },
       orderBy: { createdAt: 'asc' },
     });
     const company = docCase.lead.company

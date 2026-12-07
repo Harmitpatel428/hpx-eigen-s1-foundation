@@ -12,7 +12,7 @@ import * as bcryptjs from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import express, { Request, Response, NextFunction } from 'express';
 import { Readable } from 'stream';
-import { unzipSync } from 'fflate';
+import { unzipSync, zipSync } from 'fflate';
 import { PrismaClient, ScopeType, UserStatus, DocCaseStatus } from '@prisma/client';
 
 import { createDocumentationRouter } from '../../src/routes/documentation.router';
@@ -64,11 +64,11 @@ async function makeCase(tId: string, company: string | null) {
   const c = await prisma.docCase.create({ data: { tenantId: tId, leadId: lead.id, status: DocCaseStatus.ACTIVE, createdBy: uid() }, select: { id: true } });
   return c.id;
 }
-async function addDoc(tId: string, caseId: string, name: string, bytes: Buffer) {
+async function addDoc(tId: string, caseId: string, name: string, bytes: Buffer, originalFilename: string = name) {
   const storageKey = `k/${uid()}`;
   mockStore.set(storageKey, bytes);
   await prisma.document.create({ data: {
-    tenantId: tId, caseId, category: 'GENERAL', name, originalFilename: name, storageKey,
+    tenantId: tId, caseId, category: 'GENERAL', name, originalFilename, storageKey,
     mimeType: 'application/octet-stream', sizeBytes: bytes.length, sourceChannel: 'FIRM_UPLOAD', uploadedByParty: 'FIRM',
   } });
 }
@@ -159,6 +159,53 @@ describe('download-all ZIP integrity', () => {
     expect(types).toContain('DOCUMENTS_DOWNLOAD_ALL_STARTED');
     expect(types).toContain('DOCUMENTS_DOWNLOAD_ALL_COMPLETED');
   });
+
+  // Regression: production rows carry a human requirement LABEL in Document.name ("PAN Card") and the
+  // uploaded file's real name in Document.originalFilename ("pan_scan.pdf"). The ZIP entry must come from
+  // originalFilename, or every extracted file lands extensionless and no OS can open it. Byte fidelity is
+  // asserted per fixture against the exact stored object.
+  it('names every entry from originalFilename and keeps bytes identical, across formats', async () => {
+    const u = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
+    const c = await makeCase(tenantId, 'Byte Fidelity Co');
+
+    // Real container/magic bytes per format, so a re-encode or text round-trip anywhere would show up.
+    const NL = Buffer.from([0x0a]);
+    const pdf = Buffer.concat([Buffer.from('%PDF-1.4'), NL, crypto.randomBytes(2048), NL, Buffer.from('%%EOF'), NL]);
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), crypto.randomBytes(1024)]);
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(1024), Buffer.from([0xff, 0xd9])]);
+    // OOXML = a ZIP inside the ZIP: proves nested deflate streams survive untouched.
+    const ooxml = (part: string) => Buffer.from(zipSync({
+      '[Content_Types].xml': new TextEncoder().encode(`<?xml version="1.0"?><Types part="${part}"/>`),
+      'docProps/core.xml': crypto.randomBytes(512),
+    }));
+    const docx = ooxml('word');
+    const xlsx = ooxml('xl');
+    const big = crypto.randomBytes(11 * 1024 * 1024 + 7); // >10MB, streamed not buffered
+
+    const fixtures: Array<{ label: string; file: string; bytes: Buffer }> = [
+      { label: 'PAN Card',            file: 'pan_scan.pdf',                      bytes: pdf },
+      { label: 'Photograph',          file: 'passport photo.png',                bytes: png },
+      { label: 'Signature Specimen',  file: 'IMG_0042.JPG',                      bytes: jpg },
+      { label: 'Board Resolution',    file: 'Board Resolution v2.docx',          bytes: docx },
+      { label: 'Financials FY24',     file: 'Balance Sheet (final).xlsx',        bytes: xlsx },
+      { label: 'Site Survey Scan',    file: 'survey.bin',                        bytes: big },
+      { label: 'Acta de Nacimiento',  file: 'Acta de Nacimiento — señor.pdf',    bytes: pdf },
+    ];
+    for (const f of fixtures) await addDoc(tenantId, c, f.label, f.bytes, f.file);
+
+    const r = await getZip(c, u.token);
+    expect(r.status).toBe(200);
+    const files = unzipSync(new Uint8Array(r.buf));
+
+    for (const f of fixtures) {
+      const entry = files[`Byte Fidelity Co/${f.file}`];
+      expect(entry).toBeDefined();                 // original name AND extension preserved
+      expect(entry.length).toBe(f.bytes.length);   // no truncation
+      expect(sha(entry)).toBe(sha(f.bytes));       // byte-for-byte identical
+    }
+    // The display label must NOT be used as the entry name (that is the defect this guards).
+    expect(Object.keys(files)).not.toContain('Byte Fidelity Co/PAN Card');
+  }, 60_000);
 
   it('streams a >=32MB file with byte-intact content (streamed, not truncated)', async () => {
     const u = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
