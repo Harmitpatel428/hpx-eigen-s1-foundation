@@ -5,6 +5,7 @@
   "engines": {
     "node": ">=20"
   },
+  "packageManager": "npm@11.21.3",
   "main": "dist/src/server.js",
   "type": "commonjs",
   "scripts": {
