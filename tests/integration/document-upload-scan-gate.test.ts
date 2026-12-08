@@ -212,6 +212,80 @@ describe('scanning ON (clean scanner)', () => {
   });
 });
 
+describe('rejection messages tell the truth about what is on offer', () => {
+  const EXCLUDED: Array<[string, string]> = [
+    ['p.svg',  'image/svg+xml'],
+    ['p.docm', 'application/vnd.ms-word.document.macroEnabled.12'],
+  ];
+
+  it('scanning OFF: an excluded type is offered only the five effective types', async () => {
+    scanOff();
+    for (const [file, ct] of EXCLUDED) {
+      const r = await presign(file, ct, 1024);
+      expect(r.status).toBe(400);
+      const msg = r.json.message!;
+      expect(msg).toContain('application/pdf');
+      expect(msg).toContain(DOCX);
+      // the whole point: never advertise what the server would then refuse
+      expect(msg).not.toContain('application/msword');
+      expect(msg).not.toContain('application/vnd.ms-excel');
+      expect(msg).not.toContain('application/zip');
+      expect(msg).not.toContain('x-zip-compressed');
+    }
+  });
+
+  it('scanning OFF: a scan-gated type gets the scan-gate message, not a list', async () => {
+    scanOff();
+    for (const f of FIXTURES.filter(x => x.scanGated)) {
+      const r = await presign(f.file, f.ct, 1024);
+      expect(r.status).toBe(400);
+      expect(r.json.message).toBe('DOC/XLS/ZIP require virus scanning; scanning is disabled.');
+    }
+  });
+
+  it('scanning ON: an excluded type sees the full nine-type list, which is then accurate', async () => {
+    scanOn();
+    for (const [file, ct] of EXCLUDED) {
+      const r = await presign(file, ct, 1024);
+      expect(r.status).toBe(400);
+      const msg = r.json.message!;
+      for (const t of ['application/pdf', 'application/msword', 'application/vnd.ms-excel', 'application/zip']) {
+        expect(msg).toContain(t);
+      }
+    }
+  });
+});
+
+describe('GET /upload-policy (staff observability)', () => {
+  const policy = async () => {
+    const r = await fetch(`${baseUrl}${DOCS}/upload-policy`, { headers: { Authorization: `Bearer ${token}` } });
+    return { status: r.status, data: (await r.json() as { data: Record<string, unknown> }).data };
+  };
+
+  it('reports the withheld types while scanning is off', async () => {
+    scanOff();
+    const r = await policy();
+    expect(r.status).toBe(200);
+    expect(r.data.virusScanEnabled).toBe(false);
+    expect(r.data.maxFileSizeBytes).toBe(25 * 1024 * 1024);
+    expect(r.data.allowedContentTypes).toHaveLength(5);
+    expect(r.data.scanGatedContentTypes).toHaveLength(4);   // doc, xls, zip x2 MIMEs
+  });
+
+  it('reports everything on offer and nothing withheld while scanning is on', async () => {
+    scanOn();
+    const r = await policy();
+    expect(r.data.virusScanEnabled).toBe(true);
+    expect(r.data.allowedContentTypes).toHaveLength(9);
+    expect(r.data.scanGatedContentTypes).toHaveLength(0);
+  });
+
+  it('is not public — no token, no answer', async () => {
+    const r = await fetch(`${baseUrl}${DOCS}/upload-policy`);
+    expect(r.status).toBe(401);
+  });
+});
+
 describe('mandate path is identical in both modes', () => {
   it('refuses docx and 6MB whether scanning is on or off', async () => {
     for (const mode of [scanOn, scanOff]) {

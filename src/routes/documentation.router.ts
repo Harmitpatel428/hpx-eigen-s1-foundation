@@ -10,13 +10,19 @@ import { ValidationError } from '../types/exceptions';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { CaseReportsService } from '../services/case-reports.service';
 import archiver from 'archiver';
-import { DOCUMENT_POLICY } from '../domain/document-upload';
+import {
+  DOCUMENT_POLICY,
+  SCAN_GATED_CONTENT_TYPES,
+  SCAN_GATED_REJECTION,
+  isScanGatedContentType,
+  effectiveDocumentContentTypes,
+} from '../domain/document-upload';
+import { virusScanService } from '../services/virus-scan.service';
 import { logger } from '../utils/logger';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FIRM_SOURCE_CHANNELS = ['WHATSAPP', 'EMAIL', 'PHYSICAL', 'FIRM_UPLOAD', 'OTHER'] as const;
 // Single source of truth with the service-layer gate — never a second hand-maintained copy.
-const DOC_MIME_ALLOWLIST = DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES;
 const DOC_MAX_BYTES = DOCUMENT_POLICY.MAX_FILE_SIZE_BYTES;
 
 /** One safe ZIP path segment: map every character illegal in a Windows filename
@@ -479,6 +485,26 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
 
   // ─── UNIFIED DOCUMENT FILES (firm direct upload) ─────────────────────────────
 
+  /** GET /api/v1/documentation/upload-policy — what the server will actually accept right now.
+   *  Staff-only (doc:upload) and deliberately NOT on the public /health: it reports whether virus
+   *  scanning is on, which is the difference between doc/xls/zip being accepted or refused. Gives an
+   *  operator the answer to "why was my .zip rejected" without reading deploy logs. */
+  router.get('/upload-policy', authMiddleware, permissionMiddleware('doc:upload'),
+    (req: Request, res: Response) => {
+      const virusScanEnabled = virusScanService.isEnabled();
+      res.json({ success: true, data: {
+        virusScanEnabled,
+        // Whether the flag COULD work: both clamd coordinates present. No connection is opened —
+        // a reachability probe would need new socket code, and the app fails closed on scan errors.
+        clamdConfigured: !!(process.env.CLAMD_HOST && process.env.CLAMD_PORT),
+        maxFileSizeBytes: DOCUMENT_POLICY.MAX_FILE_SIZE_BYTES,
+        allowedContentTypes: effectiveDocumentContentTypes(virusScanEnabled),
+        // Present only when they are being withheld — what enabling the scanner would unlock.
+        scanGatedContentTypes: virusScanEnabled ? [] : SCAN_GATED_CONTENT_TYPES,
+      } });
+    }
+  );
+
   /** POST /api/v1/documentation/cases/:caseId/files/upload-url */
   router.post('/cases/:caseId/files/upload-url', authMiddleware, permissionMiddleware('doc:upload'),
     async (req: Request, res: Response, next: NextFunction) => {
@@ -487,7 +513,14 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
         if (!UUID_RE.test(req.params.caseId)) throw new ValidationError('Invalid caseId.');
         const { fileName, contentType, fileSizeBytes } = req.body as { fileName?: string; contentType?: string; fileSizeBytes?: number };
         if (!fileName || typeof fileName !== 'string' || fileName.length < 1 || fileName.length > 255) throw new ValidationError('fileName is required (1-255 characters).');
-        if (!contentType || typeof contentType !== 'string' || !DOC_MIME_ALLOWLIST.includes(contentType)) throw new ValidationError(`contentType must be one of: ${DOC_MIME_ALLOWLIST.join(', ')}.`);
+        // Enumerate what is accepted RIGHT NOW, not the whole catalogue: with scanning off the
+        // scan-gated types are not on offer, and listing them here would promise what the service
+        // then refuses. Scan-gated types get the specific message whichever layer catches them.
+        const effectiveTypes = effectiveDocumentContentTypes(virusScanService.isEnabled());
+        if (!contentType || typeof contentType !== 'string' || !effectiveTypes.includes(contentType)) {
+          if (typeof contentType === 'string' && isScanGatedContentType(contentType)) throw new ValidationError(SCAN_GATED_REJECTION);
+          throw new ValidationError(`contentType must be one of: ${effectiveTypes.join(', ')}.`);
+        }
         if (typeof fileSizeBytes !== 'number' || !Number.isInteger(fileSizeBytes) || fileSizeBytes < 1 || fileSizeBytes > DOC_MAX_BYTES) throw new ValidationError(`fileSizeBytes must be an integer between 1 and ${DOC_MAX_BYTES}.`);
         await checkFirmUploadUrlAttempts(userId, tenantId);
         const result = await docFiles.uploadUrl({ tenantId, userId }, req.params.caseId, { fileName, contentType, fileSizeBytes });
