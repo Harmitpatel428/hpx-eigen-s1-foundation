@@ -10,12 +10,14 @@ import { ValidationError } from '../types/exceptions';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { CaseReportsService } from '../services/case-reports.service';
 import archiver from 'archiver';
+import { DOCUMENT_POLICY } from '../domain/document-upload';
 import { logger } from '../utils/logger';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FIRM_SOURCE_CHANNELS = ['WHATSAPP', 'EMAIL', 'PHYSICAL', 'FIRM_UPLOAD', 'OTHER'] as const;
-const DOC_MIME_ALLOWLIST = ['application/pdf', 'image/jpeg', 'image/png'];
-const DOC_MAX_BYTES = 5 * 1024 * 1024;
+// Single source of truth with the service-layer gate — never a second hand-maintained copy.
+const DOC_MIME_ALLOWLIST = DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES;
+const DOC_MAX_BYTES = DOCUMENT_POLICY.MAX_FILE_SIZE_BYTES;
 
 /** One safe ZIP path segment: map every character illegal in a Windows filename
  *  (/ \ : * ? " < > |) to '_', the same set sanitizeFileName() applies to storage keys. The colon is

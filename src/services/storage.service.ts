@@ -96,7 +96,9 @@ class StorageService {
   }
 
   /** Download the whole object into a Buffer. Used to stream a staged upload to
-   *  the virus scanner before promotion. Files are size-capped (<=5MB) upstream. */
+   *  the virus scanner before promotion. Size-capped upstream: 5 MB on the mandate
+   *  path, 25 MB on the document path (src/domain/document-upload.ts), so one concurrent
+   *  document upload can hold 25 MB resident here. */
   async getObjectBytes(key: string): Promise<Buffer> {
     const { client, bucket } = this.config();
     const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));

@@ -25,22 +25,20 @@ import {
   AppException,
   RetryTag,
 } from '../types/exceptions';
+import { sanitizeFileName } from '../domain/mandate';
 import {
-  MANDATE_POLICY,
-  sanitizeFileName,
-  isAllowedContentType,
-  matchesMagicBytes,
-} from '../domain/mandate';
+  DOCUMENT_POLICY,
+  DOCUMENT_ALLOWED_EXTENSIONS,
+  isAllowedDocumentContentType,
+  documentExtensionMatchesContentType,
+  matchesDocumentMagic,
+} from '../domain/document-upload';
 import { DocumentationService, type TenantContext } from './documentation.service';
 
 /** A 409 Conflict carrying a specific, human-readable message (ConflictError is fixed-message). */
 function conflict(message: string): AppException {
   return new AppException('CONFLICT', message, RetryTag.USER_ACTION_REQUIRED, 409);
 }
-
-// Document files reuse the mandate policy (5 MB; pdf/jpeg/png — the magic-byte
-// gate covers exactly these three; broader types are deferred pending gate work).
-const DOCUMENT_POLICY = MANDATE_POLICY;
 
 // R4/E3: file-lifecycle status machine for the unified Document. Distinct from the
 // requirement workflow (DocDocumentStatus). EXPIRED is manual-only; no background writer.
@@ -106,8 +104,13 @@ export class DocumentService {
     fileInfo: { fileName: string; contentType: string; fileSizeBytes: number },
   ) {
     await this.assertCaseExists(caseId, ctx.tenantId);
-    if (!isAllowedContentType(fileInfo.contentType)) {
+    if (!isAllowedDocumentContentType(fileInfo.contentType)) {
       throw new ValidationError(`File type ${fileInfo.contentType} is not accepted. Allowed: ${DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES.join(', ')}`);
+    }
+    // The signed URL binds this contentType, so an extension that disagrees with it would store
+    // bytes under a name that lies about them. Checked here, before a single byte is uploaded.
+    if (!documentExtensionMatchesContentType(fileInfo.fileName, fileInfo.contentType)) {
+      throw new ValidationError(`File name does not match the declared type ${fileInfo.contentType}. Allowed extensions: ${DOCUMENT_ALLOWED_EXTENSIONS.join(', ')}`);
     }
     if (fileInfo.fileSizeBytes > DOCUMENT_POLICY.MAX_FILE_SIZE_BYTES) {
       throw new ValidationError(`File size exceeds the ${DOCUMENT_POLICY.MAX_FILE_SIZE_BYTES} byte limit.`);
@@ -538,13 +541,13 @@ export class DocumentService {
       logger.warn({ ...ctx, reason: 'oversize', code: 400, sizeBytes: head.contentLength }, 'Document upload rejected: oversize');
       throw new ValidationError('Uploaded file exceeds the size limit.');
     }
-    if (!isAllowedContentType(head.contentType!)) {
+    if (!isAllowedDocumentContentType(head.contentType!)) {
       await storageService.deleteObject(stagingKey);
       logger.warn({ ...ctx, reason: 'content_type', code: 400 }, 'Document upload rejected: content type not accepted');
       throw new ValidationError('Uploaded file type is not accepted.');
     }
     const bytes = await storageService.getObjectBytes(stagingKey);
-    if (!matchesMagicBytes(head.contentType!, bytes)) {
+    if (!matchesDocumentMagic(head.contentType!, bytes)) {
       await storageService.deleteObject(stagingKey);
       logger.warn({ ...ctx, reason: 'magic_byte', code: 400 }, 'Document upload rejected: magic-byte mismatch');
       throw new ValidationError('Uploaded file content does not match its declared type.');
