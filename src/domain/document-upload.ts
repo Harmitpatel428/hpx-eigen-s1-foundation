@@ -82,8 +82,40 @@ export function documentExtension(fileName: string): string {
   return dot > 0 ? fileName.slice(dot).toLowerCase() : '';
 }
 
-export function isAllowedDocumentContentType(contentType: string): boolean {
-  return DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES.includes(contentType);
+/**
+ * Types whose only real defence is an active virus scan, so they are accepted ONLY while scanning
+ * is on: OLE2 .doc/.xls carry VBA macros, and a .zip is an opaque container whose payload nothing
+ * here inspects (application code never unpacks it). pdf / jpg / png / docx / xlsx stay allowed
+ * either way. docm / xlsm / svg / html / exe are never allowed, scanning or not.
+ */
+export const SCAN_GATED_CONTENT_TYPES: readonly string[] = [
+  'application/msword',
+  'application/vnd.ms-excel',
+  'application/zip',
+  'application/x-zip-compressed',
+];
+
+/** Message for a type that would be allowed if scanning were on. Actionable on purpose. */
+export const SCAN_GATED_REJECTION = 'DOC/XLS/ZIP require virus scanning; scanning is disabled.';
+
+export function isScanGatedContentType(contentType: string): boolean {
+  return SCAN_GATED_CONTENT_TYPES.includes(contentType);
+}
+
+/** The allowlist actually in force right now. Narrows itself when scanning is off. */
+export function effectiveDocumentContentTypes(scanEnabled: boolean): readonly string[] {
+  return scanEnabled
+    ? DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES
+    : DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES.filter((t) => !isScanGatedContentType(t));
+}
+
+/**
+ * scanEnabled is required, not optional: every caller must state which world it is in, so a new
+ * call site cannot quietly default to the permissive list. Re-read at the gate as well as at
+ * presign, so flipping the flag off mid-upload fails safe.
+ */
+export function isAllowedDocumentContentType(contentType: string, scanEnabled: boolean): boolean {
+  return effectiveDocumentContentTypes(scanEnabled).includes(contentType);
 }
 
 /** The declared content type must be one this extension is allowed to claim. */

@@ -29,7 +29,10 @@ import { sanitizeFileName } from '../domain/mandate';
 import {
   DOCUMENT_POLICY,
   DOCUMENT_ALLOWED_EXTENSIONS,
+  SCAN_GATED_REJECTION,
   isAllowedDocumentContentType,
+  isScanGatedContentType,
+  effectiveDocumentContentTypes,
   documentExtensionMatchesContentType,
   matchesDocumentMagic,
 } from '../domain/document-upload';
@@ -104,8 +107,10 @@ export class DocumentService {
     fileInfo: { fileName: string; contentType: string; fileSizeBytes: number },
   ) {
     await this.assertCaseExists(caseId, ctx.tenantId);
-    if (!isAllowedDocumentContentType(fileInfo.contentType)) {
-      throw new ValidationError(`File type ${fileInfo.contentType} is not accepted. Allowed: ${DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES.join(', ')}`);
+    const scanEnabled = virusScanService.isEnabled();
+    if (!isAllowedDocumentContentType(fileInfo.contentType, scanEnabled)) {
+      if (isScanGatedContentType(fileInfo.contentType)) throw new ValidationError(SCAN_GATED_REJECTION);
+      throw new ValidationError(`File type ${fileInfo.contentType} is not accepted. Allowed: ${effectiveDocumentContentTypes(scanEnabled).join(', ')}`);
     }
     // The signed URL binds this contentType, so an extension that disagrees with it would store
     // bytes under a name that lies about them. Checked here, before a single byte is uploaded.
@@ -541,10 +546,14 @@ export class DocumentService {
       logger.warn({ ...ctx, reason: 'oversize', code: 400, sizeBytes: head.contentLength }, 'Document upload rejected: oversize');
       throw new ValidationError('Uploaded file exceeds the size limit.');
     }
-    if (!isAllowedDocumentContentType(head.contentType!)) {
+    // Re-read the flag here, not at presign only: if scanning is switched off between the
+    // presigned PUT and this confirm, the staged object is dropped and the upload is refused.
+    const scanEnabled = virusScanService.isEnabled();
+    if (!isAllowedDocumentContentType(head.contentType!, scanEnabled)) {
       await storageService.deleteObject(stagingKey);
-      logger.warn({ ...ctx, reason: 'content_type', code: 400 }, 'Document upload rejected: content type not accepted');
-      throw new ValidationError('Uploaded file type is not accepted.');
+      const gated = isScanGatedContentType(head.contentType!);
+      logger.warn({ ...ctx, reason: gated ? 'scan_gated_type' : 'content_type', code: 400, scanEnabled }, 'Document upload rejected: content type not accepted');
+      throw new ValidationError(gated ? SCAN_GATED_REJECTION : 'Uploaded file type is not accepted.');
     }
     const bytes = await storageService.getObjectBytes(stagingKey);
     if (!matchesDocumentMagic(head.contentType!, bytes)) {

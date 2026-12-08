@@ -6,7 +6,10 @@
 import { describe, it, expect } from '@jest/globals';
 import {
   DOCUMENT_POLICY,
+  SCAN_GATED_CONTENT_TYPES,
   isAllowedDocumentContentType,
+  isScanGatedContentType,
+  effectiveDocumentContentTypes,
   documentExtensionMatchesContentType,
   matchesDocumentMagic,
 } from '../../src/domain/document-upload';
@@ -29,17 +32,36 @@ describe('document upload policy', () => {
     expect(MANDATE_POLICY.MAX_FILE_SIZE_BYTES).toBe(5 * 1024 * 1024);
   });
 
-  it('accepts exactly the eight document types and nothing else', () => {
+  it('accepts exactly the eight document types when scanning is ON, and nothing else', () => {
     for (const ct of ['application/pdf', 'image/jpeg', 'image/png', 'application/msword', DOCX,
       'application/vnd.ms-excel', XLSX, 'application/zip', 'application/x-zip-compressed']) {
-      expect(isAllowedDocumentContentType(ct)).toBe(true);
+      expect(isAllowedDocumentContentType(ct, true)).toBe(true);
     }
     // svg/html carry active content; exe is executable; docm/xlsm are macro-enabled.
+    // None of these is ever allowed, with scanning on or off.
     for (const ct of ['image/svg+xml', 'text/html', 'application/x-msdownload',
       'application/vnd.ms-word.document.macroEnabled.12',
       'application/vnd.ms-excel.sheet.macroEnabled.12', 'text/plain', '']) {
-      expect(isAllowedDocumentContentType(ct)).toBe(false);
+      expect(isAllowedDocumentContentType(ct, true)).toBe(false);
+      expect(isAllowedDocumentContentType(ct, false)).toBe(false);
     }
+  });
+
+  it('withholds doc/xls/zip while scanning is OFF and keeps the other five', () => {
+    for (const ct of SCAN_GATED_CONTENT_TYPES) {
+      expect(isScanGatedContentType(ct)).toBe(true);
+      expect(isAllowedDocumentContentType(ct, true)).toBe(true);
+      expect(isAllowedDocumentContentType(ct, false)).toBe(false);   // the stop-ship gap
+    }
+    // OOXML is a ZIP container but is NOT scan-gated: no macros without the docm/xlsm type.
+    for (const ct of ['application/pdf', 'image/jpeg', 'image/png', DOCX, XLSX]) {
+      expect(isScanGatedContentType(ct)).toBe(false);
+      expect(isAllowedDocumentContentType(ct, false)).toBe(true);
+    }
+    expect(effectiveDocumentContentTypes(true)).toHaveLength(9);     // 8 types, zip has 2 MIMEs
+    expect(effectiveDocumentContentTypes(false)).toHaveLength(5);
+    expect([...effectiveDocumentContentTypes(false)])
+      .toEqual(['application/pdf', 'image/jpeg', 'image/png', DOCX, XLSX]);
   });
 
   it('keeps the mandate allowlist narrow — widening documents must not widen mandate', () => {
