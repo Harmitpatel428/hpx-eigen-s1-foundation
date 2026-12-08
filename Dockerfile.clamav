@@ -12,7 +12,7 @@
 #   * The app applies pending schema at startup (see supervisord.conf),
 #     preserving the behavior of the existing Dockerfile.
 # ─────────────────────────────────────────────────────────────────────────────
-FROM node:20-bookworm-slim
+FROM node:26-bookworm-slim
 
 # clamd (scanner), freshclam (updater), supervisor (process mgr), and
 # ca-certificates (slim image omits it; freshclam needs it for HTTPS DB downloads).
