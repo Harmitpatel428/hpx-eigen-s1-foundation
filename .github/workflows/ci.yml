@@ -50,3 +50,17 @@ jobs:
         run: npm run drift:check
         env:
           SHADOW_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/drift_shadow
+
+  audit:
+    runs-on: ubuntu-latest
+    # Fails on ANY production advisory. Deliberately --omit=dev: the dev-only
+    # glob@7 findings under jest are accepted and documented in
+    # docs/security/dependency-risk-acceptance.md, and must not block every PR.
+    # Deliberately no --audit-level: nothing is hidden behind a threshold.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Production dependency audit
+        run: npm ci --omit=dev && npm audit --omit=dev
