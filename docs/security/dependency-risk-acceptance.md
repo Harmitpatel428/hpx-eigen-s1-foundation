@@ -166,4 +166,4 @@ these occurs:
 - major, production or build-engine: close on sight; take as a planned migration when a security or feature need arises.
 - Security-labelled Dependabot updates are never closed on sight.
 - Library majors are never suppressed via dependabot.yml ignore (that could delay security-relevant majors); docker node majors are suppressed because runtime upgrades are planned migrations.
-- Grouped PRs: every member must satisfy this policy, else close the group.
+- Grouped PRs: apply the strictest member's path; close the group if any member is close-on-sight; merge only when every member is individually mergeable, with explicit approval where a member requires it.
