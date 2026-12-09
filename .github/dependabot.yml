@@ -15,3 +15,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # Runtime major upgrades are planned migrations with their own
+      # verification, not Dependabot-driven. Library majors are deliberately
+      # NOT suppressed here: they re-triage per the dependency playbook so a
+      # security-relevant major is never silently delayed.
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
