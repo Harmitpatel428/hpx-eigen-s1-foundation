@@ -157,3 +157,13 @@ these occurs:
 | Date | Reviewer | Outcome |
 |---|---|---|
 | 2026-12-08 | initial acceptance | 18 dev-only moderates accepted; production at 0 |
+
+---
+
+## Dependabot triage policy
+- minor/patch: verify in isolation (npm ci; npm audit and --omit=dev; build; full test suite) against main's baseline; merge on exact match.
+- major, dev-only: verify; merge only on explicit approval with fully green evidence.
+- major, production or build-engine: close on sight; take as a planned migration when a security or feature need arises.
+- Security-labelled Dependabot updates are never closed on sight.
+- Library majors are never suppressed via dependabot.yml ignore (that could delay security-relevant majors); docker node majors are suppressed because runtime upgrades are planned migrations.
+- Grouped PRs: every member must satisfy this policy, else close the group.
