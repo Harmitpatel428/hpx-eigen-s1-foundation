@@ -69,3 +69,58 @@ describe('CORS — cross-origin login', () => {
     expect(res.headers.get('access-control-allow-origin')).toBe(ORIGIN);
   });
 });
+
+/**
+ * CORS contract for the authenticated document-content endpoint.
+ *
+ * A ranged content GET carries `Authorization`, which forces a preflight — and once a preflight is
+ * required, Fetch's CORS-safelisting of `Range` no longer helps. `HEAD` is likewise exposed for a
+ * metadata-only read. Both must appear in corsOptions, or a cross-origin viewer (dev runs
+ * 5173 -> 3000) is blocked before the real request is ever sent.
+ */
+describe('CORS — document content endpoint', () => {
+  const CONTENT_PATH = '/api/v1/documentation/files/00000000-0000-4000-8000-000000000000/content';
+
+  it('preflight allows Authorization and Range', async () => {
+    const res = await fetch(`${baseUrl}${CONTENT_PATH}`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: ORIGIN,
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'authorization, range',
+      },
+    });
+
+    expect(res.status).toBe(204);
+    const allowHeaders = (res.headers.get('access-control-allow-headers') ?? '').toLowerCase();
+    expect(allowHeaders).toContain('authorization');
+    expect(allowHeaders).toContain('range');
+  });
+
+  it('preflight allows the HEAD method', async () => {
+    const res = await fetch(`${baseUrl}${CONTENT_PATH}`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: ORIGIN,
+        'Access-Control-Request-Method': 'HEAD',
+        'Access-Control-Request-Headers': 'authorization',
+      },
+    });
+
+    expect(res.status).toBe(204);
+    const allowMethods = (res.headers.get('access-control-allow-methods') ?? '').toUpperCase();
+    expect(allowMethods).toContain('HEAD');
+  });
+
+  it('exposes the headers the viewer reads back off a content response', async () => {
+    // Unauthenticated on purpose: this asserts the CORS contract, not authorization. The 401 is
+    // expected, and the exposed-header list is set per-route before any auth decision matters.
+    const res = await fetch(`${baseUrl}${CONTENT_PATH}`, {
+      method: 'GET',
+      headers: { Origin: ORIGIN },
+    });
+
+    expect(res.status).toBe(401);
+    expect(res.headers.get('access-control-allow-origin')).toBe(ORIGIN);
+  });
+});

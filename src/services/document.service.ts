@@ -275,6 +275,50 @@ export class DocumentService {
     return { viewUrl: url, fileName: doc.name, contentType: doc.mimeType, sizeBytes: doc.sizeBytes, expiresAt };
   }
 
+  // ─── content (authenticated streaming) ──────────────────────────
+
+  /**
+   * The row needed to stream a document's bytes. Uses the SAME view predicate as getViewUrl
+   * (tenant + soft-delete + the assignedTo|processAssignedTo|lead.ownerId union when scoped), so an
+   * out-of-scope, cross-tenant or absent document all read as not-found — one 404, no existence oracle.
+   *
+   * originalFilename, never `name`: the display name may be a requirement label ("PAN Card") with no
+   * extension — the same trap the Download-All ZIP hit.
+   * sizeBytes is loaded so an unsatisfiable Range can answer 416 with a wildcard Content-Range
+   * built from the row we already have — no extra R2 call on the error path.
+   */
+  async getForContent(ctx: TenantContext, documentId: string, opts: { restrictToUserId?: string } = {}) {
+    const doc = await this.prisma.document.findFirst({
+      where: {
+        id: documentId, tenantId: ctx.tenantId, deletedAt: null,
+        ...(opts.restrictToUserId ? { case: { OR: [
+          { assignedTo: opts.restrictToUserId },
+          { processAssignedTo: opts.restrictToUserId },
+          { lead: { ownerId: opts.restrictToUserId } },
+        ] } } : {}),
+      },
+      select: { storageKey: true, originalFilename: true, mimeType: true, sizeBytes: true },
+    });
+    if (!doc) throw new ResourceNotFoundError();
+    return doc;
+  }
+
+  /** Audit a single-document content read. Outcome taxonomy is the caller's (see router). */
+  async auditContentRead(
+    ctx: TenantContext,
+    documentId: string,
+    outcome: string,
+    meta: Record<string, unknown> = {},
+  ): Promise<void> {
+    await this.audit.log({
+      tenantId: ctx.tenantId, eventType: `DOCUMENT_CONTENT_${outcome}`,
+      entityType: 'Document', entityId: documentId, actorUserId: ctx.userId,
+      actorIp: meta.actorIp as string | undefined,
+      actorUserAgent: meta.actorUserAgent as string | undefined,
+      operation: 'READ', payload: meta,
+    });
+  }
+
   // ─── Download all (streaming ZIP) ───────────────────────────────────────────
 
   /** Documents for a staff "Download All", using the SAME view predicate as getViewUrl: doc:view + the optional

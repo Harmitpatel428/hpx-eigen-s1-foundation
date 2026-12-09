@@ -82,11 +82,11 @@ class StorageService {
     return { url, expiresAt: new Date(Date.now() + expiresIn * 1000) };
   }
 
-  async headObject(key: string): Promise<{ exists: boolean; contentLength?: number; contentType?: string }> {
+  async headObject(key: string): Promise<{ exists: boolean; contentLength?: number; contentType?: string; etag?: string }> {
     const { client, bucket } = this.config();
     try {
       const res = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
-      return { exists: true, contentLength: res.ContentLength, contentType: res.ContentType };
+      return { exists: true, contentLength: res.ContentLength, contentType: res.ContentType, etag: res.ETag };
     } catch (err: any) {
       if (err.name === 'NotFound' || err.$metadata?.httpStatusCode === 404) {
         return { exists: false };
@@ -107,13 +107,39 @@ class StorageService {
     return Buffer.from(await body.transformToByteArray());
   }
 
-  /** Stream an object's bytes (no whole-file buffering) — the SDK v3 Node runtime returns Body as a Readable.
-   *  Used to pipe each document into a streaming ZIP without staging large files in memory or on disk. */
-  async getObjectStream(key: string): Promise<Readable> {
+  /**
+   * One read of an object, optionally ranged. `range` is forwarded to R2 verbatim when present —
+   * the CALLER decides what is forwardable (see the single-byte-range syntax gate in
+   * documentation.router.ts); this method never inspects or rewrites it. R2 then answers 206 with
+   * ContentRange set, or throws InvalidRange when the range is syntactically valid but
+   * unsatisfiable. Pass `undefined` for a full-body read.
+   *
+   * The SDK v3 Node runtime returns Body as a Readable, so nothing is buffered here: the caller
+   * pipes it straight to a socket.
+   */
+  async getObject(key: string, range?: string): Promise<{
+    body: Readable;
+    contentLength?: number;
+    contentRange?: string;
+    contentType?: string;
+    etag?: string;
+  }> {
     const { client, bucket } = this.config();
-    const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key, Range: range }));
     if (!res.Body) throw new Error('R2 object body is empty.');
-    return res.Body as Readable;
+    return {
+      body: res.Body as Readable,
+      contentLength: res.ContentLength,
+      contentRange: res.ContentRange,
+      contentType: res.ContentType,
+      etag: res.ETag,
+    };
+  }
+
+  /** Stream an object's bytes (no whole-file buffering). Used to pipe each document into a
+   *  streaming ZIP without staging large files in memory or on disk. */
+  async getObjectStream(key: string): Promise<Readable> {
+    return (await this.getObject(key)).body;
   }
 
   async deleteObject(key: string): Promise<void> {

@@ -107,8 +107,11 @@ const corsOptions = {
     if (!origin || allowedOrigins.includes(origin) || (origin && /^https:\/\/hpx-eigen-frontend[^.]*\.vercel\.app$/.test(origin))) { callback(null, true); }
     else { callback(new Error('CORS: origin not allowed')); }
   },
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'x-tenant-id', 'x-department-id', 'x-department-context', 'x-correlation-id'],
+  // HEAD: the document-content endpoint exposes it for a metadata-only read (cheaper than GET,
+  // no R2 egress). Range: a ranged content GET carries Authorization, which forces a preflight,
+  // and Fetch's CORS-safelisting of Range does not survive one.
+  methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Range', 'x-tenant-id', 'x-department-id', 'x-department-context', 'x-correlation-id'],
   credentials: true,
   optionsSuccessStatus: 204
 };

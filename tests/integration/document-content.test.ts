@@ -1,0 +1,485 @@
+/**
+ * GET|HEAD /documentation/files/:id/content — authenticated R2 streaming (HTTP integration).
+ *
+ * Replaces the presigned-GET view URL. Asserts the whole contract: authN, the queue-union ACL,
+ * cross-tenant isolation, the Range syntax gate, storage-error mapping, serve-time Content-Type /
+ * Content-Disposition, cache headers, stream teardown, audit dedupe, and that a Range storm
+ * cannot 429 a legitimate viewer.
+ */
+
+import 'dotenv/config';
+import { describe, it, beforeAll, afterAll, beforeEach, expect } from '@jest/globals';
+import { PrismaClient, UserStatus, ScopeType } from '@prisma/client';
+import * as crypto from 'crypto';
+import * as http from 'http';
+import * as bcryptjs from 'bcryptjs';
+import * as jwt from 'jsonwebtoken';
+import { Readable } from 'stream';
+import express, { Request, Response, NextFunction } from 'express';
+
+import { createDocumentationRouter } from '../../src/routes/documentation.router';
+import { AppException } from '../../src/types/exceptions';
+import { storageService } from '../../src/services/storage.service';
+import { __resetGrantWindow } from '../../src/routes/document-content.helper';
+
+const prisma = new PrismaClient();
+const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
+
+let server: http.Server;
+let baseUrl: string;
+const trackedTenants: string[] = [];
+
+function uid() { return crypto.randomUUID(); }
+
+const ipSeq = { n: crypto.randomBytes(2).readUInt16BE(0) };
+function testIp(): string {
+  const n = ipSeq.n++ % 65536;
+  return `10.${(n >> 8) & 0xff}.${n & 0xff}.1`;
+}
+
+// ── R2 stand-in. Bytes per storageKey; getObject honours a single byte range the way R2 does,
+//    including throwing InvalidRange for an unsatisfiable one. Call log lets us assert the gate.
+const store = new Map<string, Buffer>();
+let getObjectCalls: Array<{ key: string; range?: string }> = [];
+let headObjectCalls: string[] = [];
+let forceError: { name?: string; httpStatusCode?: number } | null = null;
+
+function parseRange(range: string, size: number): { start: number; end: number } | null {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (!m) return null;
+  if (m[1] === '') {                                   // suffix: last N bytes
+    const n = Number(m[2]);
+    if (n === 0) return null;
+    return { start: Math.max(0, size - n), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  const end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  if (start >= size || start > end) return null;       // unsatisfiable
+  return { start, end };
+}
+
+beforeAll(async () => {
+  jest.spyOn(storageService, 'getObject').mockImplementation(async (key: string, range?: string) => {
+    getObjectCalls.push({ key, range });
+    if (forceError) {
+      const e = new Error('forced') as Error & { name: string; $metadata?: { httpStatusCode?: number } };
+      e.name = forceError.name ?? 'Error';
+      if (forceError.httpStatusCode) e.$metadata = { httpStatusCode: forceError.httpStatusCode };
+      throw e;
+    }
+    const buf = store.get(key);
+    if (!buf) {
+      const e = new Error('no such key') as Error & { name: string };
+      e.name = 'NoSuchKey';
+      throw e;
+    }
+    if (range) {
+      const r = parseRange(range, buf.length);
+      if (!r) {
+        const e = new Error('bad range') as Error & { name: string };
+        e.name = 'InvalidRange';
+        throw e;
+      }
+      const slice = buf.subarray(r.start, r.end + 1);
+      return {
+        body: Readable.from(slice), contentLength: slice.length,
+        contentRange: `bytes ${r.start}-${r.end}/${buf.length}`,
+        contentType: 'application/pdf', etag: '"etag-1"',
+      };
+    }
+    return {
+      body: Readable.from(buf), contentLength: buf.length,
+      contentRange: undefined, contentType: 'application/pdf', etag: '"etag-1"',
+    };
+  });
+
+  jest.spyOn(storageService, 'headObject').mockImplementation(async (key: string) => {
+    headObjectCalls.push(key);
+    const buf = store.get(key);
+    return buf
+      ? { exists: true, contentLength: buf.length, contentType: 'application/pdf', etag: '"etag-1"' }
+      : { exists: false };
+  });
+
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json());
+  app.use('/api/v1/documentation', createDocumentationRouter(prisma));
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AppException) { res.status(err.httpStatus).json({ code: err.code, message: err.message }); return; }
+    res.status(500).json({ code: 'INTERNAL_ERROR', message: 'Unexpected error' });
+  });
+  server = http.createServer(app);
+  await new Promise<void>(res => server.listen(0, '127.0.0.1', res));
+  baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+}, 30_000);
+
+afterAll(async () => {
+  await new Promise<void>(res => server.close(() => res()));
+  for (const tenantId of trackedTenants) {
+    await prisma.auditLog.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.session.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.docCase.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.lead.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.userRole.deleteMany({ where: { user: { tenantId } } }).catch(() => {});
+    await prisma.rolePermission.deleteMany({ where: { role: { tenantId } } }).catch(() => {});
+    await prisma.role.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.user.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.tenant.deleteMany({ where: { id: tenantId } }).catch(() => {});
+  }
+  await prisma.$disconnect();
+}, 60_000);
+
+beforeEach(() => {
+  getObjectCalls = []; headObjectCalls = []; forceError = null;
+  __resetGrantWindow();
+});
+
+const pw = bcryptjs.hashSync('Password1!', 4);
+
+async function makeSession(userId: string, tenantId: string, status: 'ACTIVE' | 'REVOKED' = 'ACTIVE'): Promise<string> {
+  const sessionId = uid();
+  await prisma.session.create({
+    data: {
+      id: sessionId, userId, tenantId, status,
+      expiresAt: new Date(Date.now() + 3_600_000), ipAddress: '127.0.0.1',
+      refreshTokenHash: crypto.createHash('sha256').update(uid()).digest('hex'),
+    },
+  });
+  return jwt.sign({ sessionId, userId, tenantId }, JWT_SECRET, { expiresIn: '1h' });
+}
+
+async function permId(slug: string): Promise<string> {
+  const p = await prisma.permission.findFirst({ where: { slug } });
+  if (!p) throw new Error(`Permission '${slug}' not seeded.`);
+  return p.id;
+}
+
+async function mkUser(tenantId: string, slugs: string[]) {
+  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}` } });
+  for (const slug of slugs) {
+    await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: await permId(slug) } });
+  }
+  const user = await prisma.user.create({
+    data: { id: uid(), tenantId, email: `u-${uid()}@test.invalid`, password: pw, status: UserStatus.ACTIVE },
+  });
+  await prisma.userRole.create({ data: { userId: user.id, roleId: role.id, scopeType: ScopeType.ORGANIZATION } });
+  return { user, token: await makeSession(user.id, tenantId) };
+}
+
+async function mkCase(
+  tenantId: string, createdBy: string,
+  o: { ownerId?: string; assignedTo?: string } = {},
+  doc: { name?: string; mime?: string; bytes?: Buffer; registerBytes?: boolean } = {},
+) {
+  const lead = await prisma.lead.create({
+    data: { tenantId, firstName: 'L', lastName: uid().slice(0, 6), ownerId: o.ownerId ?? null },
+  });
+  const c = await prisma.docCase.create({
+    data: { tenantId, leadId: lead.id, createdBy, assignedTo: o.assignedTo ?? null },
+    select: { id: true },
+  });
+  const bytes = doc.bytes ?? Buffer.from('%PDF-1.7 hello world');
+  const storageKey = `k/${uid()}`;
+  if (doc.registerBytes !== false) store.set(storageKey, bytes);
+  const d = await prisma.document.create({
+    data: {
+      tenantId, caseId: c.id, category: 'GENERAL',
+      name: doc.name ?? 'PAN Card', originalFilename: doc.name ?? 'statement.pdf',
+      storageKey, mimeType: doc.mime ?? 'application/pdf', sizeBytes: bytes.length,
+      sourceChannel: 'FIRM_UPLOAD', uploadedByParty: 'FIRM',
+    },
+    select: { id: true },
+  });
+  return { caseId: c.id, docId: d.id, bytes, storageKey };
+}
+
+async function mkTenant(label: string) {
+  const tenantId = uid();
+  trackedTenants.push(tenantId);
+  await prisma.tenant.create({ data: { id: tenantId, name: `${label}-${tenantId.slice(0, 8)}` } });
+  return tenantId;
+}
+
+type Res = { status: number; headers: Headers; buf: Buffer; text: string };
+
+async function req(method: 'GET' | 'HEAD', docId: string, token?: string, headers: Record<string, string> = {}): Promise<Res> {
+  const res = await fetch(`${baseUrl}/api/v1/documentation/files/${docId}/content`, {
+    method,
+    headers: { 'X-Forwarded-For': testIp(), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+  });
+  const buf = Buffer.from(await res.arrayBuffer());
+  return { status: res.status, headers: res.headers, buf, text: buf.toString('utf8') };
+}
+
+describe('document content endpoint', () => {
+  describe('authentication and authorization', () => {
+    it('401 without a token (GET and HEAD)', async () => {
+      const t = await mkTenant('c-anon');
+      const owner = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, owner.user.id, { assignedTo: owner.user.id });
+      expect((await req('GET', docId)).status).toBe(401);
+      expect((await req('HEAD', docId)).status).toBe(401);
+    });
+
+    it('403 for a staff token lacking doc:view', async () => {
+      const t = await mkTenant('c-403');
+      const owner = await mkUser(t, ['doc:view']);
+      const nope = await mkUser(t, ['doc:preset:view']);
+      const { docId } = await mkCase(t, owner.user.id, { assignedTo: owner.user.id });
+      expect((await req('GET', docId, nope.token)).status).toBe(403);
+    });
+
+    it('401 for a revoked session', async () => {
+      const t = await mkTenant('c-revoked');
+      const owner = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, owner.user.id, { assignedTo: owner.user.id });
+      const dead = await makeSession(owner.user.id, t, 'REVOKED');
+      expect((await req('GET', docId, dead)).status).toBe(401);
+    });
+
+    it('404 for an out-of-scope document (GET and HEAD)', async () => {
+      const t = await mkTenant('c-scope');
+      const me = await mkUser(t, ['doc:view']);
+      const other = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, other.user.id, { assignedTo: other.user.id, ownerId: other.user.id });
+      expect((await req('GET', docId, me.token)).status).toBe(404);
+      expect((await req('HEAD', docId, me.token)).status).toBe(404);
+    });
+
+    it('200 for assigned / lead-owned, and for a doc:case:view-all holder', async () => {
+      const t = await mkTenant('c-ok');
+      const me = await mkUser(t, ['doc:view']);
+      const other = await mkUser(t, ['doc:view']);
+      const viewAll = await mkUser(t, ['doc:view', 'doc:case:view-all']);
+      const assigned = await mkCase(t, other.user.id, { assignedTo: me.user.id });
+      const owned = await mkCase(t, other.user.id, { ownerId: me.user.id });
+      const foreign = await mkCase(t, other.user.id, { assignedTo: other.user.id, ownerId: other.user.id });
+      expect((await req('GET', assigned.docId, me.token)).status).toBe(200);
+      expect((await req('GET', owned.docId, me.token)).status).toBe(200);
+      expect((await req('GET', foreign.docId, viewAll.token)).status).toBe(200);
+    });
+
+    it('404 for another tenant\'s document id (cross-tenant IDOR)', async () => {
+      const tA = await mkTenant('c-xa');
+      const tB = await mkTenant('c-xb');
+      const a = await mkUser(tA, ['doc:view', 'doc:case:view-all']);
+      const bOwner = await mkUser(tB, ['doc:view']);
+      const victim = await mkCase(tB, bOwner.user.id, { assignedTo: bOwner.user.id });
+      expect((await req('GET', victim.docId, a.token)).status).toBe(404);
+    });
+
+    it('400 for a malformed document id', async () => {
+      const t = await mkTenant('c-uuid');
+      const me = await mkUser(t, ['doc:view']);
+      const res = await fetch(`${baseUrl}/api/v1/documentation/files/..%2F..%2Fetc/content`, {
+        headers: { Authorization: `Bearer ${me.token}`, 'X-Forwarded-For': testIp() },
+      });
+      expect([400, 404]).toContain(res.status);
+      expect(getObjectCalls).toHaveLength(0); // no key ever reached storage
+    });
+  });
+
+  describe('body, headers and Range', () => {
+    it('200 streams the full body with Content-Length and no-store', async () => {
+      const t = await mkTenant('c-full');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const r = await req('GET', docId, me.token);
+      expect(r.status).toBe(200);
+      expect(r.buf.equals(bytes)).toBe(true);
+      expect(r.headers.get('content-length')).toBe(String(bytes.length));
+      expect(r.headers.get('cache-control')).toBe('private, no-store');
+      expect(r.headers.get('accept-ranges')).toBe('bytes');
+      expect(r.headers.get('etag')).toBe('"etag-1"');
+      expect(r.headers.get('content-range')).toBeNull();
+      expect(getObjectCalls[0].range).toBeUndefined();
+    });
+
+    it('206 for a single valid range, with the right Content-Range and slice', async () => {
+      const t = await mkTenant('c-206');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const r = await req('GET', docId, me.token, { Range: 'bytes=0-3' });
+      expect(r.status).toBe(206);
+      expect(r.headers.get('content-range')).toBe(`bytes 0-3/${bytes.length}`);
+      expect(r.headers.get('content-length')).toBe('4');
+      expect(r.buf.equals(bytes.subarray(0, 4))).toBe(true);
+    });
+
+    it('forwards a suffix and an open-ended range verbatim', async () => {
+      const t = await mkTenant('c-suffix');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      expect((await req('GET', docId, me.token, { Range: 'bytes=-5' })).status).toBe(206);
+      expect(getObjectCalls.at(-1)!.range).toBe('bytes=-5');
+      expect((await req('GET', docId, me.token, { Range: 'bytes=2-' })).status).toBe(206);
+      expect(getObjectCalls.at(-1)!.range).toBe('bytes=2-');
+    });
+
+    it('416 with a wildcard Content-Range for an unsatisfiable range', async () => {
+      const t = await mkTenant('c-416');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const r = await req('GET', docId, me.token, { Range: `bytes=${bytes.length + 50}-` });
+      expect(r.status).toBe(416);
+      expect(r.headers.get('content-range')).toBe(`bytes */${bytes.length}`);
+      expect(r.headers.get('accept-ranges')).toBe('bytes');
+    });
+
+    it('STRIPS multi-range, malformed and foreign-unit Range headers -> 200 full body', async () => {
+      const t = await mkTenant('c-gate');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      // NB: a TRAILING space ('bytes=0-3 ') cannot be tested here — Node's HTTP parser strips
+      // optional surrounding whitespace from field values (RFC 9110 §5.5), so the gate would
+      // correctly see a well-formed 'bytes=0-3'. Whitespace handling is unit-tested directly
+      // in tests/unit/document-content-helper.test.ts. Internal space DOES survive the wire.
+      for (const bad of ['bytes=0-3,8-11', 'bytes=abc', 'bytes=', 'items=0-9', 'bytes =0-3', 'bytes=1-2-3']) {
+        const r = await req('GET', docId, me.token, { Range: bad });
+        expect({ bad, status: r.status }).toEqual({ bad, status: 200 });
+        expect({ bad, range: getObjectCalls.at(-1)!.range }).toEqual({ bad, range: undefined });
+        expect(r.buf.equals(bytes)).toBe(true);
+      }
+    });
+  });
+
+  describe('serve-time Content-Type and Content-Disposition', () => {
+    it('inline only for pdf/jpeg/png', async () => {
+      const t = await mkTenant('c-inline');
+      const me = await mkUser(t, ['doc:view', 'doc:case:view-all']);
+      for (const mime of ['application/pdf', 'image/jpeg', 'image/png']) {
+        const { docId } = await mkCase(t, me.user.id, {}, { mime });
+        const r = await req('GET', docId, me.token);
+        expect({ mime, cd: r.headers.get('content-disposition')!.split(';')[0] }).toEqual({ mime, cd: 'inline' });
+        expect(r.headers.get('content-type')).toBe(mime);
+      }
+    });
+
+    it('forces attachment for Office and ZIP types', async () => {
+      const t = await mkTenant('c-attach');
+      const me = await mkUser(t, ['doc:view', 'doc:case:view-all']);
+      const types = [
+        'application/msword', 'application/vnd.ms-excel', 'application/zip',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ];
+      for (const mime of types) {
+        const { docId } = await mkCase(t, me.user.id, {}, { mime });
+        const r = await req('GET', docId, me.token);
+        expect({ mime, cd: r.headers.get('content-disposition')!.split(';')[0] }).toEqual({ mime, cd: 'attachment' });
+      }
+    });
+
+    it('never echoes an unrecognised stored MIME, and never renders html/svg inline', async () => {
+      const t = await mkTenant('c-mime');
+      const me = await mkUser(t, ['doc:view', 'doc:case:view-all']);
+      for (const mime of ['text/html', 'image/svg+xml', 'application/x-evil']) {
+        const { docId } = await mkCase(t, me.user.id, {}, { mime });
+        const r = await req('GET', docId, me.token);
+        expect({ mime, ct: r.headers.get('content-type') }).toEqual({ mime, ct: 'application/octet-stream' });
+        expect(r.headers.get('content-disposition')!.startsWith('attachment')).toBe(true);
+      }
+    });
+
+    it('strips CR/LF and quotes from the filename (header injection)', async () => {
+      const t = await mkTenant('c-crlf');
+      const me = await mkUser(t, ['doc:view', 'doc:case:view-all']);
+      const evil = 'a"b\r\nX-Injected: 1\r\n.pdf';
+      const { docId } = await mkCase(t, me.user.id, {}, { name: evil });
+      const r = await req('GET', docId, me.token);
+      expect(r.status).toBe(200);
+      expect(r.headers.get('x-injected')).toBeNull();
+      const cd = r.headers.get('content-disposition')!;
+      expect(cd).not.toMatch(/[\r\n]/);
+      expect(cd.match(/"/g)!).toHaveLength(2); // only the quoted-string delimiters
+    });
+  });
+
+  describe('storage error mapping', () => {
+    it('404 when the R2 object is absent', async () => {
+      const t = await mkTenant('c-missing');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id }, { registerBytes: false });
+      expect((await req('GET', docId, me.token)).status).toBe(404);
+      expect((await req('HEAD', docId, me.token)).status).toBe(404);
+    });
+
+    it('503 for a generic storage error - never 416, never 404', async () => {
+      const t = await mkTenant('c-503');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      forceError = { name: 'InternalError', httpStatusCode: 500 };
+      const r = await req('GET', docId, me.token);
+      expect(r.status).toBe(503);
+      expect(r.text).not.toMatch(/storageKey|k\//); // no key leakage
+    });
+  });
+
+  describe('HEAD', () => {
+    it('returns headers with no body and never calls getObject', async () => {
+      const t = await mkTenant('c-head');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const r = await req('HEAD', docId, me.token);
+      expect(r.status).toBe(200);
+      expect(r.buf).toHaveLength(0);
+      expect(r.headers.get('content-length')).toBe(String(bytes.length));
+      expect(r.headers.get('cache-control')).toBe('private, no-store');
+      expect(getObjectCalls).toHaveLength(0);
+      expect(headObjectCalls).toHaveLength(1);
+    });
+
+    it('ignores a Range header: no 206, no Content-Range', async () => {
+      const t = await mkTenant('c-headrange');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const r = await req('HEAD', docId, me.token, { Range: 'bytes=0-3' });
+      expect(r.status).toBe(200);
+      expect(r.headers.get('content-range')).toBeNull();
+    });
+  });
+
+  describe('rate limiting and audit dedupe', () => {
+    it('a Range storm over one document does not 429 and yields one grant row', async () => {
+      const t = await mkTenant('c-storm');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+
+      await req('HEAD', docId, me.token);
+      const statuses: number[] = [];
+      for (let i = 0; i < 40; i++) {
+        statuses.push((await req('GET', docId, me.token, { Range: `bytes=${i % 8}-${(i % 8) + 1}` })).status);
+      }
+      expect(statuses.every(s => s === 206)).toBe(true);
+      expect(statuses).not.toContain(429);
+
+      const grants = await prisma.auditLog.count({
+        where: { tenantId: t, entityId: docId, eventType: 'DOCUMENT_CONTENT_GRANTED' },
+      });
+      expect(grants).toBe(1); // HEAD + 40 ranged GETs share one window
+    }, 60_000);
+
+    it('denials are audited and never deduped', async () => {
+      const t = await mkTenant('c-deny');
+      const me = await mkUser(t, ['doc:view']);
+      const other = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, other.user.id, { assignedTo: other.user.id, ownerId: other.user.id });
+      for (let i = 0; i < 3; i++) expect((await req('GET', docId, me.token)).status).toBe(404);
+      const denials = await prisma.auditLog.count({
+        where: { tenantId: t, entityId: docId, eventType: 'DOCUMENT_CONTENT_DENIED_SCOPE' },
+      });
+      expect(denials).toBe(3);
+    });
+
+    it('leaves the audit hash chain valid', async () => {
+      const t = await mkTenant('c-chain');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      await req('GET', docId, me.token);
+      const { AuditService } = await import('../../src/services/audit.service');
+      const result = await new AuditService(prisma).verifyChain(t);
+      expect(result.valid).toBe(true);
+    });
+  });
+});

@@ -5,8 +5,8 @@ import { DocumentationService, getSuggestions } from '../services/documentation.
 import { DocumentService } from '../services/document.service';
 import { DocActivitiesService, DocActivityFilter } from '../services/doc-activities.service';
 import { DocActivityType } from '@prisma/client';
-import { checkFirmUploadUrlAttempts } from '../services/auth/RateLimitService';
-import { ValidationError } from '../types/exceptions';
+import { checkFirmUploadUrlAttempts, checkDocumentContentAttempts } from '../services/auth/RateLimitService';
+import { ValidationError, ResourceNotFoundError, AppException } from '../types/exceptions';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { CaseReportsService } from '../services/case-reports.service';
 import archiver from 'archiver';
@@ -19,22 +19,22 @@ import {
 } from '../domain/document-upload';
 import { virusScanService } from '../services/virus-scan.service';
 import { logger } from '../utils/logger';
+import { storageService } from '../services/storage.service';
+import { pipeline } from 'stream/promises';
+import {
+  safeSegment,
+  singleByteRange,
+  isUnsatisfiableRange,
+  mapR2Error,
+  setServeHeaders,
+  consumeGrantWindow,
+  CONTENT_OUTCOME,
+} from './document-content.helper';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FIRM_SOURCE_CHANNELS = ['WHATSAPP', 'EMAIL', 'PHYSICAL', 'FIRM_UPLOAD', 'OTHER'] as const;
 // Single source of truth with the service-layer gate — never a second hand-maintained copy.
 const DOC_MAX_BYTES = DOCUMENT_POLICY.MAX_FILE_SIZE_BYTES;
-
-/** One safe ZIP path segment: map every character illegal in a Windows filename
- *  (/ \ : * ? " < > |) to '_', the same set sanitizeFileName() applies to storage keys. The colon is
- *  not cosmetic: PowerShell's Expand-Archive throws "The given path's format is not supported" and aborts
- *  the WHOLE archive, so one odd originalFilename would break the download for every file in the case.
- *  Then strip control chars, collapse whitespace, reject a dot-only
- *  name (".", ".."), fall back if empty. A real filename and its extension pass through untouched. */
-function safeSegment(s: string, fallback: string): string {
-  const cleaned = String(s ?? '').replace(/[/\\:*?"<>|]/g, '_').replace(/[\x00-\x1f\x7f]/g, '').replace(/\s+/g, ' ').trim().replace(/^\.+$/, '');
-  return cleaned || fallback;
-}
 
 /** Dedupe a filename within a set by inserting " (n)" before the extension; tracks lowercased names. */
 function dedupeName(used: Set<string>, name: string): string {
@@ -574,6 +574,141 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
         );
         res.json({ success: true, data: result });
       } catch (err) { next(err); }
+    }
+  );
+
+  // ─── CONTENT (authenticated streaming; replaces presigned GET) ────────────────
+
+  /** The caller's own-records restriction, or undefined for full-queue callers. */
+  const docScope = (req: Request): string | undefined =>
+    hasPermission(req, 'doc:case:view-all') ? undefined : (req as AuthenticatedRequest).user.userId;
+
+  const auditCtx = (req: Request) => {
+    const ua = req.headers['user-agent'];
+    return { actorIp: req.ip, actorUserAgent: Array.isArray(ua) ? ua[0] : ua };
+  };
+
+  /** Record a refused or failed content read. NEVER deduped — a denial is the thing you most need
+   *  to see repeated. The caller still receives the uniform 404/403; only the trail distinguishes. */
+  const auditDenial = async (
+    ctx: { tenantId: string; userId: string }, req: Request, err: unknown,
+  ): Promise<void> => {
+    const status = err instanceof AppException ? err.httpStatus : 500;
+    const outcome =
+      status === 403 ? CONTENT_OUTCOME.DENIED_PERMISSION
+      : status === 404 ? CONTENT_OUTCOME.DENIED_SCOPE
+      : status === 503 ? CONTENT_OUTCOME.STORAGE_UNAVAILABLE
+      : null;
+    if (!outcome) return; // 400 (bad uuid) / 429 are not access decisions
+    await docFiles.auditContentRead(ctx, req.params.id, outcome, { ...auditCtx(req), status });
+  };
+
+  /** HEAD /api/v1/documentation/files/:id/content — metadata only, via HeadObjectCommand.
+   *  MUST be registered BEFORE the GET below: router/lib/route.js answers HEAD from a GET-only
+   *  route, which would pull the WHOLE body out of R2 for Node to discard — full egress for a
+   *  header read. Runs the identical authenticate → tenant → ACL pipeline and audits on the same
+   *  dedupe key as GET. A Range on HEAD is ignored (RFC 9110 permits it): no Content-Range, no 206. */
+  router.head('/files/:id/content', authMiddleware, permissionMiddleware('doc:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const { tenantId, userId } = (req as AuthenticatedRequest).user;
+      const ctx = { tenantId, userId };
+      try {
+        const doc = await docFiles.getForContent(ctx, req.params.id, { restrictToUserId: docScope(req) });
+        const head = await storageService.headObject(doc.storageKey).catch((err) => { throw mapR2Error(err); });
+        if (!head.exists) {
+          await docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.STORAGE_MISSING, auditCtx(req)).catch(() => {});
+          throw new ResourceNotFoundError();
+        }
+        if (consumeGrantWindow(`${tenantId}:${userId}:${req.params.id}`)) {
+          await docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.GRANTED, { ...auditCtx(req), method: 'HEAD' }).catch(() => {});
+        }
+        setServeHeaders(res, doc, head.etag);
+        res.setHeader('Content-Length', String(head.contentLength ?? doc.sizeBytes));
+        res.status(200).end();
+      } catch (err) {
+        await auditDenial(ctx, req, err).catch(() => {});
+        next(err);
+      }
+    }
+  );
+
+  /** GET /api/v1/documentation/files/:id/content — stream one stored document.
+   *  Same view predicate as /view-url. Nothing is buffered: the R2 Readable goes straight to the
+   *  socket under stream.pipeline, which propagates backpressure and owns teardown in both
+   *  directions (plain .pipe() would unpipe on client abort and leak the upstream R2 socket). */
+  router.get('/files/:id/content', authMiddleware, permissionMiddleware('doc:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const { tenantId, userId } = (req as AuthenticatedRequest).user;
+      const ctx = { tenantId, userId };
+
+      // ── Phase 1: everything that may still answer with JSON. No byte written yet. ──
+      let doc: { storageKey: string; originalFilename: string; mimeType: string; sizeBytes: number };
+      let obj: Awaited<ReturnType<typeof storageService.getObject>>;
+      try {
+        doc = await docFiles.getForContent(ctx, req.params.id, { restrictToUserId: docScope(req) });
+
+        const range = singleByteRange(req.headers.range);
+
+        // Count document-OPENS, not requests: a Range storm must not 429 a legitimate viewer.
+        // Same key as the audit dedupe, so the two can never disagree about what "one view" is.
+        const firstTouch = consumeGrantWindow(`${tenantId}:${userId}:${req.params.id}`);
+        if (firstTouch) {
+          await checkDocumentContentAttempts(userId, tenantId, req.ip ?? 'unknown');
+        }
+
+        try {
+          obj = await storageService.getObject(doc.storageKey, range);
+        } catch (err) {
+          // Syntactically valid but unsatisfiable. MUST precede mapR2Error, which has no 416
+          // branch. sizeBytes comes from the row already loaded — no extra R2 call.
+          if (isUnsatisfiableRange(err)) {
+            await docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.RANGE_UNSATISFIABLE,
+              { ...auditCtx(req), range }).catch(() => {});
+            res.setHeader('Accept-Ranges', 'bytes');
+            res.setHeader('Content-Range', `bytes */${doc.sizeBytes ?? '*'}`);
+            res.status(416).end();
+            return;
+          }
+          throw mapR2Error(err);
+        }
+
+        if (firstTouch) {
+          await docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.GRANTED,
+            { ...auditCtx(req), ranged: !!range }).catch(() => {});
+        }
+      } catch (err) {
+        await auditDenial(ctx, req, err).catch(() => {});
+        next(err);
+        return;
+      }
+
+      // ── Phase 2: headers + body. obj.body is live but unowned until pipeline() takes it. ──
+      try {
+        if (res.destroyed || res.writableEnded) { obj.body.destroy(); return; }
+        res.once('close', () => { if (!res.writableFinished) obj.body.destroy(); });
+
+        setServeHeaders(res, doc, obj.etag);
+        if (obj.contentLength !== undefined) res.setHeader('Content-Length', String(obj.contentLength));
+        if (obj.contentRange) res.setHeader('Content-Range', obj.contentRange);
+        res.status(obj.contentRange ? 206 : 200);
+
+        await pipeline(obj.body, res);
+      } catch (err) {
+        // Never leave the R2 stream alive. destroy() is idempotent, so calling it after pipeline
+        // has already torn down is harmless.
+        obj.body.destroy();
+
+        // Nothing flushed yet? A clean JSON error is still possible, and silently truncating an
+        // empty response would hand the client an unexplained zero-length 200. Reachable: a
+        // setHeader rejection happens before the first byte. Only once headers are out is
+        // destroy-and-truncate the only option (app.ts's handler would throw ERR_HTTP_HEADERS_SENT).
+        if (!res.headersSent) { next(err); return; }
+
+        const code = (err as { code?: string }).code;
+        if (code !== 'ERR_STREAM_PREMATURE_CLOSE' && code !== 'ECONNRESET' && code !== 'ERR_STREAM_DESTROYED') {
+          logger.error({ documentId: req.params.id, err: (err as Error).message }, 'Document content stream failed');
+        }
+      }
     }
   );
 

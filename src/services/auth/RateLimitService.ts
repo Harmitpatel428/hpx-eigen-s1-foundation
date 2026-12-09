@@ -138,3 +138,24 @@ export async function checkFirmUploadUrlAttempts(userId: string, tenantId: strin
   if (count === 1) await redisExpire(key, 3600);
   if (count > limit) throw new RateLimitExceededError();
 }
+
+// Document content reads. Counts DOCUMENT-OPENS, not requests: one PDF in a browser viewer
+// issues dozens of 206 Range requests for a single open, so a request-counting limiter would
+// 429 a legitimate user mid-document. The caller increments only when the audit dedupe key
+// MISSES (first touch of tenant:user:document in the window), so a Range storm is one count and
+// the limiter and the audit trail cannot disagree about what "one view" means.
+// Generous default, env-overridable (DOC_CONTENT_CAP_PER_HOUR). fail-OPEN: an availability
+// guard, not a security primitive \u2014 authZ is enforced per request by the route itself.
+export async function checkDocumentContentAttempts(userId: string, tenantId: string, ip: string): Promise<void> {
+  const limit = Number(process.env.DOC_CONTENT_CAP_PER_HOUR) || 300;
+  const hour = Math.floor(Date.now() / 3600000);
+  for (const key of [
+    `doc-content:user:${tenantId}:${userId}:${hour}`,
+    `doc-content:ip:${ip}:${hour}`,
+  ]) {
+    const count = await redisIncr(key);
+    if (count === null) continue; // fail-OPEN: allow reads when Redis unavailable
+    if (count === 1) await redisExpire(key, 3600);
+    if (count > limit) throw new RateLimitExceededError();
+  }
+}
