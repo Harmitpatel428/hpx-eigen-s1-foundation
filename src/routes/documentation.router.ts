@@ -664,6 +664,10 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
           if (isUnsatisfiableRange(err)) {
             await docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.RANGE_UNSATISFIABLE,
               { ...auditCtx(req), range }).catch(() => {});
+            // No body, so no Content-Type and no Content-Disposition — but Cache-Control still
+            // applies: Content-Range discloses the exact object size, and without this the
+            // framework default (public, max-age=0, must-revalidate) lets a shared cache keep it.
+            res.setHeader('Cache-Control', 'private, no-store');
             res.setHeader('Accept-Ranges', 'bytes');
             res.setHeader('Content-Range', `bytes */${doc.sizeBytes ?? '*'}`);
             res.status(416).end();

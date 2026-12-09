@@ -325,6 +325,27 @@ describe('document content endpoint', () => {
       expect(r.status).toBe(416);
       expect(r.headers.get('content-range')).toBe(`bytes */${bytes.length}`);
       expect(r.headers.get('accept-ranges')).toBe('bytes');
+      // Regression guard: the 416 branch bypasses setServeHeaders, so Cache-Control has to be set
+      // explicitly. It shipped without this and prod answered the framework default
+      // (public, max-age=0, must-revalidate) while Content-Range disclosed the object size.
+      expect(r.headers.get('cache-control')).toBe('private, no-store');
+      expect(r.headers.get('content-type')).toBeNull();        // no body -> no type
+      expect(r.headers.get('content-disposition')).toBeNull(); // no body -> no filename
+    });
+
+    it('sets private, no-store on EVERY response path that carries document metadata', async () => {
+      const t = await mkTenant('c-nostore');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const paths: Array<[string, Res]> = [
+        ['200 full', await req('GET', docId, me.token)],
+        ['206 ranged', await req('GET', docId, me.token, { Range: 'bytes=0-3' })],
+        ['416 unsatisfiable', await req('GET', docId, me.token, { Range: `bytes=${bytes.length + 50}-` })],
+        ['200 head', await req('HEAD', docId, me.token)],
+      ];
+      for (const [label, r] of paths) {
+        expect({ label, cc: r.headers.get('cache-control') }).toEqual({ label, cc: 'private, no-store' });
+      }
     });
 
     it('STRIPS multi-range, malformed and foreign-unit Range headers -> 200 full body', async () => {
