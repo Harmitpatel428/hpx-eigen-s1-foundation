@@ -149,13 +149,14 @@ export async function checkFirmUploadUrlAttempts(userId: string, tenantId: strin
 export async function checkDocumentContentAttempts(userId: string, tenantId: string, ip: string): Promise<void> {
   const limit = Number(process.env.DOC_CONTENT_CAP_PER_HOUR) || 300;
   const hour = Math.floor(Date.now() / 3600000);
-  for (const key of [
-    `doc-content:user:${tenantId}:${userId}:${hour}`,
-    `doc-content:ip:${ip}:${hour}`,
-  ]) {
-    const count = await redisIncr(key);
-    if (count === null) continue; // fail-OPEN: allow reads when Redis unavailable
-    if (count === 1) await redisExpire(key, 3600);
-    if (count > limit) throw new RateLimitExceededError();
-  }
+  const keys = [`doc-content:user:${tenantId}:${userId}:${hour}`, `doc-content:ip:${ip}:${hour}`];
+  // ONE Redis round trip, not two: this check runs alongside the R2 read on every first open, so
+  // whatever it takes beyond that read lands on the first byte. Awaited one after the other, the
+  // two INCRs measured 0.25-0.5 s slower than the read in prod. The TTL is set without holding the
+  // verdict (redisExpire never rejects). Both counters now count every checked open, so an open
+  // refused on the user cap also counts on the IP cap: stricter, never looser.
+  const counts = await Promise.all(keys.map((key) => redisIncr(key)));
+  counts.forEach((count, i) => { if (count === 1) void redisExpire(keys[i], 3600); });
+  // null = Redis unavailable: fail OPEN for that counter, as before.
+  if (counts.some((count) => count !== null && count > limit)) throw new RateLimitExceededError();
 }
