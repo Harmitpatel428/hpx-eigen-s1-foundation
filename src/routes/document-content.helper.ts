@@ -158,6 +158,17 @@ export function consumeGrantWindow(key: string, now: number = Date.now()): boole
   return true;
 }
 
+/**
+ * Read-only twin of consumeGrantWindow: true when `key` already has a recorded GRANT inside the current
+ * window. Never marks. The content route peeks first and marks only after a SUCCESSFUL read — marking
+ * up front let a refused (429) or failed (416/503) open consume the window, so its retry skipped both
+ * the rate limiter and the GRANTED audit.
+ */
+export function grantWindowOpen(key: string, now: number = Date.now()): boolean {
+  const seen = grantSeen.get(key);
+  return seen !== undefined && now - seen < GRANT_WINDOW_MS;
+}
+
 /** Test seam: reset the dedupe window between cases. */
 export function __resetGrantWindow(): void {
   grantSeen.clear();

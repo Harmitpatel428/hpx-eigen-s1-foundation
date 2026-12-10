@@ -9,7 +9,7 @@
 import { describe, it, expect } from '@jest/globals';
 import {
   rfc5987, contentDisposition, serveType, mimeEssence, singleByteRange,
-  isUnsatisfiableRange, mapR2Error, consumeGrantWindow, __resetGrantWindow, safeSegment,
+  isUnsatisfiableRange, mapR2Error, consumeGrantWindow, grantWindowOpen, __resetGrantWindow, safeSegment,
 } from '../../src/routes/document-content.helper';
 
 describe('rfc5987', () => {
@@ -153,6 +153,14 @@ describe('consumeGrantWindow', () => {
     expect(consumeGrantWindow('t:u:d2', 1_000)).toBe(true);
     expect(consumeGrantWindow('t:u2:d1', 1_000)).toBe(true);
     expect(consumeGrantWindow('t2:u:d1', 1_000)).toBe(true);
+  });
+
+  it('grantWindowOpen only peeks: it never marks, so a refused/failed open cannot consume the window', () => {
+    expect(grantWindowOpen('t:u:p', 1_000)).toBe(false);
+    expect(grantWindowOpen('t:u:p', 1_001)).toBe(false);          // still unmarked after peeking
+    expect(consumeGrantWindow('t:u:p', 1_002)).toBe(true);        // the first successful read marks it
+    expect(grantWindowOpen('t:u:p', 30_000)).toBe(true);          // ...and later peeks see it
+    expect(grantWindowOpen('t:u:p', 61_003)).toBe(false);         // until the 60 s window lapses
   });
 
   it('stays bounded under a flood of distinct keys', () => {

@@ -140,9 +140,18 @@ afterAll(async () => {
   await prisma.$disconnect();
 }, 60_000);
 
+const realLimiter = jest.requireActual('../../src/services/auth/RateLimitService').checkDocumentContentAttempts;
 beforeEach(() => {
   getObjectCalls = []; headObjectCalls = []; forceError = null;
   __resetGrantWindow();
+  // Drop any queued mockImplementationOnce left by a previous test (a test whose code path never made
+  // the expected call would otherwise leak its queued behaviour into the next test), then restore the
+  // standing implementations.
+  const limiter = RateLimit.checkDocumentContentAttempts as jest.Mock;
+  limiter.mockReset(); limiter.mockImplementation(realLimiter);
+  const getObj = storageService.getObject as unknown as jest.Mock;
+  const standing = getObj.getMockImplementation();
+  if (standing) { getObj.mockReset(); getObj.mockImplementation(standing); }
 });
 
 const pw = bcryptjs.hashSync('Password1!', 4);
@@ -602,6 +611,39 @@ describe('document content endpoint', () => {
         if (rows) break; await sleep(100);
       }
       expect(rows).toBeGreaterThanOrEqual(1);              // ...so a GRANTED row MUST exist
+    }, 30_000);
+
+    it('T6: a 429 does not consume the window: the retry is limited again and nothing is delivered', async () => {
+      const t = await mkTenant('c-bypass-429');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const limiter = RateLimit.checkDocumentContentAttempts as jest.Mock;
+      limiter.mockImplementationOnce(async () => { throw new RateLimitExceededError(); })
+             .mockImplementationOnce(async () => { throw new RateLimitExceededError(); });
+      const first = await timeToHeaders(docId, me.token);
+      const retry = await timeToHeaders(docId, me.token);          // inside the same 60 s window
+      expect(first.status).toBe(429);
+      expect(retry.status).toBe(429);                               // was 200: the retry skipped the limiter
+      expect(retry.text).not.toContain('%PDF');
+      expect(await prisma.auditLog.count({ where: { tenantId: t, entityId: docId, eventType: 'DOCUMENT_CONTENT_GRANTED' } })).toBe(0);
+    }, 30_000);
+
+    it('T7: a failed read does not consume the window: the successful retry is audited', async () => {
+      const t = await mkTenant('c-bypass-503');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      forceError = { name: 'InternalError', httpStatusCode: 500 };
+      expect((await timeToHeaders(docId, me.token)).status).toBe(503);
+      forceError = null;
+      const retry = await timeToHeaders(docId, me.token);          // inside the same 60 s window
+      expect(retry.status).toBe(200);
+      expect(Buffer.from(retry.text, 'latin1').equals(bytes)).toBe(true);
+      let rows = 0;
+      for (let i = 0; i < 40; i++) {
+        rows = await prisma.auditLog.count({ where: { tenantId: t, entityId: docId, eventType: 'DOCUMENT_CONTENT_GRANTED' } });
+        if (rows) break; await sleep(100);
+      }
+      expect(rows).toBe(1);                                         // was 0: delivered but never audited
     }, 30_000);
 
     it('T4: the grant audit row is still written (now off the critical path)', async () => {

@@ -28,6 +28,7 @@ import {
   mapR2Error,
   setServeHeaders,
   consumeGrantWindow,
+  grantWindowOpen,
   CONTENT_OUTCOME,
 } from './document-content.helper';
 
@@ -644,23 +645,25 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
       // ── Phase 1: everything that may still answer with JSON. No byte written yet. ──
       let doc: { storageKey: string; originalFilename: string; mimeType: string; sizeBytes: number };
       let obj: Awaited<ReturnType<typeof storageService.getObject>>;
-      let range: string | undefined;
-      let firstTouch = false;
       try {
         doc = await docFiles.getForContent(ctx, req.params.id, { restrictToUserId: docScope(req) });
 
-        range = singleByteRange(req.headers.range);
+        const range = singleByteRange(req.headers.range);
 
-        // Count document-OPENS, not requests: a Range storm must not 429 a legitimate viewer.
-        // Same key as the audit dedupe, so the two can never disagree about what "one view" is.
-        firstTouch = consumeGrantWindow(`${tenantId}:${userId}:${req.params.id}`);
+        // Count document-OPENS, not requests: a Range storm must not 429 a legitimate viewer. Same
+        // key as the audit dedupe, so the two can never disagree about what "one view" is.
+        // PEEK only — the window is marked further down, once the read has SUCCEEDED. Marking it here
+        // let a refused (429) or failed (416/503) open consume the window, so the retry inside 60 s
+        // skipped both the limiter and the GRANTED audit: unlimited, unaudited opens in two requests.
+        const grantKey = `${tenantId}:${userId}:${req.params.id}`;
+        const alreadyGranted = grantWindowOpen(grantKey);
 
         // The limiter's round trip and the R2 read run CONCURRENTLY: awaited back-to-back they put
         // the limiter in front of the first byte on every first open (measured in prod). Its verdict
         // is still settled BEFORE a single header is written, and it still wins over any storage
         // outcome, so an over-limit open is refused with 429 and no bytes — same as before.
         const [limit, read] = await Promise.allSettled([
-          firstTouch ? checkDocumentContentAttempts(userId, tenantId, req.ip ?? 'unknown') : Promise.resolve(),
+          alreadyGranted ? Promise.resolve() : checkDocumentContentAttempts(userId, tenantId, req.ip ?? 'unknown'),
           storageService.getObject(doc.storageKey, range),
         ]);
         if (limit.status === 'rejected') {
@@ -689,13 +692,15 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
           throw mapR2Error(err);
         }
 
-        // Audit the grant HERE — the moment the window is consumed and the read succeeded — but do
-        // NOT await it. Awaited, AuditService.log (a transaction holding a per-tenant advisory lock)
-        // held back the first byte of every first open by ~0.66 s (measured in prod). It must still
-        // fire before any "client gone?" early return below: if it fired only once headers went out,
-        // a client could abort the first open (consuming the 60 s window with no row written), then
-        // re-open inside the window and get the bytes deduped out of the audit trail. A failure is
-        // logged, not swallowed. Denial, 416 and HEAD audits are unchanged.
+        // The read succeeded: NOW mark the window, atomically (only one of several racing first opens
+        // gets `true`), and audit the grant — fired HERE, before any "client gone?" early return
+        // below, but NOT awaited. Awaited, AuditService.log (a transaction holding a per-tenant
+        // advisory lock) held back the first byte of every first open by ~0.66 s (measured in prod).
+        // Firing it only once headers went out would let a client abort the first open (window
+        // consumed, no row), re-open inside the window, and get the bytes deduped out of the audit
+        // trail. So: a consumed window ALWAYS has a GRANTED row behind it. A failure is logged, not
+        // swallowed. Denial, 416 and HEAD audits are unchanged.
+        const firstTouch = consumeGrantWindow(grantKey);
         if (firstTouch) {
           docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.GRANTED, { ...auditCtx(req), ranged: !!range })
             .catch((e) => logger.warn({ documentId: req.params.id, err: (e as Error).message }, 'Content grant audit failed'));
