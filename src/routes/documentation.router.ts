@@ -688,6 +688,18 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
           }
           throw mapR2Error(err);
         }
+
+        // Audit the grant HERE — the moment the window is consumed and the read succeeded — but do
+        // NOT await it. Awaited, AuditService.log (a transaction holding a per-tenant advisory lock)
+        // held back the first byte of every first open by ~0.66 s (measured in prod). It must still
+        // fire before any "client gone?" early return below: if it fired only once headers went out,
+        // a client could abort the first open (consuming the 60 s window with no row written), then
+        // re-open inside the window and get the bytes deduped out of the audit trail. A failure is
+        // logged, not swallowed. Denial, 416 and HEAD audits are unchanged.
+        if (firstTouch) {
+          docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.GRANTED, { ...auditCtx(req), ranged: !!range })
+            .catch((e) => logger.warn({ documentId: req.params.id, err: (e as Error).message }, 'Content grant audit failed'));
+        }
       } catch (err) {
         await auditDenial(ctx, req, err).catch(() => {});
         next(err);
@@ -703,16 +715,6 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
         if (obj.contentLength !== undefined) res.setHeader('Content-Length', String(obj.contentLength));
         if (obj.contentRange) res.setHeader('Content-Range', obj.contentRange);
         res.status(obj.contentRange ? 206 : 200);
-
-        // Audit the grant OFF the critical path. AuditService.log takes a per-tenant advisory lock
-        // inside a transaction; awaited here it held back the first byte of every first open by
-        // ~0.66 s (measured in prod, cold vs warm TTFB). The row is still written — fired now,
-        // concurrently with the stream — and a failure is logged, not swallowed. Denials, 416 and
-        // HEAD are untouched: they are not on the viewer's path.
-        if (firstTouch) {
-          docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.GRANTED, { ...auditCtx(req), ranged: !!range })
-            .catch((e) => logger.warn({ documentId: req.params.id, err: (e as Error).message }, 'Content grant audit failed'));
-        }
 
         await pipeline(obj.body, res);
       } catch (err) {

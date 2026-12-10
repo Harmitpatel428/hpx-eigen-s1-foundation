@@ -578,6 +578,32 @@ describe('document content endpoint', () => {
       if (getObjectCalled) expect(destroyed).toEqual([true]);   // if R2 was opened, it was released
     }, 30_000);
 
+    it('T5: aborting the first open cannot launder a later open out of the audit trail', async () => {
+      // Attack: open, abort before headers (the server still consumes the 60 s grant window), then
+      // re-open inside the window. If the grant audit were only fired once headers go out, the abort
+      // skips it AND the re-open is deduped — bytes delivered, no GRANTED row. Must not happen.
+      const t = await mkTenant('c-perf-launder');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId, bytes } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const base = (storageService.getObject as jest.Mock).getMockImplementation()!;
+      (storageService.getObject as jest.Mock).mockImplementationOnce(async (k: string, r?: string) => { await sleep(500); return base(k, r); });
+      const ac = new AbortController();
+      const first = fetch(`${baseUrl}/api/v1/documentation/files/${docId}/content`, {
+        headers: { 'X-Forwarded-For': testIp(), Authorization: `Bearer ${me.token}` }, signal: ac.signal,
+      }).catch(() => 'aborted');
+      await sleep(150); ac.abort(); await first;
+      await sleep(700);                                   // let the server finish the aborted request
+      const second = await timeToHeaders(docId, me.token); // inside the same 60 s window
+      expect(second.status).toBe(200);
+      expect(Buffer.from(second.text, 'latin1').equals(bytes)).toBe(true);   // bytes WERE delivered
+      let rows = 0;
+      for (let i = 0; i < 40; i++) {
+        rows = await prisma.auditLog.count({ where: { tenantId: t, entityId: docId, eventType: 'DOCUMENT_CONTENT_GRANTED' } });
+        if (rows) break; await sleep(100);
+      }
+      expect(rows).toBeGreaterThanOrEqual(1);              // ...so a GRANTED row MUST exist
+    }, 30_000);
+
     it('T4: the grant audit row is still written (now off the critical path)', async () => {
       const t = await mkTenant('c-perf-row');
       const me = await mkUser(t, ['doc:view']);
