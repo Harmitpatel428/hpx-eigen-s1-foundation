@@ -644,20 +644,33 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
       // ── Phase 1: everything that may still answer with JSON. No byte written yet. ──
       let doc: { storageKey: string; originalFilename: string; mimeType: string; sizeBytes: number };
       let obj: Awaited<ReturnType<typeof storageService.getObject>>;
+      let range: string | undefined;
+      let firstTouch = false;
       try {
         doc = await docFiles.getForContent(ctx, req.params.id, { restrictToUserId: docScope(req) });
 
-        const range = singleByteRange(req.headers.range);
+        range = singleByteRange(req.headers.range);
 
         // Count document-OPENS, not requests: a Range storm must not 429 a legitimate viewer.
         // Same key as the audit dedupe, so the two can never disagree about what "one view" is.
-        const firstTouch = consumeGrantWindow(`${tenantId}:${userId}:${req.params.id}`);
-        if (firstTouch) {
-          await checkDocumentContentAttempts(userId, tenantId, req.ip ?? 'unknown');
+        firstTouch = consumeGrantWindow(`${tenantId}:${userId}:${req.params.id}`);
+
+        // The limiter's round trip and the R2 read run CONCURRENTLY: awaited back-to-back they put
+        // the limiter in front of the first byte on every first open (measured in prod). Its verdict
+        // is still settled BEFORE a single header is written, and it still wins over any storage
+        // outcome, so an over-limit open is refused with 429 and no bytes — same as before.
+        const [limit, read] = await Promise.allSettled([
+          firstTouch ? checkDocumentContentAttempts(userId, tenantId, req.ip ?? 'unknown') : Promise.resolve(),
+          storageService.getObject(doc.storageKey, range),
+        ]);
+        if (limit.status === 'rejected') {
+          if (read.status === 'fulfilled') read.value.body.destroy(); // opened for nothing: release the R2 socket
+          throw limit.reason;
         }
 
         try {
-          obj = await storageService.getObject(doc.storageKey, range);
+          if (read.status === 'rejected') throw read.reason;
+          obj = read.value;
         } catch (err) {
           // Syntactically valid but unsatisfiable. MUST precede mapR2Error, which has no 416
           // branch. sizeBytes comes from the row already loaded — no extra R2 call.
@@ -675,11 +688,6 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
           }
           throw mapR2Error(err);
         }
-
-        if (firstTouch) {
-          await docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.GRANTED,
-            { ...auditCtx(req), ranged: !!range }).catch(() => {});
-        }
       } catch (err) {
         await auditDenial(ctx, req, err).catch(() => {});
         next(err);
@@ -695,6 +703,16 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
         if (obj.contentLength !== undefined) res.setHeader('Content-Length', String(obj.contentLength));
         if (obj.contentRange) res.setHeader('Content-Range', obj.contentRange);
         res.status(obj.contentRange ? 206 : 200);
+
+        // Audit the grant OFF the critical path. AuditService.log takes a per-tenant advisory lock
+        // inside a transaction; awaited here it held back the first byte of every first open by
+        // ~0.66 s (measured in prod, cold vs warm TTFB). The row is still written — fired now,
+        // concurrently with the stream — and a failure is logged, not swallowed. Denials, 416 and
+        // HEAD are untouched: they are not on the viewer's path.
+        if (firstTouch) {
+          docFiles.auditContentRead(ctx, req.params.id, CONTENT_OUTCOME.GRANTED, { ...auditCtx(req), ranged: !!range })
+            .catch((e) => logger.warn({ documentId: req.params.id, err: (e as Error).message }, 'Content grant audit failed'));
+        }
 
         await pipeline(obj.body, res);
       } catch (err) {

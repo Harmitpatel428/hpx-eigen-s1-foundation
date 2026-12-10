@@ -17,6 +17,16 @@ import * as jwt from 'jsonwebtoken';
 import { Readable } from 'stream';
 import express, { Request, Response, NextFunction } from 'express';
 
+// The real limiter stays the default (REDIS_URL='' in tests -> fail-open); individual tests override it
+// with mockImplementationOnce to make its latency or verdict observable.
+jest.mock('../../src/services/auth/RateLimitService', () => {
+  const actual = jest.requireActual('../../src/services/auth/RateLimitService');
+  return { ...actual, checkDocumentContentAttempts: jest.fn(actual.checkDocumentContentAttempts) };
+});
+
+import * as RateLimit from '../../src/services/auth/RateLimitService';
+import { DocumentService } from '../../src/services/document.service';
+import { RateLimitExceededError } from '../../src/types/exceptions';
 import { createDocumentationRouter } from '../../src/routes/documentation.router';
 import { AppException } from '../../src/types/exceptions';
 import { storageService } from '../../src/services/storage.service';
@@ -502,5 +512,83 @@ describe('document content endpoint', () => {
       const result = await new AuditService(prisma).verifyChain(t);
       expect(result.valid).toBe(true);
     });
+  });
+
+  describe('first-byte latency (document-open perf regression guards)', () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const timeToHeaders = async (docId: string, token: string) => {
+      const t0 = Date.now();
+      const res = await fetch(`${baseUrl}/api/v1/documentation/files/${docId}/content`, {
+        headers: { 'X-Forwarded-For': testIp(), Authorization: `Bearer ${token}` },
+      });
+      const ms = Date.now() - t0;
+      const text = Buffer.from(await res.arrayBuffer()).toString('latin1');
+      return { status: res.status, ms, text };
+    };
+
+    it('T1: the grant audit write does not delay the first byte', async () => {
+      const t = await mkTenant('c-perf-audit');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const grants: string[] = [];
+      const orig = DocumentService.prototype.auditContentRead;
+      const spy = jest.spyOn(DocumentService.prototype, 'auditContentRead').mockImplementation(
+        async function (this: DocumentService, ctx, id, outcome, meta) {
+          if (outcome === 'GRANTED') { await sleep(1500); grants.push(id); return; }
+          return orig.call(this, ctx, id, outcome, meta);
+        });
+      try {
+        const r = await timeToHeaders(docId, me.token);
+        expect(r.status).toBe(200);
+        expect(r.ms).toBeLessThan(800);            // was >= 1500 while the audit sat before the headers
+        for (let i = 0; i < 40 && !grants.length; i++) await sleep(100);
+        expect(grants).toEqual([docId]);            // ...and the grant is still audited, exactly once
+      } finally { spy.mockRestore(); }
+    }, 30_000);
+
+    it('T2: the rate limiter runs concurrently with the R2 read, not in front of it', async () => {
+      const t = await mkTenant('c-perf-limit');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const base = (storageService.getObject as jest.Mock).getMockImplementation()!;
+      (RateLimit.checkDocumentContentAttempts as jest.Mock).mockImplementationOnce(async () => { await sleep(700); });
+      (storageService.getObject as jest.Mock).mockImplementationOnce(async (k: string, r?: string) => { await sleep(700); return base(k, r); });
+      const r = await timeToHeaders(docId, me.token);
+      expect(r.status).toBe(200);
+      expect(r.ms).toBeLessThan(1150);             // serial = 700 + 700 = 1400+; overlapped ~= 700
+    }, 30_000);
+
+    it('T3: an over-limit open is still refused with 429, no bytes, and the R2 stream is released', async () => {
+      const t = await mkTenant('c-perf-429');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      const base = (storageService.getObject as jest.Mock).getMockImplementation()!;
+      const destroyed: boolean[] = [];
+      (RateLimit.checkDocumentContentAttempts as jest.Mock).mockImplementationOnce(async () => { await sleep(150); throw new RateLimitExceededError(); });
+      (storageService.getObject as jest.Mock).mockImplementationOnce(async (k: string, r?: string) => {
+        const o = await base(k, r); const d = o.body.destroy.bind(o.body);
+        o.body.destroy = (e?: Error) => { destroyed.push(true); return d(e); };
+        return o;
+      });
+      const callsBefore = (storageService.getObject as jest.Mock).mock.calls.length;
+      const r = await timeToHeaders(docId, me.token);
+      expect(r.status).toBe(429);
+      expect(r.text).not.toContain('%PDF');         // no document bytes on a refusal
+      const getObjectCalled = (storageService.getObject as jest.Mock).mock.calls.length > callsBefore;
+      if (getObjectCalled) expect(destroyed).toEqual([true]);   // if R2 was opened, it was released
+    }, 30_000);
+
+    it('T4: the grant audit row is still written (now off the critical path)', async () => {
+      const t = await mkTenant('c-perf-row');
+      const me = await mkUser(t, ['doc:view']);
+      const { docId } = await mkCase(t, me.user.id, { assignedTo: me.user.id });
+      expect((await timeToHeaders(docId, me.token)).status).toBe(200);
+      let rows = 0;
+      for (let i = 0; i < 40; i++) {
+        rows = await prisma.auditLog.count({ where: { tenantId: t, entityId: docId, eventType: 'DOCUMENT_CONTENT_GRANTED' } });
+        if (rows) break; await sleep(100);
+      }
+      expect(rows).toBe(1);
+    }, 30_000);
   });
 });
