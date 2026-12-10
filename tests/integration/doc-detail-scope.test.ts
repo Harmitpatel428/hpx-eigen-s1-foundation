@@ -1,7 +1,7 @@
 /**
- * GET /documentation/cases/:id and /documentation/files/:id/view-url — queue-union scoping (HTTP integration).
+ * GET /documentation/cases/:id and /documentation/files/:id/content — queue-union scoping (HTTP integration).
  * Same union as the case LIST: without `doc:case:view-all`, a doc:view caller may only open a case
- * (and its files' presigned URLs) if assignedTo / processAssignedTo = self OR lead.ownerId = self.
+ * (and stream its files' bytes) if assignedTo / processAssignedTo = self OR lead.ownerId = self.
  */
 
 import 'dotenv/config';
@@ -13,11 +13,21 @@ import * as bcryptjs from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import express, { Request, Response, NextFunction } from 'express';
 
-jest.mock('../../src/services/storage.service', () => ({
-  storageService: {
-    generateViewUrl: jest.fn().mockResolvedValue({ url: 'https://fake-presigned-get', expiresAt: new Date(Date.now() + 900_000) }),
-  },
-}));
+jest.mock('../../src/services/storage.service', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { Readable } = require('stream');
+  const bytes = Buffer.from('%PDF-1.7 scoped');
+  return {
+    storageService: {
+      // The /content route streams; generateViewUrl is gone from the document path.
+      getObject: jest.fn().mockImplementation(async () => ({
+        body: Readable.from(bytes), contentLength: bytes.length,
+        contentRange: undefined, contentType: 'application/pdf', etag: '"e"',
+      })),
+      headObject: jest.fn().mockResolvedValue({ exists: true, contentLength: 15, contentType: 'application/pdf', etag: '"e"' }),
+    },
+  };
+});
 
 import { createDocumentationRouter } from '../../src/routes/documentation.router';
 import { AppException } from '../../src/types/exceptions';
@@ -142,28 +152,28 @@ async function seed() {
   return { u, viewAll, assigned, processAssigned, leadOwned, foreign };
 }
 
-describe('case detail + file view-url — queue-union scoping', () => {
+describe('case detail + file content — queue-union scoping', () => {
   it('without doc:case:view-all: another users case detail is 404', async () => {
     const s = await seed();
     expect((await get(`/cases/${s.foreign.caseId}`, s.u.token)).status).toBe(404);
   });
 
-  it('without doc:case:view-all: another users file view-url is 404', async () => {
+  it('without doc:case:view-all: another users file content is 404', async () => {
     const s = await seed();
-    expect((await get(`/files/${s.foreign.docId}/view-url`, s.u.token)).status).toBe(404);
+    expect((await get(`/files/${s.foreign.docId}/content`, s.u.token)).status).toBe(404);
   });
 
   it('without doc:case:view-all: assigned / process-assigned / lead-owned cases + files stay reachable', async () => {
     const s = await seed();
     for (const c of [s.assigned, s.processAssigned, s.leadOwned]) {
       expect((await get(`/cases/${c.caseId}`, s.u.token)).status).toBe(200);
-      expect((await get(`/files/${c.docId}/view-url`, s.u.token)).status).toBe(200);
+      expect((await get(`/files/${c.docId}/content`, s.u.token)).status).toBe(200);
     }
   });
 
-  it('with doc:case:view-all: any tenant case detail + file view-url', async () => {
+  it('with doc:case:view-all: any tenant case detail + file content', async () => {
     const s = await seed();
     expect((await get(`/cases/${s.foreign.caseId}`, s.viewAll.token)).status).toBe(200);
-    expect((await get(`/files/${s.foreign.docId}/view-url`, s.viewAll.token)).status).toBe(200);
+    expect((await get(`/files/${s.foreign.docId}/content`, s.viewAll.token)).status).toBe(200);
   });
 });

@@ -253,33 +253,11 @@ export class DocumentService {
     }
   }
 
-  // ─── view-url ─────────────────────────────────────────────────────────────
-
-  /** E6: inactive/replaced docs stay viewable for history; soft-deleted → 404. */
-  async getViewUrl(ctx: TenantContext, documentId: string, opts: { restrictToUserId?: string } = {}) {
-    const doc = await this.prisma.document.findFirst({
-      where: {
-        id: documentId, tenantId: ctx.tenantId, deletedAt: null,
-        // Same case-queue union as listCases/getCaseById: out-of-scope reads as not-found.
-        ...(opts.restrictToUserId ? { case: { OR: [
-          { assignedTo: opts.restrictToUserId },
-          { processAssignedTo: opts.restrictToUserId },
-          { lead: { ownerId: opts.restrictToUserId } },
-        ] } } : {}),
-      },
-      select: { storageKey: true, name: true, mimeType: true, sizeBytes: true },
-    });
-    if (!doc) throw new ResourceNotFoundError();
-    const { url, expiresAt } = await storageService.generateViewUrl(doc.storageKey, DOCUMENT_POLICY.PRESIGNED_URL_SECONDS);
-    // storageKey deliberately omitted (R5).
-    return { viewUrl: url, fileName: doc.name, contentType: doc.mimeType, sizeBytes: doc.sizeBytes, expiresAt };
-  }
-
   // ─── content (authenticated streaming) ──────────────────────────
 
   /**
-   * The row needed to stream a document's bytes. Uses the SAME view predicate as getViewUrl
-   * (tenant + soft-delete + the assignedTo|processAssignedTo|lead.ownerId union when scoped), so an
+   * The row needed to stream a document's bytes. Tenant + soft-delete + the
+   * assignedTo|processAssignedTo|lead.ownerId union when scoped, so an
    * out-of-scope, cross-tenant or absent document all read as not-found — one 404, no existence oracle.
    *
    * originalFilename, never `name`: the display name may be a requirement label ("PAN Card") with no
@@ -321,7 +299,7 @@ export class DocumentService {
 
   // ─── Download all (streaming ZIP) ───────────────────────────────────────────
 
-  /** Documents for a staff "Download All", using the SAME view predicate as getViewUrl: doc:view + the optional
+  /** Documents for a staff "Download All", using the SAME view predicate as getForContent: doc:view + the optional
    *  (assignedTo | processAssignedTo | lead.ownerId) union-scope, resolved within the tenant. A case the caller
    *  may not see (or another tenant's) resolves as not-found → 404. Returns the sanitize-source company name and
    *  each doc's storage key / original upload filename / size.

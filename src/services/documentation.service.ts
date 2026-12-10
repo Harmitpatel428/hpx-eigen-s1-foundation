@@ -782,7 +782,7 @@ export class DocumentationService {
           },
         },
         // Firm/client uploaded files (unified Document store). R5 payload contract —
-        // active only, storageKey excluded (view-url is the only path to bytes).
+        // active only, storageKey excluded (the /content endpoint is the only path to bytes).
         uploadedDocuments: {
           where:   { deletedAt: null, isActive: true },
           orderBy: [{ createdAt: 'desc' }],

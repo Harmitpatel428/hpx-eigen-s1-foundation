@@ -633,7 +633,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** GET /api/v1/documentation/files/:id/content — stream one stored document.
-   *  Same view predicate as /view-url. Nothing is buffered: the R2 Readable goes straight to the
+   *  Same view predicate the removed /view-url used. Nothing is buffered: the R2 Readable goes straight to the
    *  socket under stream.pipeline, which propagates backpressure and owns teardown in both
    *  directions (plain .pipe() would unpipe on client abort and leak the upstream R2 socket). */
   router.get('/files/:id/content', authMiddleware, permissionMiddleware('doc:view'),
@@ -713,19 +713,6 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
           logger.error({ documentId: req.params.id, err: (err as Error).message }, 'Document content stream failed');
         }
       }
-    }
-  );
-
-  /** GET /api/v1/documentation/files/:id/view-url */
-  router.get('/files/:id/view-url', authMiddleware, permissionMiddleware('doc:view'),
-    async (req: Request, res: Response, next: NextFunction) => {
-      try {
-        const { tenantId, userId } = (req as AuthenticatedRequest).user;
-        if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid document id.');
-        const canViewAll = !!(req as AuthenticatedRequest).user.permissions['doc:case:view-all'];
-        const result = await docFiles.getViewUrl({ tenantId, userId }, req.params.id, { restrictToUserId: canViewAll ? undefined : userId });
-        res.json({ success: true, data: result });
-      } catch (err) { next(err); }
     }
   );
 
