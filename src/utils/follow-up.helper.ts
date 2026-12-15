@@ -107,3 +107,51 @@ export async function setLeadFollowUp(
   }
   return { changed, stage, date: changed ? next : row.followUpDate, previous: row.followUpDate };
 }
+
+// ─── Buckets (the single definition used by Activities and by lead payloads) ──────────────────
+
+export type FollowUpBucket = 'OVERDUE' | 'DUE_TODAY' | 'UPCOMING';
+
+const partsFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: BUSINESS_TZ, hourCycle: 'h23',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+
+/** Instant at which business-timezone calendar day `day` ('YYYY-MM-DD') starts.
+ *  ponytail: offset sampled at UTC midnight of `day`; exact for DST-free zones like Asia/Kolkata. */
+function dayStart(day: string): Date {
+  const utcMidnight = new Date(`${day}T00:00:00.000Z`);
+  const p = Object.fromEntries(partsFmt.formatToParts(utcMidnight).map(x => [x.type, x.value]));
+  const offsetMs = Date.UTC(+p.year!, +p.month! - 1, +p.day!, +p.hour!, +p.minute!, +p.second!) - utcMidnight.getTime();
+  return new Date(utcMidnight.getTime() - offsetMs);
+}
+
+/** Today's bounds on the business-timezone calendar. */
+export function dayBounds(now = new Date()) {
+  const today = businessDay(now);
+  const tomorrow = new Date(Date.parse(`${today}T00:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10);
+  return { todayStart: dayStart(today), tomorrowStart: dayStart(tomorrow) };
+}
+
+/** Prisma date filter for a bucket — the same bounds bucketOf uses. */
+export function bucketRange(bucket: FollowUpBucket, now = new Date()): Prisma.DateTimeFilter {
+  const { todayStart, tomorrowStart } = dayBounds(now);
+  if (bucket === 'OVERDUE') return { lt: todayStart };
+  if (bucket === 'DUE_TODAY') return { gte: todayStart, lt: tomorrowStart };
+  return { gte: tomorrowStart };
+}
+
+/** Bucket of an instant. */
+export function bucketOf(d: Date, now = new Date()): FollowUpBucket {
+  const { todayStart, tomorrowStart } = dayBounds(now);
+  return d < todayStart ? 'OVERDUE' : d < tomorrowStart ? 'DUE_TODAY' : 'UPCOMING';
+}
+
+/** A lead's follow-up bucket. null without a date or outside the follow-up stages (legacy rows too). */
+export function followUpBucket(
+  lead: { followUpDate: Date | string | null; stage: LeadStage | string | null },
+  now = new Date(),
+): FollowUpBucket | null {
+  if (!lead.followUpDate || !lead.stage || !FOLLOW_UP_REQUIRED_STAGES.has(lead.stage as LeadStage)) return null;
+  return bucketOf(new Date(lead.followUpDate), now);
+}

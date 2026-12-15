@@ -7,6 +7,9 @@ import { buildOwnerFilter, type ScopeType } from '../utils/scope.helper';
 import { assertLeadInScope } from '../utils/lead-scope.helper';
 
 const VALID_FILTERS: GlobalFilter[] = ['ALL', 'DUE_TODAY', 'UPCOMING', 'OVERDUE', 'MINE'];
+// Bucket lists include task-less follow-up rows (`followup:<leadId>`): such ids are not activities and
+// must never reach a uuid column (Prisma P2023 -> 500).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function createGlobalLeadActivitiesRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -79,6 +82,7 @@ export function createGlobalLeadActivitiesRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { userId, tenantId, scope, teamId, departmentId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.id)) { res.status(404).json({ error: { message: 'Activity not found.' } }); return; }
         // Verify the user's scope grants access to this activity's lead
         const ownerFilter = await buildOwnerFilter(
           (scope ?? 'OWN') as ScopeType, userId, teamId ?? null, departmentId ?? null, prisma, true
@@ -111,8 +115,10 @@ export function createGlobalLeadActivitiesRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { userId, tenantId, scope, teamId, departmentId } = (req as AuthenticatedRequest).user;
-        const { ids } = req.body as { ids: string[] };
-        if (!Array.isArray(ids) || ids.length === 0) throw new ValidationError('ids must be a non-empty array.');
+        const { ids: rawIds } = req.body as { ids: string[] };
+        if (!Array.isArray(rawIds) || rawIds.length === 0) throw new ValidationError('ids must be a non-empty array.');
+        const ids = rawIds.filter(id => typeof id === 'string' && UUID_RE.test(id));
+        if (ids.length === 0) { res.json({ count: 0 }); return; }
         // Scope-filter: only complete activities whose lead the user can access
         const ownerFilter = await buildOwnerFilter(
           (scope ?? 'OWN') as ScopeType, userId, teamId ?? null, departmentId ?? null, prisma, true

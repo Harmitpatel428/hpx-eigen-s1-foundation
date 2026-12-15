@@ -5,8 +5,12 @@ import { buildOwnerFilter, buildAssigneeConjuncts, ScopeType, LeadOwnerFilter } 
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { AuditService } from './audit.service';
 import {
-  FOLLOW_UP_ACTIVITY_TYPES, setLeadFollowUp, lockLeadFollowUp, normalizeFollowUpDate,
+  FOLLOW_UP_ACTIVITY_TYPES, FOLLOW_UP_REQUIRED_STAGES, setLeadFollowUp, lockLeadFollowUp, normalizeFollowUpDate,
+  bucketRange, bucketOf, followUpActivityFor, type FollowUpBucket,
 } from '../utils/follow-up.helper';
+
+const LEAD_SELECT = { id: true, firstName: true, lastName: true, stage: true, company: true } as const;
+const FOLLOW_UP_STAGE_LIST = [...FOLLOW_UP_REQUIRED_STAGES];
 
 /** A follow-up moved from Activities is a lead edit: audit it like one. */
 async function auditFollowUpMove(
@@ -29,6 +33,40 @@ async function auditFollowUpMove(
 
 export type GlobalFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
 
+/** An activity as a list row. `overdue` from the same business-day bounds as the buckets. */
+function taskRow(a: any, now: Date) {
+  return {
+    ...a,
+    kind: 'TASK' as const,
+    openTask: a.state === 'PENDING',
+    overdue: a.state === 'PENDING' && !!a.scheduledAt && bucketOf(a.scheduledAt, now) === 'OVERDUE',
+  };
+}
+
+/**
+ * A lead's follow-up as a list row. With an open follow-up task the row IS that task (Quick
+ * complete works); without one it is task-less: id `followup:<leadId>`, openTask false. Either way
+ * `scheduledAt` is the lead's follow-up date (the date bucketed is the date shown) and `leadId` is
+ * set — clients never parse the id.
+ */
+function followUpRow(tenantId: string, l: any, bucket: FollowUpBucket) {
+  const open = l.leadActivities[0];
+  const { type, subject } = followUpActivityFor(l.stage);
+  const base = open ?? {
+    id: `followup:${l.id}`, tenantId, actorUserId: null, type, subject, state: 'PENDING',
+    metadata: {}, completedAt: null, createdAt: l.updatedAt, updatedAt: l.updatedAt, deletedAt: null,
+  };
+  return {
+    ...base,
+    leadId: l.id,
+    scheduledAt: l.followUpDate,
+    kind: 'FOLLOW_UP' as const,
+    openTask: !!open,
+    overdue: bucket === 'OVERDUE',
+    lead: { id: l.id, firstName: l.firstName, lastName: l.lastName, stage: l.stage, company: l.company },
+  };
+}
+
 export interface ActivityScopeContext {
   scope: ScopeType;
   teamId: string | null;
@@ -45,10 +83,7 @@ export class LeadActivitiesService {
     ownerId?: string,
     roleId?: string,
   ) {
-    // Use UTC boundaries — follow-up dates are stored as UTC midnight
     const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const todayEnd = new Date(todayStart.getTime() + 86_400_000);
 
     // Build lead-ownership filter from the user's ABAC scope
     const ownerFilter: LeadOwnerFilter = scopeCtx
@@ -80,42 +115,13 @@ export class LeadActivitiesService {
     }
     if (assigneeConjuncts.length > 0) leadFilter.AND = assigneeConjuncts;
 
-    const baseWhere: any = {
-      tenantId: ctx.tenantId,
-      deletedAt: null,
-      lead: leadFilter,
-    };
-
-    if (filter === 'DUE_TODAY') {
-      baseWhere.scheduledAt = { gte: todayStart, lt: todayEnd };
-      baseWhere.state = 'PENDING';
-    } else if (filter === 'UPCOMING') {
-      baseWhere.scheduledAt = { gte: todayEnd };
-      baseWhere.state = 'PENDING';
-    } else if (filter === 'OVERDUE') {
-      baseWhere.scheduledAt = { lt: todayStart };
-      baseWhere.state = 'PENDING';
-    } else if (filter === 'MINE') {
-      baseWhere.actorUserId = ctx.userId;
-      baseWhere.state = 'PENDING';
-    }
-
     const skip = (page - 1) * pageSize;
-    const [rows, total] = await Promise.all([
-      (this.prisma as any).leadActivity.findMany({
-        where: baseWhere,
-        orderBy: { scheduledAt: 'asc' },
-        skip,
-        take: pageSize,
-        include: {
-          lead: { select: { id: true, firstName: true, lastName: true, stage: true, company: true } },
-        },
-      }) as Promise<any[]>,
-      (this.prisma as any).leadActivity.count({ where: baseWhere }),
-    ]);
+    const result = filter === 'ALL' || filter === 'MINE'
+      ? await this.listActivities(ctx, filter, skip, pageSize, leadFilter, now)
+      : await this.listBucket(ctx, filter, skip, pageSize, leadFilter, now);
 
     const actorIds: string[] = [...new Set(
-      rows.filter((a: any) => a.actorUserId).map((a: any) => a.actorUserId as string)
+      result.rows.filter((a: any) => a.actorUserId).map((a: any) => a.actorUserId as string)
     )];
     const actors = actorIds.length
       ? await this.prisma.user.findMany({
@@ -126,14 +132,87 @@ export class LeadActivitiesService {
     const actorMap = Object.fromEntries(actors.map((u: any) => [u.id, u]));
 
     return {
-      data: rows.map((a: any) => ({
+      data: result.rows.map((a: any) => ({
         ...a,
         actor: a.actorUserId ? (actorMap[a.actorUserId] ?? null) : null,
       })),
-      total,
+      total: result.total,
       page,
       pageSize,
     };
+  }
+
+  /** ALL / MINE: activity rows, as before. */
+  private async listActivities(
+    ctx: TenantContext, filter: 'ALL' | 'MINE', skip: number, take: number, leadFilter: Prisma.LeadWhereInput, now: Date,
+  ) {
+    const where: Prisma.LeadActivityWhereInput = {
+      tenantId: ctx.tenantId, deletedAt: null, lead: leadFilter,
+      ...(filter === 'MINE' ? { actorUserId: ctx.userId, state: 'PENDING' as const } : {}),
+    };
+    const [rows, total] = await Promise.all([
+      this.prisma.leadActivity.findMany({ where, orderBy: { scheduledAt: 'asc' }, skip, take, include: { lead: { select: LEAD_SELECT } } }),
+      this.prisma.leadActivity.count({ where }),
+    ]);
+    return { rows: rows.map(a => taskRow(a, now)), total };
+  }
+
+  /**
+   * DUE_TODAY / UPCOMING / OVERDUE: two streams under ONE shared lead filter (scope + search +
+   * assignee, combined with AND), merged by (date asc, id asc):
+   *  - FOLLOW_UP rows: one per lead whose followUpDate is in the bucket (follow-up stages only),
+   *    carrying its open follow-up task if any. Completing a task never removes the lead.
+   *  - TASK rows: PENDING activities in the bucket, minus follow-up tasks of leads that have a
+   *    follow-up date (exactly the leads the first stream covers — mirrored predicate).
+   * ponytail: each stream fetches skip+take rows, so deep pages cost O(page × pageSize); the UI reads page 1.
+   */
+  private async listBucket(
+    ctx: TenantContext, bucket: FollowUpBucket, skip: number, take: number, leadFilter: Prisma.LeadWhereInput, now: Date,
+  ) {
+    const range = bucketRange(bucket, now);
+    const datedFollowUpLead: Prisma.LeadWhereInput = { followUpDate: { not: null }, stage: { in: FOLLOW_UP_STAGE_LIST } };
+    const leadWhere: Prisma.LeadWhereInput = {
+      AND: [leadFilter, { tenantId: ctx.tenantId, followUpDate: range, stage: { in: FOLLOW_UP_STAGE_LIST } }],
+    };
+    const taskWhere: Prisma.LeadActivityWhereInput = {
+      tenantId: ctx.tenantId, deletedAt: null, lead: leadFilter, state: 'PENDING', scheduledAt: range,
+      NOT: { type: { in: FOLLOW_UP_ACTIVITY_TYPES }, lead: datedFollowUpLead },
+    };
+    const want = skip + take;
+    const [leads, leadTotal, tasks, taskTotal] = await Promise.all([
+      this.prisma.lead.findMany({
+        where: leadWhere,
+        orderBy: [{ followUpDate: 'asc' }, { id: 'asc' }],
+        take: want,
+        select: {
+          ...LEAD_SELECT, followUpDate: true, updatedAt: true,
+          leadActivities: {
+            where: { deletedAt: null, state: 'PENDING', type: { in: FOLLOW_UP_ACTIVITY_TYPES } },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
+        },
+      }),
+      this.prisma.lead.count({ where: leadWhere }),
+      this.prisma.leadActivity.findMany({
+        where: taskWhere,
+        orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }],
+        take: want,
+        include: { lead: { select: LEAD_SELECT } },
+      }),
+      this.prisma.leadActivity.count({ where: taskWhere }),
+    ]);
+
+    // Merge two streams already sorted by the same key: (date, lead id) / (date, activity id).
+    const a = leads.map(l => ({ key: [l.followUpDate!.getTime(), l.id] as const, row: followUpRow(ctx.tenantId, l, bucket) }));
+    const b = tasks.map(t => ({ key: [t.scheduledAt!.getTime(), t.id] as const, row: taskRow(t, now) }));
+    const merged: any[] = [];
+    let i = 0, j = 0;
+    while (merged.length < want && (i < a.length || j < b.length)) {
+      const takeA = j >= b.length || (i < a.length && (a[i]!.key[0] - b[j]!.key[0] || (a[i]!.key[1] < b[j]!.key[1] ? -1 : 1)) < 0);
+      merged.push(takeA ? a[i++]!.row : b[j++]!.row);
+    }
+    return { rows: merged.slice(skip, want), total: leadTotal + taskTotal };
   }
 
   async createActivity(ctx: TenantContext, input: {
