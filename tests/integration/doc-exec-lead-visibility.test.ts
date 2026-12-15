@@ -22,6 +22,7 @@ import * as jwt from 'jsonwebtoken';
 import app from '../../src/app';
 import { prisma as appPrisma } from '../../src/db';
 import { buildOwnerFilter, ScopeType as Scope } from '../../src/utils/scope.helper';
+import { generateCaseNumber } from '../../src/domain/caseNumber';
 
 const prisma = new PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
@@ -253,6 +254,28 @@ describe('Documentation Executive — never reassigned', () => {
     })());
     await expectNoForeignLeadLeak(w);
     await expectOwnCasesOnly(w);
+  });
+});
+
+describe('GET /cases/search — knowing a case number is not access', () => {
+  it('an executive finds only its own case by number; the Documentation Manager finds any', async () => {
+    const me = await mkUser('searchExec', deptId);
+    expect((await assignRole(R.docExec, me.id)).status).toBe(201);
+    const w = await world(me);
+    const num: Record<string, string> = {};
+    for (const id of [w.ownCase, w.foreignCase, w.claimedCase]) {
+      num[id] = generateCaseNumber();
+      await prisma.docCase.update({ where: { id }, data: { caseNumber: num[id] } });
+    }
+    const find = async (id: string, token: string) => {
+      const r = await call('GET', `/cases/search?caseNumber=${num[id]}`, token);
+      expect(r.status).toBe(200);
+      return ids(r);
+    };
+    expect(await find(w.ownCase, me.token)).toEqual([w.ownCase]);
+    expect(await find(w.foreignCase, me.token)).toEqual([]);
+    expect(await find(w.claimedCase, me.token)).toEqual([]);
+    expect(await find(w.foreignCase, docMgr.token)).toEqual([w.foreignCase]);
   });
 });
 

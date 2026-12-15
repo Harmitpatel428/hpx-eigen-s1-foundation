@@ -9,6 +9,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { AuditService } from './audit.service';
+import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import {
   ValidationError,
   ResourceNotFoundError,
@@ -346,10 +347,14 @@ export class HandoffService {
   }
 
   /** Lookup by public case number — powers staff Case ID search. */
-  async findByCaseNumber(ctx: TenantContext, caseNumber: string) {
+  /** Knowing a case number is not access: callers without doc:case:view-all get only cases they can see. */
+  async findByCaseNumber(ctx: TenantContext, caseNumber: string, opts: { restrictToUserId?: string } = {}) {
     if (!isValidCaseNumber(caseNumber)) throw new ValidationError('Invalid case number format.');
     return this.prisma.docCase.findFirst({
-      where: { tenantId: ctx.tenantId, caseNumber: caseNumber.toUpperCase(), deletedAt: null },
+      where: {
+        tenantId: ctx.tenantId, caseNumber: caseNumber.toUpperCase(), deletedAt: null,
+        AND: [docCaseVisibilityWhere(opts.restrictToUserId)],
+      },
       include: { lead: { select: { id: true, firstName: true, lastName: true, company: true, phone: true } } },
     });
   }

@@ -48,10 +48,12 @@ export function createCasesRouter(prisma: PrismaClient): Router {
   router.get('/search', authMiddleware, permissionMiddleware('doc:view'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        const { tenantId, userId, permissions } = (req as AuthenticatedRequest).user;
         const caseNumber = req.query.caseNumber as string;
         if (!caseNumber) throw new ValidationError('caseNumber is required.');
-        const found = await handoff.findByCaseNumber({ tenantId, userId }, caseNumber);
+        const found = await handoff.findByCaseNumber({ tenantId, userId }, caseNumber, {
+          restrictToUserId: permissions['doc:case:view-all'] ? undefined : userId,
+        });
         res.json({ success: true, data: found ? [found] : [] });
       } catch (err) { next(err); }
     });
