@@ -238,3 +238,42 @@ describe('scope (Issue 1 guard)', () => {
     }
   });
 });
+
+// ─── BE-4: followUpBucket on every lead payload == the tab the lead is in ───────
+describe('payload parity: followUpBucket on every lead surface', () => {
+  const dayFor: Record<Bucket, number> = { OVERDUE: -2, DUE_TODAY: 0, UPCOMING: 3 };
+
+  for (const b of BUCKETS) {
+    it(`${b}: list, GET /:id, GET /:id?caseId=, PUT, POST, export, waiting-higher-authority all say ${b}`, async () => {
+      const tag = `Par${uid().slice(0, 8)}`;
+      const created = await call('POST', '/leads', T.org.token, {
+        firstName: tag, lastName: 'Parity', email: `${tag}@test.invalid`, stage: 'FOLLOW_UP', followUpDate: addDays(today, dayFor[b]),
+      });
+      expect(created.status).toBe(201);
+      const id = created.body.data.id as string;
+      expect(await followUpBucketsOf(id)).toEqual([b]);           // the tab the lead is in
+
+      const surfaces: Record<string, unknown> = {
+        'POST /leads': created.body.data.followUpBucket,
+        'GET /leads': (await call('GET', `/leads?search=${tag}`, T.org.token)).body.data.find((l: any) => l.id === id)?.followUpBucket,
+        'GET /leads/:id': (await call('GET', `/leads/${id}`, T.org.token)).body.followUpBucket,
+        'GET /leads/:id?caseId=': (await call('GET', `/leads/${id}?caseId=${uid()}`, T.org.token)).body.followUpBucket,
+        'PUT /leads/:id': (await call('PUT', `/leads/${id}`, T.org.token, { priority: 'HIGH' })).body.data.followUpBucket,
+        'GET /leads/export': (await call('GET', `/leads/export?search=${tag}`, T.org.token)).body.data.find((l: any) => l.id === id)?.followUpBucket,
+        'POST waiting-higher-authority': (await call('POST', `/leads/${id}/waiting-higher-authority`, T.org.token, { value: true })).body.data.followUpBucket,
+      };
+      expect(surfaces).toEqual(Object.fromEntries(Object.keys(surfaces).map(k => [k, b])));
+    });
+  }
+
+  it('no date / stage exited: every surface says null and the lead is in no tab', async () => {
+    const tag = `Par${uid().slice(0, 8)}`;
+    const created = await call('POST', '/leads', T.org.token, { firstName: tag, lastName: 'Parity', email: `${tag}@test.invalid`, stage: 'FOLLOW_UP', followUpDate: addDays(today, -1) });
+    const id = created.body.data.id as string;
+    const put = await call('PUT', `/leads/${id}`, T.org.token, { stage: 'QUALIFIED' });
+    expect(put.body.data.followUpBucket).toBeNull();
+    expect((await call('GET', `/leads/${id}`, T.org.token)).body.followUpBucket).toBeNull();
+    expect((await call('GET', `/leads?search=${tag}`, T.org.token)).body.data[0].followUpBucket).toBeNull();
+    expect(await followUpBucketsOf(id)).toEqual([]);
+  });
+});

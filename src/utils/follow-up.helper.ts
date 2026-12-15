@@ -155,3 +155,11 @@ export function followUpBucket(
   if (!lead.followUpDate || !lead.stage || !FOLLOW_UP_REQUIRED_STAGES.has(lead.stage as LeadStage)) return null;
   return bucketOf(new Date(lead.followUpDate), now);
 }
+
+/** The lead-payload serializer for the follow-up flag: every endpoint that returns a lead uses it,
+ *  so the Lead Info modal reads the same bucket the Activities tabs are built from. */
+export function withFollowUp<T extends { followUpDate: Date | string | null; stage: LeadStage | string | null }>(
+  lead: T, now = new Date(),
+): T & { followUpBucket: FollowUpBucket | null } {
+  return { ...lead, followUpBucket: followUpBucket(lead, now) };
+}

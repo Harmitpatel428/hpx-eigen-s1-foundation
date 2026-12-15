@@ -19,7 +19,7 @@ import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { normalizePhone } from '../utils/phone.util';
 import { logger } from '../utils/logger';
-import { setLeadFollowUp } from '../utils/follow-up.helper';
+import { setLeadFollowUp, withFollowUp } from '../utils/follow-up.helper';
 
 /** Shared owner select — used by list GET enrichment and PUT response.
  *  Changing this here changes both; shapes cannot drift. */
@@ -301,7 +301,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           }
         );
 
-        res.status(201).json({ data: lead });
+        res.status(201).json({ data: withFollowUp(lead) });
       } catch (err) {
         next(err);
       }
@@ -1207,8 +1207,9 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           activityMaxes.map((a: any) => [a.leadId, a._max.createdAt ? new Date(a._max.createdAt).toISOString() : null])
         );
 
+        const now = new Date();
         const enriched = data.map((l: any) => ({
-          ...l,
+          ...withFollowUp(l, now),
           tags: (l.tags ?? []).map((a: any) => a.tag),
           owner: l.ownerId ? (ownerMap[l.ownerId] ?? null) : null,
           lastMeaningfulActivityAt: activityMap[l.id] ?? null,
@@ -1307,8 +1308,9 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           notesByLead.set(n.leadId, list);
         }
 
+        const now = new Date();
         const data = leads.map((l) => ({
-          ...l,
+          ...withFollowUp(l, now),
           tags: ((l.tags as Array<{ tag: unknown }>) ?? []).map((a) => a.tag),
           owner: l.ownerId
             ? {
@@ -1346,7 +1348,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           : await buildOwnerFilter((scope ?? 'OWN') as ScopeType, userId, teamId, departmentId, prisma, true);
         const lead = await prisma.lead.findFirst({ where: { id: req.params.id, tenantId, ...ownerFilter } });
         if (!lead) throw new ResourceNotFoundError();
-        res.json(lead);
+        res.json(withFollowUp(lead));
       } catch (err) {
         next(err);
       }
@@ -1468,7 +1470,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
               select: OWNER_SELECT,
             }) ?? null)
           : null;
-        res.json({ data: { ...lead, owner } });
+        res.json({ data: { ...withFollowUp(lead), owner } });
       } catch (err) {
         next(err);
       }
@@ -1547,7 +1549,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         const { value } = req.body as { value?: unknown };
         if (typeof value !== 'boolean') throw new ValidationError('value (boolean) is required.');
         const lead = await leadService.setWaitingHigherAuthority({ tenantId, userId }, req.params.id, value, await leadOwnerFilter((req as AuthenticatedRequest).user, prisma));
-        res.json({ data: lead });
+        res.json({ data: withFollowUp(lead) });
       } catch (err) {
         next(err);
       }
