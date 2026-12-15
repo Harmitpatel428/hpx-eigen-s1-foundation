@@ -11,6 +11,7 @@ import {
 import crypto from 'crypto';
 import type { Readable } from 'stream';
 import { AuditService } from './audit.service';
+import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { storageService } from './storage.service';
 import { virusScanService } from './virus-scan.service';
 import { logger } from '../utils/logger';
@@ -269,11 +270,7 @@ export class DocumentService {
     const doc = await this.prisma.document.findFirst({
       where: {
         id: documentId, tenantId: ctx.tenantId, deletedAt: null,
-        ...(opts.restrictToUserId ? { case: { OR: [
-          { assignedTo: opts.restrictToUserId },
-          { processAssignedTo: opts.restrictToUserId },
-          { lead: { ownerId: opts.restrictToUserId } },
-        ] } } : {}),
+        ...(opts.restrictToUserId ? { case: docCaseVisibilityWhere(opts.restrictToUserId) } : {}),
       },
       select: { storageKey: true, originalFilename: true, mimeType: true, sizeBytes: true },
     });
@@ -311,11 +308,7 @@ export class DocumentService {
     const docCase = await this.prisma.docCase.findFirst({
       where: {
         id: caseId, tenantId: ctx.tenantId, deletedAt: null,
-        ...(opts.restrictToUserId ? { OR: [
-          { assignedTo: opts.restrictToUserId },
-          { processAssignedTo: opts.restrictToUserId },
-          { lead: { ownerId: opts.restrictToUserId } },
-        ] } : {}),
+        ...(opts.restrictToUserId ? { AND: [docCaseVisibilityWhere(opts.restrictToUserId)] } : {}),
       },
       select: { id: true, lead: { select: { company: true, firstName: true, lastName: true } } },
     });

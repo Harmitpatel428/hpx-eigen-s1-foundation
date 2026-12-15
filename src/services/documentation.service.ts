@@ -608,11 +608,7 @@ export class DocumentationService {
 
     const conjuncts: Prisma.DocCaseWhereInput[] = [...fieldClauses];
     if (filters.restrictToUserId) {
-      conjuncts.push({ OR: [
-        { assignedTo: filters.restrictToUserId },
-        { processAssignedTo: filters.restrictToUserId },
-        { lead: { ownerId: filters.restrictToUserId } },
-      ] });
+      conjuncts.push(docCaseVisibilityWhere(filters.restrictToUserId));
     }
 
     const where: Prisma.DocCaseWhereInput = {
@@ -756,11 +752,7 @@ export class DocumentationService {
       where: {
         id: caseId, tenantId: ctx.tenantId, deletedAt: null,
         // Same union as listCases: out-of-scope reads as not-found.
-        ...(opts.restrictToUserId ? { AND: [{ OR: [
-          { assignedTo: opts.restrictToUserId },
-          { processAssignedTo: opts.restrictToUserId },
-          { lead: { ownerId: opts.restrictToUserId } },
-        ] }] } : {}),
+        ...(opts.restrictToUserId ? { AND: [docCaseVisibilityWhere(opts.restrictToUserId)] } : {}),
       },
       include: {
         lead:   { select: { id: true, firstName: true, lastName: true, company: true, email: true, phone: true, status: true } },
