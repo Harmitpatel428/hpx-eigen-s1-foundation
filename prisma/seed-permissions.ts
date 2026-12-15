@@ -37,6 +37,7 @@ const PERMISSIONS = [
   { slug: 'lead:edit',   module: 'Leads',   description: 'Edit lead details' },
   { slug: 'lead:delete', module: 'Leads',   description: 'Delete (soft-delete) leads' },
   { slug: 'lead:assign', module: 'Leads',   description: 'Reassign lead owner' },
+  { slug: 'lead:view:assigned-by-me', module: 'Leads', description: 'OWN scope also covers leads you assigned to someone else (Lead.managerId); held by Sales Manager' },
   // Contacts
   { slug: 'contact:view',   module: 'Contacts', description: 'View contacts' },
   { slug: 'contact:create', module: 'Contacts', description: 'Create new contacts' },
@@ -157,6 +158,7 @@ const PERMISSIONS = [
 const PRESET_ROLES: Record<string, string[]> = {
   'Sales Manager': [
     'lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign',
+    'lead:view:assigned-by-me', // assigner visibility: see the leads you assigned to your team
     'contact:view', 'contact:create', 'contact:edit', 'contact:delete',
     'opportunity:view', 'opportunity:create', 'opportunity:edit', 'opportunity:delete',
     'activity:view', 'activity:create', 'activity:edit', 'activity:delete',

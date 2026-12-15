@@ -25,6 +25,13 @@ export type LeadOwnerFilter =
   | { OR: Array<{ ownerId: string } | { managerId: string }> };
 
 /**
+ * Permission that grants assigner visibility: OWN scope also covers leads the caller assigned to
+ * someone else (Lead.managerId). Held by Sales Manager (seed). Lead.managerId is attribution
+ * history, not an access grant, so it only counts while the caller's CURRENT roles grant this.
+ */
+export const ASSIGNER_VISIBILITY_SLUG = 'lead:view:assigned-by-me';
+
+/**
  * Build the ownerId where-clause fragment for a given ABAC scope.
  *
  * For TEAM and DEPARTMENT scopes, this fetches the member user IDs from the DB.
@@ -33,7 +40,8 @@ export type LeadOwnerFilter =
  * if query profiling identifies this as a hot path.
  *
  * Pass includeManagerId=true only for Lead queries — Lead is the only model with
- * a managerId field (delegation chain visibility for OWN scope).
+ * a managerId field. Even then, managerId is added for OWN scope only when the
+ * caller currently holds ASSIGNER_VISIBILITY_SLUG through a live role.
  */
 export async function buildOwnerFilter(
   scope: ScopeType, userId: string, teamId: string | null,
@@ -52,10 +60,21 @@ export async function buildOwnerFilter(
   includeManagerId = false
 ): Promise<LeadOwnerFilter> {
   switch (scope) {
-    case 'OWN':
-      return includeManagerId
+    case 'OWN': {
+      if (!includeManagerId) return { ownerId: userId };
+      // Read the caller's current roles on every call, so removing the role takes effect on the
+      // next request of an open session (the cached permission manifest is not consulted here).
+      const assigner = await prisma.userRole.findFirst({
+        where: {
+          userId,
+          role: { deletedAt: null, permissions: { some: { permission: { slug: ASSIGNER_VISIBILITY_SLUG } } } },
+        },
+        select: { roleId: true },
+      });
+      return assigner
         ? { OR: [{ ownerId: userId }, { managerId: userId }] }
         : { ownerId: userId };
+    }
 
     case 'TEAM': {
       if (!teamId) {

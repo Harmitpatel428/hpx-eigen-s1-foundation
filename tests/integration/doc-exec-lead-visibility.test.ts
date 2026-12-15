@@ -6,8 +6,10 @@
  * endpoint (a search or filter can only narrow it), and a Documentation caller without
  * doc:case:view-all sees only the cases whose lead it is assigned to (Lead.ownerId — what the
  * Documentation "Assign" action writes). A DocCase.assignedTo self-claim from accepting a handoff
- * stops counting once the lead is assigned to someone. Role changes go through the real roles API
- * and take effect on the next request of an already-open session.
+ * stops counting once the lead is assigned to someone. Lead.managerId (who assigned the lead) widens
+ * OWN scope only while the caller currently holds a role granting lead:view:assigned-by-me (Sales
+ * Manager). Role changes go through the real roles API and take effect on the next request of an
+ * already-open session.
  */
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
@@ -188,7 +190,7 @@ beforeAll(async () => {
   // Executive is tenant-defined, so it mirrors a real tenant's (lead:view + lead:assign + doc + handoff).
   R = {
     admin: await mkRole('Org Admin (test)', ['role:manage', 'lead:view', 'lead:assign']),
-    salesMgr: await mkRole('Sales Manager', ['lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'user:view']),
+    salesMgr: await mkRole('Sales Manager', ['lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'lead:view:assigned-by-me', 'user:view']),
     salesExec: await mkRole('Sales Executive', ['lead:view', 'lead:create', 'lead:edit']),
     docMgr: await mkRole('Documentation Manager', ['lead:view', 'lead:assign', 'doc:view', 'lead:receive:documentation', 'doc:case:view-all', 'handoff:accept']),
     docExec: await mkRole('Documentation Executive', ['lead:view', 'lead:assign', 'doc:view', 'lead:receive:documentation', 'handoff:accept']),
@@ -297,19 +299,27 @@ describe.each([
   });
 });
 
-// OPEN, not fixed here: a Sales Manager's bulk-assign writes Lead.managerId = them, and the OWN
-// scope includes managerId (delegation). That grant is stored on the lead, not on the role, so it
-// survives the move to Documentation even after the Sales role is removed. Flip to `it` when fixed.
-describe('OPEN — Sales-era delegation survives the move', () => {
-  it.failing('SalesMgr→DocExec (Sales role removed) no longer sees the lead it assigned while in Sales', async () => {
+// Lead.managerId is attribution history (who assigned the lead), not an access grant: it widens OWN
+// scope only while the caller's CURRENT roles include assigner visibility (Sales Manager).
+describe('Sales-era assignments after the move', () => {
+  it('SalesMgr→DocExec keeps the leads it assigned only while it still holds Sales Manager (same session)', async () => {
     const me = await mkUser('residue', deptId);
     expect((await assignRole(R.salesMgr, me.id)).status).toBe(201);
     const salesLead = await mkLead('residue-salesera', null);
     expect((await call('POST', '/leads/bulk-assign', me.token, { mode: 'MANUAL', leadIds: [salesLead], userId: salesExec.id })).status).toBe(200);
     expect((await assignRole(R.docExec, me.id)).status).toBe(201);
+    // Still a Sales Manager too (Members page is additive): assigner visibility stays.
+    expect(ids(await call('GET', '/leads?pageSize=200', me.token))).toContain(salesLead);
+    // Sales Manager removed: the very next request on the same session drops it everywhere.
     expect((await unassignRole(R.salesMgr, me.id)).status).toBe(204);
     expect(ids(await call('GET', '/leads?pageSize=200', me.token))).not.toContain(salesLead);
+    expect(ids(await call('GET', '/leads?pageSize=200&search=Matrixlead', me.token))).not.toContain(salesLead);
+    expect(leadIdsOfActivities(await call('GET', '/lead-activities?pageSize=200', me.token))).not.toContain(salesLead);
     expect((await call('GET', `/leads/${salesLead}`, me.token)).status).toBe(404);
+    expect((await call('GET', `/leads/${salesLead}/contacts`, me.token)).status).toBe(404);
+    expect((await call('GET', `/leads/${salesLead}/notes`, me.token)).status).toBe(404);
+    // Attribution is kept, not cleared.
+    expect((await prisma.lead.findUniqueOrThrow({ where: { id: salesLead } })).managerId).toBe(me.id);
   });
 });
 
@@ -334,6 +344,19 @@ describe('Sales regression', () => {
     expect(ids(list)).toContain(assigned);
     expect(ids(list)).not.toContain(other);
     expect(ids(searched)).toEqual(ids(list));
+  });
+});
+
+describe('Sales Manager assigner visibility (regression)', () => {
+  it('a current Sales Manager still lists, searches and opens the leads it assigned', async () => {
+    const assigned = await mkLead('sm-reg-assigned', null);
+    expect((await call('POST', '/leads/bulk-assign', salesMgr.token, { mode: 'MANUAL', leadIds: [assigned], userId: salesExec.id })).status).toBe(200);
+    expect(ids(await call('GET', '/leads?pageSize=200', salesMgr.token))).toContain(assigned);
+    expect(ids(await call('GET', '/leads?pageSize=200&search=sm-reg-assigned', salesMgr.token))).toEqual([assigned]);
+    expect((await call('GET', `/leads/${assigned}`, salesMgr.token)).status).toBe(200);
+    expect((await call('GET', `/leads/${assigned}/contacts`, salesMgr.token)).status).toBe(200);
+    expect((await call('GET', `/leads/${assigned}/notes`, salesMgr.token)).status).toBe(200);
+    expect(leadIdsOfActivities(await call('GET', '/lead-activities?pageSize=200', salesMgr.token))).toContain(assigned);
   });
 });
 
