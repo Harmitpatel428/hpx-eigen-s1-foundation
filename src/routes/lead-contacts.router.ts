@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { PhoneService } from '../services/phone.service';
 import { buildOwnerFilter, type ScopeType } from '../utils/scope.helper';
+import { leadReadableViaCase } from '../utils/doc-case-visibility.helper';
 import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { leadInScope, orNotFound } from '../utils/atomic-scope';
 
@@ -54,10 +55,10 @@ export function createLeadContactsRouter(prisma: PrismaClient): Router {
         const { userId, tenantId, scope, teamId, departmentId } = (req as AuthenticatedRequest).user;
         const { leadId } = req.params;
 
-        // Verify the user's scope grants access to this lead
-        const ownerFilter = await buildOwnerFilter(
-          (scope ?? 'OWN') as ScopeType, userId, teamId ?? null, departmentId ?? null, prisma, true
-        );
+        // Verify the user's scope grants access to this lead (or ?caseId= names a case it can see)
+        const ownerFilter = await leadReadableViaCase((req as AuthenticatedRequest).user, prisma, leadId, req.query.caseId)
+          ? {}
+          : await buildOwnerFilter((scope ?? 'OWN') as ScopeType, userId, teamId ?? null, departmentId ?? null, prisma, true);
         const visible = await prisma.lead.findFirst({
           where: { id: leadId, tenantId, deletedAt: null, ...ownerFilter },
           select: { id: true },

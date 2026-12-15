@@ -279,6 +279,31 @@ describe('GET /cases/search — knowing a case number is not access', () => {
   });
 });
 
+describe('Case view lead panel — case-context reads follow case visibility', () => {
+  const panel = (leadId: string, caseId: string, token: string) => Promise.all([
+    call('GET', `/leads/${leadId}?caseId=${caseId}`, token),
+    call('GET', `/leads/${leadId}/contacts?caseId=${caseId}`, token),
+    call('GET', `/leads/${leadId}/wa-channels?caseId=${caseId}`, token),
+  ]).then(rs => rs.map(r => r.status));
+
+  it('Doc Manager opens a handed-off case → panel visible; unassigned Doc Exec → denied', async () => {
+    const handedOff = await mkLead('handoff-panel', salesExec.id); // still owned by Sales
+    const caseId = await mkCase(handedOff);
+    // Doc Manager: doc:case:view-all, not the lead's owner or assigner.
+    expect((await call('GET', `/leads/${handedOff}`, docMgr.token)).status).toBe(404); // no case context
+    expect(await panel(handedOff, caseId, docMgr.token)).toEqual([200, 200, 200]);
+    // Unassigned Doc Exec: the case is not visible to it.
+    expect(await panel(handedOff, caseId, docExecB.token)).toEqual([404, 404, 404]);
+    // Naming a case it CAN see does not open a different lead.
+    const bLead = await mkLead('handoff-panel-b', null);
+    const bCase = await mkCase(bLead);
+    await docAssign([bLead], docExecB.id);
+    expect(await panel(bLead, bCase, docExecB.token)).toEqual([200, 200, 200]);
+    expect(await panel(handedOff, bCase, docExecB.token)).toEqual([404, 404, 404]);
+    expect(await panel(handedOff, 'not-a-uuid', docExecB.token)).toEqual([404, 404, 404]);
+  });
+});
+
 describe('Documentation Manager — never reassigned', () => {
   it('sees the full Documentation queue (doc:case:view-all) and a search never widens its lead list', async () => {
     const me = await mkUser('pureMgr', deptId);

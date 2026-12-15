@@ -1,4 +1,5 @@
-import { Prisma } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
+import type { AuthenticatedRequest } from '../middleware/auth.middleware';
 
 /**
  * Union scope for Documentation cases: a caller WITHOUT `doc:case:view-all`
@@ -19,4 +20,29 @@ export function docCaseVisibilityWhere(restrictToUserId?: string): Prisma.DocCas
       { lead: { ownerId: restrictToUserId } },
     ],
   };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const granted = (v: unknown) => typeof v === 'string' || (!!v && (v as { allowed?: boolean }).allowed === true);
+
+/**
+ * Case-context lead read (the case view's address/contacts panel): the lead is readable when the
+ * request names a Documentation case (?caseId=) that belongs to this lead and that the caller can
+ * see under the same contract as case detail — doc:view, plus doc:case:view-all or the rule above.
+ * Anything else (no/malformed caseId, another lead's case, an invisible case) returns false and the
+ * caller falls back to its normal lead scope.
+ */
+export async function leadReadableViaCase(
+  user: AuthenticatedRequest['user'], prisma: PrismaClient, leadId: string, caseId: unknown,
+): Promise<boolean> {
+  if (typeof caseId !== 'string' || !UUID.test(caseId) || !granted(user.permissions['doc:view'])) return false;
+  const restrictToUserId = granted(user.permissions['doc:case:view-all']) ? undefined : user.userId;
+  const found = await prisma.docCase.findFirst({
+    where: {
+      id: caseId, leadId, tenantId: user.tenantId, deletedAt: null, lead: { deletedAt: null },
+      AND: [docCaseVisibilityWhere(restrictToUserId)],
+    },
+    select: { id: true },
+  });
+  return !!found;
 }

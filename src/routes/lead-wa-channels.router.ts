@@ -3,6 +3,7 @@ import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
+import { leadReadableViaCase } from '../utils/doc-case-visibility.helper';
 import { leadInScope, orNotFound } from '../utils/atomic-scope';
 
 const VALID_TYPES = ['INDIVIDUAL_NUMBER', 'GROUP', 'USERNAME', 'BUSINESS_ACCOUNT'] as const;
@@ -30,7 +31,10 @@ export function createLeadWaChannelsRouter(prisma: PrismaClient): Router {
         const { leadId } = req.params;
         // Owner-scope gate: lead:view alone must not expose any lead's WhatsApp channels by id
         // (same visible-set rule as the contacts/notes read subresources). Enforces tenant + scope.
-        await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
+        // ?caseId= (case view): readable when that case is visible to the caller and is this lead's.
+        if (!(await leadReadableViaCase((req as AuthenticatedRequest).user, prisma, leadId, req.query.caseId))) {
+          await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
+        }
 
         const assignments = await (prisma as any).leadWhatsAppChannel.findMany({
           where: { leadId },

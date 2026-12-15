@@ -14,6 +14,7 @@ import { LeadService, FOLLOW_UP_REQUIRED_STAGES } from '../services/lead.service
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { checkImportRateLimit, checkBulkOperationLimit } from '../services/auth/RateLimitService';
 import { buildOwnerFilter, buildAssigneeConjuncts, ScopeType } from '../utils/scope.helper';
+import { leadReadableViaCase } from '../utils/doc-case-visibility.helper';
 import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { normalizePhone } from '../utils/phone.util';
@@ -1328,9 +1329,10 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         const { userId, tenantId, teamId, departmentId, scope } = (req as AuthenticatedRequest).user;
         // Caller-scope enforcement (same filter as list/export): lead:view alone must not expose
         // any tenant lead by id. getLeadById stays unscoped — mutation paths reuse it.
-        const ownerFilter = await buildOwnerFilter(
-          (scope ?? 'OWN') as ScopeType, userId, teamId, departmentId, prisma, true
-        );
+        // ?caseId= (case view): readable when that case is visible to the caller and is this lead's.
+        const ownerFilter = await leadReadableViaCase((req as AuthenticatedRequest).user, prisma, req.params.id, req.query.caseId)
+          ? {}
+          : await buildOwnerFilter((scope ?? 'OWN') as ScopeType, userId, teamId, departmentId, prisma, true);
         const lead = await prisma.lead.findFirst({ where: { id: req.params.id, tenantId, ...ownerFilter } });
         if (!lead) throw new ResourceNotFoundError();
         res.json(lead);
