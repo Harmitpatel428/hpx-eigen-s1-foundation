@@ -176,3 +176,84 @@ describe('one locked writer: concurrent PUTs (amendment 1)', () => {
     }
   });
 });
+
+// ─── BE-2: rescheduling from Activities moves the lead's follow-up date ─────────
+describe('reschedule from Activities (markComplete next / createActivity)', () => {
+  const complete = (id: string, body: unknown) => call('PATCH', `/lead-activities/${id}/complete`, T.org.token, body);
+  const schedule = (leadId: string, type: string, scheduledAt: string) =>
+    call('POST', '/lead-activities', T.org.token, { leadId, type, subject: 'Follow-up call', scheduledAt });
+
+  it('complete with a new future date moves the lead date; exactly one open task, audited', async () => {
+    const { lead, task } = await scheduled('2030-04-01');
+    const r = await complete(task.id, { note: 'called', nextFollowUp: '2030-04-10T10:00:00+05:30' });
+    expect(r.status).toBe(200);
+    expect((await leadRow(lead.id)).followUpDate).toEqual(canonical('2030-04-10'));
+    const open = await openFollowUps(lead.id);
+    expect(open).toHaveLength(1);
+    expect(istDay(open[0]!.scheduledAt!)).toBe('2030-04-10');
+    const audit = await prisma.auditLog.findFirst({ where: { tenantId: T.tenantId, entityId: lead.id, eventType: 'LEAD_UPDATED' } });
+    expect(audit).not.toBeNull();
+  });
+
+  it('scheduling a follow-up from Activities moves the lead date and supersedes the old open task', async () => {
+    const { lead, task } = await scheduled('2030-04-01');
+    const r = await schedule(lead.id, 'FOLLOW_UP_SCHEDULED', '2030-04-12T11:00:00+05:30');
+    expect(r.status).toBe(201);
+    expect((await leadRow(lead.id)).followUpDate).toEqual(canonical('2030-04-12'));
+    expect((await openFollowUps(lead.id)).map(a => a.id)).toEqual([r.body.data.id]);
+    expect((await prisma.leadActivity.findUniqueOrThrow({ where: { id: task.id } })).state).toBe(LeadActivityState.CANCELLED);
+  });
+
+  it('on a NEW-stage lead: no lead date, existing task kept (follow-up tasks there are plain tasks)', async () => {
+    const lead = await seedLead(T.tenantId, { stage: LeadStage.NEW, followUpDate: null });
+    const first = await seedTask(T.tenantId, lead.id, canonical('2030-04-01'));
+    const r = await schedule(lead.id, 'FOLLOW_UP_SCHEDULED', '2030-04-12T11:00:00+05:30');
+    expect(r.status).toBe(201);
+    expect((await leadRow(lead.id)).followUpDate).toBeNull();
+    expect((await openFollowUps(lead.id)).map(a => a.id).sort()).toEqual([first.id, r.body.data.id].sort());
+  });
+
+  it('same-day reschedule: completing a meeting with next = the lead\'s date leaves exactly one open follow-up', async () => {
+    const { lead } = await scheduled('2030-04-01');
+    const meeting = await seedTask(T.tenantId, lead.id, canonical('2030-03-30'), { type: 'MEETING_SCHEDULED' as any });
+    expect((await complete(meeting.id, { nextFollowUp: '2030-04-01' })).status).toBe(200);
+    expect(await openFollowUps(lead.id)).toHaveLength(1);
+    expect((await leadRow(lead.id)).followUpDate).toEqual(canonical('2030-04-01'));
+  });
+
+  it('same-day reschedule via createActivity leaves exactly one open follow-up', async () => {
+    const { lead } = await scheduled('2030-04-01');
+    const r = await schedule(lead.id, 'FOLLOW_UP_SCHEDULED', '2030-04-01T15:00:00+05:30');
+    expect(r.status).toBe(201);
+    expect((await openFollowUps(lead.id)).map(a => a.id)).toEqual([r.body.data.id]);
+  });
+
+  it('invalid nextFollowUp / scheduledAt are 400, not 500', async () => {
+    const { lead, task } = await scheduled('2030-04-01');
+    expect((await complete(task.id, { nextFollowUp: 'garbage' })).status).toBe(400);
+    expect((await schedule(lead.id, 'FOLLOW_UP_SCHEDULED', 'garbage')).status).toBe(400);
+    expect((await openFollowUps(lead.id)).map(a => a.id)).toEqual([task.id]);
+  });
+
+  it('race complete(next) vs PUT: no 500, exactly one open task on the lead\'s day', async () => {
+    for (let i = 0; i < 3; i++) {
+      const { lead, task } = await scheduled('2030-05-01');
+      const rs = await Promise.all([complete(task.id, { nextFollowUp: '2030-05-07' }), put(lead.id, { followUpDate: '2030-05-09' })]);
+      expect(rs.map(r => r.status)).toEqual([200, 200]);
+      const open = await openFollowUps(lead.id);
+      expect(open).toHaveLength(1);
+      expect(istDay(open[0]!.scheduledAt!)).toBe(istDay((await leadRow(lead.id)).followUpDate!));
+    }
+  });
+
+  it('race createActivity vs complete(next): no 500, exactly one open task on the lead\'s day', async () => {
+    for (let i = 0; i < 3; i++) {
+      const { lead, task } = await scheduled('2030-06-01');
+      const rs = await Promise.all([schedule(lead.id, 'FOLLOW_UP_SCHEDULED', '2030-06-08'), complete(task.id, { nextFollowUp: '2030-06-11' })]);
+      expect(rs.map(r => r.status).sort()).toEqual([200, 201]);
+      const open = await openFollowUps(lead.id);
+      expect(open).toHaveLength(1);
+      expect(istDay(open[0]!.scheduledAt!)).toBe(istDay((await leadRow(lead.id)).followUpDate!));
+    }
+  });
+});

@@ -3,6 +3,29 @@ import { TenantContext } from './lead.service';
 import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { buildOwnerFilter, buildAssigneeConjuncts, ScopeType, LeadOwnerFilter } from '../utils/scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
+import { AuditService } from './audit.service';
+import {
+  FOLLOW_UP_ACTIVITY_TYPES, setLeadFollowUp, lockLeadFollowUp, normalizeFollowUpDate,
+} from '../utils/follow-up.helper';
+
+/** A follow-up moved from Activities is a lead edit: audit it like one. */
+async function auditFollowUpMove(
+  tx: Prisma.TransactionClient, ctx: TenantContext, leadId: string,
+  fu: { changed: boolean; date: Date | null; previous: Date | null },
+) {
+  if (!fu.changed) return;
+  await new AuditService(tx as any).appendInTx(tx, {
+    tenantId: ctx.tenantId,
+    eventType: 'LEAD_UPDATED',
+    entityType: 'Lead',
+    entityId: leadId,
+    actorUserId: ctx.userId,
+    operation: 'UPDATE',
+    payload: { changes: { followUpDate: fu.date }, via: 'lead-activities' },
+    beforeState: { followUpDate: fu.previous },
+    afterState: { followUpDate: fu.date },
+  });
+}
 
 export type GlobalFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
 
@@ -126,20 +149,28 @@ export class LeadActivitiesService {
       select: { id: true },
     });
     if (!lead) throw new ResourceNotFoundError();
+    if (input.scheduledAt) normalizeFollowUpDate(input.scheduledAt); // invalid date -> 400, not a Prisma 500
 
-    const activity = await (this.prisma as any).leadActivity.create({
-      data: {
-        tenantId: ctx.tenantId,
-        leadId: input.leadId,
-        actorUserId: ctx.userId,
-        type: input.type,
-        subject: input.subject,
-        state: input.scheduledAt ? 'PENDING' : 'COMPLETED',
-        scheduledAt: input.scheduledAt ? new Date(input.scheduledAt) : null,
-        metadata: input.metadata ?? {},
-      },
+    return this.prisma.$transaction(async (tx) => {
+      // Scheduling a follow-up from Activities is a reschedule: it becomes the lead's follow-up date
+      // (follow-up-stage leads) and the only open follow-up task. Lead row locked first.
+      if (input.scheduledAt && (FOLLOW_UP_ACTIVITY_TYPES as string[]).includes(input.type)) {
+        const fu = await setLeadFollowUp(tx, ctx.tenantId, input.leadId, { date: input.scheduledAt, reschedule: true });
+        await auditFollowUpMove(tx, ctx, input.leadId, fu);
+      }
+      return (tx as any).leadActivity.create({
+        data: {
+          tenantId: ctx.tenantId,
+          leadId: input.leadId,
+          actorUserId: ctx.userId,
+          type: input.type,
+          subject: input.subject,
+          state: input.scheduledAt ? 'PENDING' : 'COMPLETED',
+          scheduledAt: input.scheduledAt ? new Date(input.scheduledAt) : null,
+          metadata: input.metadata ?? {},
+        },
+      });
     });
-    return activity;
   }
 
   async markComplete(ctx: TenantContext, activityId: string, opts?: { note?: string; nextFollowUp?: string }) {
@@ -149,14 +180,22 @@ export class LeadActivitiesService {
     if (!activity) throw new ResourceNotFoundError();
 
     const metadata = { ...(activity.metadata ?? {}), ...(opts?.note ? { completionNote: opts.note } : {}) };
+    if (opts?.nextFollowUp) normalizeFollowUpDate(opts.nextFollowUp); // invalid date -> 400, not a Prisma 500
 
     const updated = await this.prisma.$transaction(async (tx: any) => {
+      // Lock order Lead -> activities (same as every follow-up writer), so a concurrent PUT or
+      // schedule on this lead serializes here instead of deadlocking or leaving two open tasks.
+      await lockLeadFollowUp(tx, ctx.tenantId, activity.leadId);
       const result = await tx.leadActivity.update({
         where: { id: activityId },
         data: { state: 'COMPLETED', completedAt: new Date(), metadata },
       });
 
+      // Completion alone never touches the lead's follow-up date. A next date is a reschedule:
+      // it becomes the lead's date (follow-up-stage leads) and the only open follow-up task.
       if (opts?.nextFollowUp) {
+        const fu = await setLeadFollowUp(tx, ctx.tenantId, activity.leadId, { date: opts.nextFollowUp, reschedule: true });
+        await auditFollowUpMove(tx, ctx, activity.leadId, fu);
         await tx.leadActivity.create({
           data: {
             tenantId: ctx.tenantId,
