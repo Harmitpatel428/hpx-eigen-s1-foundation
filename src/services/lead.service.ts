@@ -7,6 +7,7 @@ import { ValidationError, BusinessRuleViolationError, AppException, RetryTag, Re
 import { AuthorizationDecision } from '../types/authorization';
 import type { LeadOwnerFilter } from '../utils/scope.helper';
 import { orNotFound } from '../utils/atomic-scope';
+import { FOLLOW_UP_REQUIRED_STAGES, setLeadFollowUp, followUpActivityFor } from '../utils/follow-up.helper';
 
 const PERSON_FIELDS = ['firstName', 'lastName', 'email', 'phone', 'company'] as const;
 type PersonField = typeof PERSON_FIELDS[number];
@@ -53,13 +54,8 @@ async function materializePersonContact(
   return contact.id;
 }
 
-// Stages that require a followUpDate to be set
-export const FOLLOW_UP_REQUIRED_STAGES = new Set<LeadStage>([
-  LeadStage.INTERESTED,
-  LeadStage.FOLLOW_UP,
-  LeadStage.CALL_BACK_REQUESTED,
-  LeadStage.CALL_NOT_RECEIVED,
-]);
+// Stages that require a followUpDate to be set — defined with the follow-up writer.
+export { FOLLOW_UP_REQUIRED_STAGES };
 
 // Stages that are selectable via the UI (legacy CONTACTED/CONVERTED are read-only)
 const ACTIVE_STAGES = new Set<LeadStage>([
@@ -240,11 +236,6 @@ export class LeadService {
     if (input.stage) this.validateStageSelectable(input.stage);
     this.validateFollowUpDate(resolvedStage, input.followUpDate ?? null);
 
-    // Invariant: non-date stages must not carry a followUpDate
-    const normalizedFollowUpDate = FOLLOW_UP_REQUIRED_STAGES.has(resolvedStage) && input.followUpDate
-      ? new Date(input.followUpDate)
-      : null;
-
     const lead = await this.prisma.$transaction(async (tx) => {
       const created = await tx.lead.create({
         data: {
@@ -265,7 +256,8 @@ export class LeadService {
           expectedCloseDate: input.expectedCloseDate
             ? new Date(input.expectedCloseDate)
             : null,
-          followUpDate: normalizedFollowUpDate,
+          // Written below by the single follow-up writer (canonical instant + stage invariant).
+          followUpDate: null,
           country: input.country ?? null,
           state: input.state ?? null,
           city: input.city ?? null,
@@ -280,6 +272,9 @@ export class LeadService {
           ownerId: input.ownerId ?? null,
         } as any,
       });
+
+      // Single follow-up writer: canonical instant + stage invariant (null outside follow-up stages).
+      const fu = await setLeadFollowUp(tx, ctx.tenantId, created.id, { date: input.followUpDate ?? null, stage: resolvedStage });
 
       // Route an initial note into the leadNote table atomically with the lead.
       const initialNote = input.notes?.trim();
@@ -334,7 +329,7 @@ export class LeadService {
         operation: 'CREATE',
         payload: { firstName: input.firstName, lastName: input.lastName, source: input.source },
         beforeState: null,
-        afterState: created as unknown as Record<string, unknown>,
+        afterState: { ...created, followUpDate: fu.date } as unknown as Record<string, unknown>,
       });
 
       // Record initial timeline event
@@ -485,10 +480,13 @@ export class LeadService {
 
     const ownerChanged = input.ownerId !== undefined && input.ownerId !== (beforeLead as any).ownerId;
     const stageChanged = input.stage !== undefined && input.stage !== (beforeLead as any).stage;
-    const followUpDateChanged = input.followUpDate !== undefined &&
-      String(input.followUpDate ?? '') !== String((beforeLead as any).followUpDate ?? '');
 
     const lead = await this.prisma.$transaction(async (tx) => {
+      // Follow-up date first: the single writer locks the Lead row and decides "changed" by calendar
+      // day against the LOCKED row (so a re-sent same date never cancels the open task). It takes the
+      // NEW stage so the stage invariant is decided against what this update writes.
+      const fu = await setLeadFollowUp(tx, ctx.tenantId, leadId, { date: input.followUpDate, stage: input.stage });
+
       // Scope folded into the write's own WHERE: a lead reassigned out of scope after the router's
       // pre-check matches no row -> P2025 -> 404 + tx rollback (no TOCTOU).
       const updated = await orNotFound(tx.lead.update({
@@ -516,9 +514,6 @@ export class LeadService {
           ...(input.priority !== undefined ? { priority: input.priority } : {}),
           ...(input.expectedCloseDate !== undefined
             ? { expectedCloseDate: input.expectedCloseDate ? new Date(input.expectedCloseDate) : null }
-            : {}),
-          ...(input.followUpDate !== undefined
-            ? { followUpDate: input.followUpDate ? new Date(input.followUpDate) : null }
             : {}),
           ...(input.country !== undefined ? { country: input.country } : {}),
           ...(input.state !== undefined ? { state: input.state } : {}),
@@ -602,52 +597,20 @@ export class LeadService {
         });
       }
 
-      // Follow-up scheduling: create/reschedule when stage or followUpDate changes
-      const needsFollowUpActivity = FOLLOW_UP_REQUIRED_STAGES.has(effectiveStage) &&
-        (stageChanged || followUpDateChanged) && effectiveFollowUpDate;
-
-      if (needsFollowUpActivity) {
-        // Cancel stale PENDING follow-up/callback activities for this lead
-        await (tx as any).leadActivity.updateMany({
-          where: {
-            leadId,
-            tenantId: ctx.tenantId,
-            state: LeadActivityState.PENDING,
-            type: { in: [LeadActivityType.FOLLOW_UP_SCHEDULED, LeadActivityType.CALLBACK_SCHEDULED, LeadActivityType.CALL_NOT_RECEIVED_EVENT] },
-            deletedAt: null,
-          },
-          data: { state: LeadActivityState.CANCELLED },
-        });
-
-        const actType = effectiveStage === LeadStage.CALL_BACK_REQUESTED
-          ? LeadActivityType.CALLBACK_SCHEDULED
-          : effectiveStage === LeadStage.CALL_NOT_RECEIVED
-          ? LeadActivityType.CALL_NOT_RECEIVED_EVENT
-          : LeadActivityType.FOLLOW_UP_SCHEDULED;
-
-        const subject = effectiveStage === LeadStage.CALL_BACK_REQUESTED
-          ? 'Callback scheduled'
-          : effectiveStage === LeadStage.CALL_NOT_RECEIVED
-          ? 'Call not received — follow-up scheduled'
-          : 'Follow-up scheduled';
-
+      // Follow-up scheduling: a new open task only when the follow-up day actually changed (the writer
+      // already cancelled the superseded task). Unrelated edits never touch the open task.
+      if (fu.changed && fu.date) {
+        const { type, subject } = followUpActivityFor(fu.stage);
         await (tx as any).leadActivity.create({
           data: {
             tenantId: ctx.tenantId,
             leadId,
             actorUserId: ctx.userId,
-            type: actType,
+            type,
             state: LeadActivityState.PENDING,
             subject,
-            metadata: {
-              followUpDate: effectiveFollowUpDate instanceof Date
-                ? effectiveFollowUpDate.toISOString()
-                : new Date(effectiveFollowUpDate).toISOString(),
-              stage: effectiveStage,
-            },
-            scheduledAt: effectiveFollowUpDate instanceof Date
-              ? effectiveFollowUpDate
-              : new Date(effectiveFollowUpDate),
+            metadata: { followUpDate: fu.date.toISOString(), stage: fu.stage },
+            scheduledAt: fu.date,
           },
         });
       }

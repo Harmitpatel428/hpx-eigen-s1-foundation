@@ -36,7 +36,10 @@ function makePrismaMock() {
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
     },
     $executeRaw: jest.fn().mockResolvedValue(undefined),
-    $queryRaw: jest.fn().mockResolvedValue([]),
+    // The follow-up writer locks the Lead row with SELECT … FOR UPDATE; tests set `lockRow` to the
+    // lead's current stage/date when the decision depends on it.
+    $queryRaw: jest.fn().mockImplementation(async () => [mock.lockRow]),
+    lockRow: { stage: LeadStage.NEW, followUpDate: null },
     // Default $transaction implementation calls the callback with a copy of the mock itself
     $transaction: jest.fn(),
   };
@@ -185,6 +188,7 @@ describe('LeadService', () => {
         priority: LeadPriority.MEDIUM, ownerId: 'user-1',
       };
       const updated = { ...existing, priority: LeadPriority.HIGH, tags: [] };
+      prisma.lockRow = { stage: existing.stage, followUpDate: existing.followUpDate };
       prisma.lead.findFirst
         .mockResolvedValueOnce(existing)  // getLeadById (beforeLead)
         .mockResolvedValueOnce(updated);  // getLeadWithTags (after)
@@ -231,6 +235,7 @@ describe('LeadService', () => {
         priority: LeadPriority.MEDIUM, ownerId: 'user-1',
       };
       const updated = { ...existing, stage: LeadStage.DISQUALIFIED, followUpDate: null, tags: [] };
+      prisma.lockRow = { stage: existing.stage, followUpDate: existing.followUpDate };
       prisma.lead.findFirst
         .mockResolvedValueOnce(existing)
         .mockResolvedValueOnce(updated);
@@ -276,6 +281,7 @@ describe('LeadService', () => {
         priority: LeadPriority.MEDIUM, ownerId: 'user-1',
       };
       const updated = { ...existing, priority: LeadPriority.HIGH, followUpDate: null, tags: [] };
+      prisma.lockRow = { stage: existing.stage, followUpDate: existing.followUpDate };
       prisma.lead.findFirst
         .mockResolvedValueOnce(existing)
         .mockResolvedValueOnce(updated);

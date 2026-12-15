@@ -19,6 +19,7 @@ import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { normalizePhone } from '../utils/phone.util';
 import { logger } from '../utils/logger';
+import { setLeadFollowUp } from '../utils/follow-up.helper';
 
 /** Shared owner select — used by list GET enrichment and PUT response.
  *  Changing this here changes both; shapes cannot drift. */
@@ -802,8 +803,8 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           expectedValue: row.expectedValue !== undefined
             ? new Prisma.Decimal(Number(row.expectedValue))
             : new Prisma.Decimal(0),
-          // Invariant: non-date stages must not carry a followUpDate
-          followUpDate: FOLLOW_UP_REQUIRED_STAGES.has(rowStage) && row.followUpDate ? new Date(row.followUpDate) : null,
+          // Written by the single follow-up writer right after the create (same transaction).
+          followUpDate: null,
           expectedCloseDate: row.expectedCloseDate ? new Date(row.expectedCloseDate) : null,
           country: row.country ?? null,
           state: row.state ?? null,
@@ -825,6 +826,10 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
                   ...buildLeadData(row),
                   ...(tagIds.length ? { tags: { create: tagIds.map((tagId) => ({ tagId })) } } : {}),
                 } as any,
+              });
+              await setLeadFollowUp(tx, tenantId, created.id, {
+                date: row.followUpDate || null,
+                stage: (row.stage as LeadStage | undefined) ?? LeadStage.NEW,
               });
               if (row.phone) {
                 await leadService.phoneService.attach(tx, created.id, tenantId, row.phone, { isPrimary: true, source: 'IMPORT' });
@@ -898,7 +903,6 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
                     ? new Prisma.Decimal(Number(row.expectedValue))
                     : undefined,
                   expectedCloseDate: row.expectedCloseDate ? new Date(row.expectedCloseDate) : undefined,
-                  followUpDate: row.followUpDate ? new Date(row.followUpDate) : null,
                   country: row.country ?? null,
                   state: row.state ?? null,
                   city: row.city ?? null,
@@ -909,6 +913,13 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
                 },
               });
               if (updateResult.count > 0) {
+                // Follow-up date AFTER the stage write above (same tx): the single writer locks the row
+                // and decides the stage invariant against the NEW stage. Overwrite semantics kept: a row
+                // without a date clears it.
+                await setLeadFollowUp(tx, tenantId, id, {
+                  date: row.followUpDate || null,
+                  stage: row.stage as LeadStage | undefined,
+                });
                 // R5: attach imported phone (reactivates INACTIVE rows)
                 if (row.phone) {
                   await leadService.phoneService.attach(tx, id, tenantId, row.phone, { isPrimary: true, source: 'IMPORT' });
