@@ -82,9 +82,12 @@ export async function buildOwnerFilter(
     }
 
     case 'ORGANIZATION':
-    default:
       // No ownership filter — user sees all tenant records
       return {};
+
+    default:
+      // Unrecognised scope: fail closed (match no record), never "all records".
+      return { ownerId: { in: [] } };
   }
 }
 
