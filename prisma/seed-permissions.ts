@@ -293,6 +293,31 @@ async function main(): Promise<void> {
   }
   console.info(`✓ Organization Admin role configured for ${tenants.length} tenant(s)`);
 
+  // ── Step 4c: Report roles that assign leads without assigner visibility ────
+  // Roles carry no preset key, so lead:view:assigned-by-me reaches only roles named exactly
+  // "Sales Manager" (Step 4). Never granted here to anything else (Documentation presets
+  // included): list them so an admin can grant it explicitly where it is wanted.
+  const missingAssignerVisibility = await prisma.role.findMany({
+    where: {
+      deletedAt: null, isSystem: false, tenant: { deletedAt: null },
+      permissions: {
+        some: { permission: { slug: 'lead:assign' } },
+        none: { permission: { slug: 'lead:view:assigned-by-me' } },
+      },
+    },
+    select: { id: true, name: true, tenant: { select: { name: true } }, _count: { select: { users: true } } },
+    orderBy: [{ tenantId: 'asc' }, { name: 'asc' }],
+  });
+  if (missingAssignerVisibility.length > 0) {
+    console.warn(
+      `⚠️  ${missingAssignerVisibility.length} role(s) hold lead:assign without lead:view:assigned-by-me; their holders ` +
+      'will not see leads they assign to others. Grant it explicitly only where intended:',
+    );
+    for (const r of missingAssignerVisibility) {
+      console.warn(`   - tenant "${r.tenant.name}" / role "${r.name}" (${r.id}, ${r._count.users} user(s))`);
+    }
+  }
+
   // ── Step 5: Assign Organization Admin to explicitly named users ───────────
   // Only runs if SEED_ADMIN_EMAILS is set. Skipped safely if not.
   const adminEmailsRaw = process.env.SEED_ADMIN_EMAILS ?? '';
