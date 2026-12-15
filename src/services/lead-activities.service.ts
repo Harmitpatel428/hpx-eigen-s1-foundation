@@ -40,7 +40,6 @@ export class LeadActivitiesService {
     // widens, the ABAC ownerFilter above. Distinct from MINE's actorUserId
     // (who logged the activity) below.
     const assigneeConjuncts = await buildAssigneeConjuncts(ownerId, roleId, ctx.tenantId, this.prisma);
-    if (assigneeConjuncts.length > 0) leadFilter.AND = assigneeConjuncts;
 
     // R3: shared phone + text search on the lead, same abstraction as leads list
     if (search) {
@@ -53,8 +52,10 @@ export class LeadActivitiesService {
       ];
       const phoneCond = phoneSearchCondition(search, ctx.tenantId);
       if (phoneCond) textConditions.push(phoneCond);
-      leadFilter.OR = textConditions;
+      // Through AND, never `leadFilter.OR =`: that replaced the OWN scope's own OR (ownerId | managerId).
+      assigneeConjuncts.push({ OR: textConditions });
     }
+    if (assigneeConjuncts.length > 0) leadFilter.AND = assigneeConjuncts;
 
     const baseWhere: any = {
       tenantId: ctx.tenantId,

@@ -155,7 +155,6 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
     // Role/assignee narrowing goes through AND so it composes with — and can
     // never widen — the scope's ownerFilter above.
     const conjuncts = await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma);
-    if (conjuncts.length > 0) whereClause.AND = conjuncts;
 
     if (search) {
       const textConditions: Prisma.LeadWhereInput[] = [
@@ -175,8 +174,12 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
       textConditions.push({
         contacts: { some: { email: { contains: search, mode: 'insensitive' }, deletedAt: null } },
       });
-      whereClause.OR = textConditions;
+      // Through AND, never `whereClause.OR =`: the OWN scope is itself a top-level OR
+      // (ownerId | managerId) and assigning OR here replaced it, so any search returned
+      // every lead in the tenant.
+      conjuncts.push({ OR: textConditions });
     }
+    if (conjuncts.length > 0) whereClause.AND = conjuncts;
 
     return whereClause;
   };
