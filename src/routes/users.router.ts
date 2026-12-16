@@ -9,6 +9,7 @@ import { AuditService } from '../services/audit.service';
 import { NotificationService } from '../services/notification.service';
 import { emailService } from '../services/email.service';
 import { checkInviteCreation } from '../services/auth/RateLimitService';
+import { RoleTransitionService, parseAssignments } from '../services/role-transition.service';
 
 // Same guard as documentation.router.ts: a non-UUID :id reaches Prisma's uuid column and
 // throws P2023 ("Inconsistent column data"), surfacing as a 500. Reject it as a 400 instead.
@@ -21,8 +22,32 @@ export function createUsersRouter(prisma: PrismaClient): Router {
   const adminLockoutService = new AdminLockoutService(prisma);
   const auditService = new AuditService(prisma);
   const notificationService = new NotificationService(prisma);
+  const roleTransitions = new RoleTransitionService(prisma, adminLockoutService, auditService);
 
   router.use(authMiddleware);
+
+  // ─── PUT /api/v1/users/:id/roles — role transition ─────────────────
+  // Replaces the user's whole role set (optionally their department) atomically. `from` is the set the
+  // admin was looking at: a stale `from` is a 409; a retry of an applied transition is a 200 no-op.
+  router.put('/:id/roles', permissionMiddleware('role:manage'), async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { tenantId, userId } = (req as AuthenticatedRequest).user;
+      if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid user id.');
+      const body = (req.body ?? {}) as { from?: unknown; to?: unknown; departmentId?: unknown };
+      const departmentId = body.departmentId;
+      if (departmentId !== undefined && departmentId !== null && (typeof departmentId !== 'string' || !UUID_RE.test(departmentId))) {
+        throw new ValidationError('departmentId must be a department id or null.');
+      }
+      const result = await roleTransitions.transition(
+        { tenantId, actorUserId: userId, actorIp: req.ip, actorUserAgent: req.headers['user-agent'] },
+        req.params.id,
+        { from: parseAssignments(body.from, 'from'), to: parseAssignments(body.to, 'to'), departmentId: departmentId as string | null | undefined },
+      );
+      res.json({ data: result });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // ─── GET /api/users/me ────────────────────────────────────────────
   router.get('/me', async (req: Request, res: Response, next: NextFunction) => {
