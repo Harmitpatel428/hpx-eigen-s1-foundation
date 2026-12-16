@@ -122,4 +122,11 @@ describe('role creation and cloning carry the scope metadata', () => {
     expect((await call('POST', '/roles', admin.token, { name: `Bad ${uid().slice(0, 6)}`, allowedScopes: [] })).status).toBe(400);
     expect((await call('POST', '/roles', admin.token, { name: `Bad ${uid().slice(0, 6)}`, allowedScopes: ['GALAXY'] })).status).toBe(400);
   });
+
+  it('GET /roles lists each role\'s allowed scopes (so a client can offer only those)', async () => {
+    const r = await call('GET', '/roles', admin.token);
+    expect(r.status).toBe(200);
+    const exec = (r.body as any[]).find(x => x.id === R.exec);
+    expect(exec.allowedScopes).toEqual(['OWN']);
+  });
 });
