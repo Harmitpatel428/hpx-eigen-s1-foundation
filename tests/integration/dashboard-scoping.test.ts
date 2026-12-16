@@ -90,7 +90,8 @@ describe('GET /documentation/dashboard — scoping', () => {
     await prisma.tenant.create({ data: { id: tenantId, name: `DST-${tenantId.slice(0, 8)}` } });
 
     const admin = await mkActor(tenantId, ['doc:view', 'doc:case:view-all']);
-    const exec  = await mkActor(tenantId, ['doc:view']);
+    // process:assignable — a Process assignee holds the assignee-pool marker (as the Process Executive preset does)
+    const exec  = await mkActor(tenantId, ['doc:view', 'process:assignable']);
     const other = await mkActor(tenantId, ['doc:view']);
     await permSvc.invalidatePermissionCache(tenantId);
 
