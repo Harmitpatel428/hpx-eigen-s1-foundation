@@ -192,7 +192,7 @@ export class InvitationService {
       passwordHash = await bcrypt.hash(userData.password, 12);
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const accepted = await this.prisma.$transaction(async (tx) => {
       // Prisma schema uses camelCase field names with no @map, so PostgreSQL columns
       // are quoted camelCase ("roleId", "tenantId", etc.) — must quote them in raw SQL.
       const rows = await tx.$queryRaw<Array<{
@@ -293,6 +293,9 @@ export class InvitationService {
 
       return { userId: user.id, tenantId: inv.tenantId, roleId: inv.roleId, invitationId: inv.id };
     });
+    // A role was assigned: converge cached permission manifests like every other role write.
+    await new PermissionService(this.prisma).invalidatePermissionCache(accepted.tenantId);
+    return accepted;
   }
 
   async revokeInvitation(invitationId: string, tenantId: string, actorUserId: string) {
