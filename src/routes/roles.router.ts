@@ -6,6 +6,18 @@ import { AuditService } from '../services/audit.service';
 import { AdminLockoutService } from '../services/admin-lockout.service';
 import { ValidationError, DuplicateResourceError, ResourceNotFoundError } from '../types/exceptions';
 
+const SCOPE_ORDER: ScopeType[] = [ScopeType.OWN, ScopeType.TEAM, ScopeType.DEPARTMENT, ScopeType.ORGANIZATION];
+
+/** Optional `allowedScopes` from a request body: undefined (keep the default), or a non-empty set of
+ *  known scopes in canonical order. Anything else is a 400 — an unknown scope never reaches a role. */
+function parseAllowedScopes(v: unknown): ScopeType[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v) || v.length === 0 || v.some(s => !SCOPE_ORDER.includes(s as ScopeType))) {
+    throw new ValidationError(`allowedScopes must be a non-empty list of: ${SCOPE_ORDER.join(', ')}.`);
+  }
+  return SCOPE_ORDER.filter(s => v.includes(s));
+}
+
 export function createRolesRouter(prisma: PrismaClient): Router {
   const router = Router();
   const permissionService = new PermissionService(prisma);
@@ -41,7 +53,8 @@ export function createRolesRouter(prisma: PrismaClient): Router {
   router.post('/', permissionMiddleware('role:manage'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { tenantId, userId: actorUserId } = (req as AuthenticatedRequest).user;
-      const { name } = req.body as { name: string };
+      const { name, allowedScopes } = req.body as { name: string; allowedScopes?: unknown };
+      const scopes = parseAllowedScopes(allowedScopes);
 
       if (!name || name.trim().length === 0) {
         throw new ValidationError('name is required.');
@@ -53,8 +66,8 @@ export function createRolesRouter(prisma: PrismaClient): Router {
       if (existing) throw new DuplicateResourceError();
 
       const role = await prisma.role.create({
-        data: { tenantId, name: name.trim() },
-        select: { id: true, name: true, isSystem: true, createdAt: true },
+        data: { tenantId, name: name.trim(), ...(scopes ? { allowedScopes: scopes } : {}) },
+        select: { id: true, name: true, isSystem: true, allowedScopes: true, createdAt: true },
       });
 
       try {
@@ -97,8 +110,8 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         if (existing) throw new DuplicateResourceError();
 
         const newRole = await tx.role.create({
-          data: { tenantId, name: cloneName },
-          select: { id: true, name: true, isSystem: true, createdAt: true },
+          data: { tenantId, name: cloneName, allowedScopes: sourceRole.allowedScopes },
+          select: { id: true, name: true, isSystem: true, allowedScopes: true, createdAt: true },
         });
 
         const sourcePerms = await tx.rolePermission.findMany({
@@ -337,6 +350,9 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         where: { id: req.params.id, tenantId, deletedAt: { equals: null } },
       });
       if (!role) throw new ResourceNotFoundError();
+      if (!role.allowedScopes.includes(scopeType ?? ScopeType.OWN)) {
+        throw new ValidationError(`This role can only be assigned at: ${role.allowedScopes.join(', ')}.`);
+      }
 
       const user = await prisma.user.findFirst({
         where: { id: userId, tenantId, deletedAt: { equals: null } },

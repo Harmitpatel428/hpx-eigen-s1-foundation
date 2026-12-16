@@ -93,7 +93,9 @@ export class PermissionService {
    * Joins: UserRole → Role → RolePermission → Permission
    *
    * The effective scope for a permission slug is the MOST PERMISSIVE scope
-   * across all roles assigned to the user (ORGANIZATION > DEPARTMENT > TEAM > OWN).
+   * across all roles assigned to the user (ORGANIZATION > DEPARTMENT > TEAM > OWN),
+   * after capping each assignment at its role's widest allowed scope (Role.allowedScopes):
+   * a mis-scoped assignment can never widen access beyond what its role permits.
    */
   async buildManifestFromDB(
     userId: string,
@@ -116,6 +118,7 @@ export class PermissionService {
         scopeType: true,
         role: {
           select: {
+            allowedScopes: true,
             permissions: {
               select: { permission: { select: { slug: true } } },
             },
@@ -129,7 +132,9 @@ export class PermissionService {
     for (const userRole of userRoles) {
       for (const rp of userRole.role.permissions) {
         const slug = rp.permission.slug;
-        const scope = userRole.scopeType;
+        const ceiling = userRole.role.allowedScopes.reduce<string>(
+          (widest, s) => ((scopeOrder[s] ?? 0) > (scopeOrder[widest] ?? 0) ? s : widest), 'OWN');
+        const scope = (scopeOrder[userRole.scopeType] ?? 0) > (scopeOrder[ceiling] ?? 0) ? ceiling : userRole.scopeType;
 
         // Keep the most permissive scope if this slug appears in multiple roles
         const existing = manifest[slug];
