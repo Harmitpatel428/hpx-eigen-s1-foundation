@@ -56,7 +56,8 @@ async function mkCase(caseTypeId: string, assignee: string) {
   return c.id;
 }
 
-const EXEC = ['case-timeline:view', 'case-stage:start', 'case-stage:reopen']; // NO process:case:view-all
+// process:assignable — a Process assignee holds the assignee-pool marker (as the Process Executive preset does)
+const EXEC = ['case-timeline:view', 'case-stage:start', 'case-stage:reopen', 'process:assignable']; // NO process:case:view-all
 const MGR = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'process:case:view-all'];
 
 beforeAll(async () => {

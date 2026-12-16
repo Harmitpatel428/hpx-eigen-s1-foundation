@@ -387,15 +387,19 @@ export class ProcessHandoffService {
   /**
    * Assign a Process case to a Process Executive. Writes ONLY processAssignedTo
    * (updatedAt is bumped by Prisma); status and handoff state are untouched. The
-   * assignee must be a user in the same tenant. Emits a DocCaseEvent + hash-chain
-   * audit row in the same transaction.
+   * assignee must be a user in the same tenant who CURRENTLY holds `process:assignable`
+   * (the same pool GET /assignees lists; an assignment grants visibility only while it
+   * holds). Emits a DocCaseEvent + hash-chain audit row in the same transaction.
    */
   async assign(ctx: TenantContext, caseId: string, assigneeUserId: string) {
     const assignee = await this.prisma.user.findFirst({
-      where: { id: assigneeUserId, tenantId: ctx.tenantId, deletedAt: null },
+      where: {
+        id: assigneeUserId, tenantId: ctx.tenantId, deletedAt: null,
+        userRoles: { some: { role: { deletedAt: null, permissions: { some: { permission: { slug: 'process:assignable' } } } } } },
+      },
       select: { id: true },
     });
-    if (!assignee) throw new ValidationError('Assignee is not a user in this tenant.');
+    if (!assignee) throw new ValidationError('Assignee is not in the Process assignee pool of this tenant.');
 
     return this.prisma.$transaction(async (tx) => {
       const docCase = await this.load(tx, ctx, caseId);

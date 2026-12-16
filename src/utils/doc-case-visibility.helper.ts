@@ -1,5 +1,6 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import type { AuthenticatedRequest } from '../middleware/auth.middleware';
+import { processAssigneeIs } from './process-case-visibility.helper';
 
 /**
  * Union scope for Documentation cases: a caller WITHOUT `doc:case:view-all`
@@ -16,7 +17,7 @@ export function docCaseVisibilityWhere(restrictToUserId?: string): Prisma.DocCas
   return {
     OR: [
       { assignedTo: restrictToUserId, lead: { ownerId: null } },
-      { processAssignedTo: restrictToUserId },
+      processAssigneeIs(restrictToUserId),
       { lead: { ownerId: restrictToUserId } },
     ],
   };

@@ -18,9 +18,12 @@ const ahead = (d: number) => new Date(Date.now() + d * 86_400_000);
 
 let tenantId: string, exec: string, other: string, caseA: string, caseB: string;
 
+let assigneeRoleId: string;
 async function mkUser(t: string) {
   const id = uid();
   await prisma.user.create({ data: { id, tenantId: t, email: `pa-${uid()}@test.invalid`, password: await bcryptjs.hash('x', 4), status: UserStatus.ACTIVE } });
+  // A Process assignee holds the assignee-pool marker (as the Process Executive preset does).
+  await prisma.userRole.create({ data: { userId: id, roleId: assigneeRoleId } });
   return id;
 }
 async function mkCase(assignee: string) {
@@ -32,6 +35,9 @@ async function mkCase(assignee: string) {
 beforeAll(async () => {
   tenantId = uid();
   await prisma.tenant.create({ data: { id: tenantId, name: 'PA' } });
+  assigneeRoleId = (await prisma.role.create({ data: { tenantId, name: `Process Executive ${uid().slice(0, 6)}` } })).id;
+  const marker = await prisma.permission.findFirstOrThrow({ where: { slug: 'process:assignable' } });
+  await prisma.rolePermission.create({ data: { roleId: assigneeRoleId, permissionId: marker.id } });
   exec = await mkUser(tenantId);
   other = await mkUser(tenantId);
   caseA = await mkCase(exec);   // assigned to exec

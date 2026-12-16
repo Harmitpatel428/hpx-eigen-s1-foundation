@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { AuthenticatedRequest } from './auth.middleware';
 import { ResourceNotFoundError } from '../types/exceptions';
+import { processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
 
 /**
  * Phase 1e — scope the shared Case Operations Engine timeline-read + stage-action routes to the
@@ -23,7 +24,7 @@ export function requireProcessCaseVisible(prisma: PrismaClient) {
       if (permissions['process:case:view-all']) return next();
       const caseId = (req.params as { caseId?: string }).caseId;
       const visible = caseId
-        ? await prisma.docCase.findFirst({ where: { id: caseId, tenantId, deletedAt: null, processAssignedTo: userId }, select: { id: true } })
+        ? await prisma.docCase.findFirst({ where: { id: caseId, tenantId, deletedAt: null, ...processCaseVisibilityWhere(userId) }, select: { id: true } })
         : null;
       if (!visible) throw new ResourceNotFoundError();
       next();

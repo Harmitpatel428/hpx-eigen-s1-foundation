@@ -130,7 +130,8 @@ async function seed() {
   await prisma.tenant.create({ data: { id: tenantId, name: `proc-${tenantId.slice(0, 8)}` } });
 
   const manager = await mkUser(tenantId, ['process:view', 'process:case:view-all', 'process:assign']);
-  const exec = await mkUser(tenantId, ['process:view', 'process:accept', 'process:return']);
+  // process:assignable — a Process assignee holds the assignee-pool marker (as the Process Executive preset does)
+  const exec = await mkUser(tenantId, ['process:view', 'process:accept', 'process:return', 'process:assignable']);
   const exec2 = await mkUser(tenantId, ['process:view']);
 
   const mine = await mkCase(tenantId, manager.user.id, { processAssignedTo: exec.user.id });

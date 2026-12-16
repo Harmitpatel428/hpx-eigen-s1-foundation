@@ -90,7 +90,7 @@ export class ProcessActivitiesService {
       where.scheduledAt = { lt: todayStart };
       where.state = ProcessActivityState.PENDING;
     } else if (filter === 'MINE') {
-      where.case = { deletedAt: null, processAssignedTo: ctx.userId };
+      where.case = { deletedAt: null, ...processCaseVisibilityWhere(ctx.userId) };
       where.state = ProcessActivityState.PENDING;
     }
 

@@ -142,7 +142,8 @@ async function seed() {
   const tenantId = uid();
   trackedTenants.push(tenantId);
   await prisma.tenant.create({ data: { id: tenantId, name: `docdetail-${tenantId.slice(0, 8)}` } });
-  const u = await mkUser(tenantId, ['doc:view']);
+  // process:assignable — a Process assignee holds the assignee-pool marker (as the Process Executive preset does)
+  const u = await mkUser(tenantId, ['doc:view', 'process:assignable']);
   const other = await mkUser(tenantId, ['doc:view']);
   const viewAll = await mkUser(tenantId, ['doc:view', 'doc:case:view-all']);
   const assigned = await mkCase(tenantId, other.user.id, { assignedTo: u.user.id });
