@@ -212,6 +212,87 @@ const PRESET_ROLES: Record<string, string[]> = {
   ],
 };
 
+// Stable preset identity: the seed finds each preset by Role.presetKey, never by display name, so
+// a renamed preset keeps receiving its grants. The name is used only to create a missing preset and
+// to adopt, once, a role from before keys existed. Executive presets may be assigned at OWN only.
+const PRESET_KEYS: Record<string, string> = {
+  'Organization Admin': 'org_admin',
+  'Sales Manager': 'sales_manager',
+  'Sales Executive': 'sales_executive',
+  'Process': 'process',
+  'Process Manager': 'process_manager',
+  'Process Executive': 'process_executive',
+  'Documentation Manager': 'documentation_manager',
+  'Documentation Executive': 'documentation_executive',
+};
+const OWN_ONLY_PRESETS = new Set(['sales_executive', 'process_executive', 'documentation_executive']);
+
+type Db = PrismaClient;
+
+/** The tenant's preset role for `name`, by key; adopts a pre-key role of that exact name once. */
+async function findPreset(db: Db, tenantId: string, name: string) {
+  const presetKey = PRESET_KEYS[name]!;
+  const byKey = await db.role.findFirst({ where: { tenantId, presetKey } });
+  if (byKey) return byKey;
+  const legacy = await db.role.findFirst({ where: { tenantId, name, presetKey: null } });
+  return legacy ? db.role.update({ where: { id: legacy.id }, data: { presetKey } }) : null;
+}
+
+async function upsertPreset(db: Db, tenantId: string, name: string, extra: { isSystem?: boolean } = {}) {
+  const presetKey = PRESET_KEYS[name]!;
+  const existing = await findPreset(db, tenantId, name);
+  if (existing) return extra.isSystem ? db.role.update({ where: { id: existing.id }, data: { isSystem: true, deletedAt: null } }) : existing;
+  return db.role.create({
+    data: {
+      tenantId, name, presetKey, ...extra,
+      ...(OWN_ONLY_PRESETS.has(presetKey) ? { allowedScopes: [ScopeType.OWN] } : {}),
+    },
+  });
+}
+
+/** Steps 3–4b for one tenant: Organization Admin (all permissions) + preset roles + markers. */
+export async function seedTenantRoles(db: Db, tenantId: string, permBySlug: Record<string, { id: string }>): Promise<void> {
+  const adminRole = await upsertPreset(db, tenantId, 'Organization Admin', { isSystem: true });
+
+  // Organization Admin gets ALL permissions in the database, not just the seeded subset.
+  const allPerms = await db.permission.findMany({ select: { id: true } });
+  // This seed now runs on every deploy, so delete+recreate must be one atomic
+  // swap: a reader (concurrent boot, or a live admin request rebuilding its
+  // permission manifest) must never observe the moment between delete and
+  // recreate where Organization Admin's grants are momentarily empty.
+  await db.$transaction(async (tx) => {
+    await tx.rolePermission.deleteMany({ where: { roleId: adminRole.id } });
+    await tx.rolePermission.createMany({
+      data: allPerms.map(p => ({ roleId: adminRole.id, permissionId: p.id })),
+      skipDuplicates: true,
+    });
+  }, { maxWait: 5000, timeout: 15000 });
+
+  // ── Step 4: Upsert preset roles — additive only (no existing perms deleted) ─
+  for (const [roleName, slugs] of Object.entries(PRESET_ROLES)) {
+    const role = await upsertPreset(db, tenantId, roleName);
+    const permIds = slugs.map(s => permBySlug[s]?.id).filter(Boolean) as string[];
+    await db.rolePermission.createMany({
+      data: permIds.map(pid => ({ roleId: role.id, permissionId: pid })),
+      skipDuplicates: true,
+    });
+  }
+
+  // ── Step 4b: Documentation Executive marker (tenant-defined role; grant only if present) ─
+  // Documentation Executive is in the assignee pool but NOT the full-queue role, so it gets
+  // lead:receive:documentation only (no doc:case:view-all). Found by preset key.
+  const docExec = await findPreset(db, tenantId, 'Documentation Executive');
+  if (docExec && !docExec.deletedAt) {
+    const markerId = permBySlug['lead:receive:documentation']?.id;
+    if (markerId) {
+      await db.rolePermission.createMany({
+        data: [{ roleId: docExec.id, permissionId: markerId }],
+        skipDuplicates: true,
+      });
+    }
+  }
+}
+
 async function main(): Promise<void> {
   // ── Step 1: Upsert canonical permissions ──────────────────────────────────
   const createdPermissions: Array<{ id: string; slug: string }> = [];
@@ -238,55 +319,7 @@ async function main(): Promise<void> {
   // ── Step 3: Per tenant — upsert Organization Admin role + its permissions ─
   // DOES NOT assign any users; only configures the role definition.
   for (const tenant of tenants) {
-    const adminRole = await prisma.role.upsert({
-      where: { tenantId_name: { tenantId: tenant.id, name: 'Organization Admin' } },
-      create: { tenantId: tenant.id, name: 'Organization Admin', isSystem: true },
-      update: { isSystem: true, deletedAt: null },
-    });
-
-    // Organization Admin gets ALL permissions in the database, not just the seeded subset.
-    const allPerms = await prisma.permission.findMany({ select: { id: true } });
-    // This seed now runs on every deploy, so delete+recreate must be one atomic
-    // swap: a reader (concurrent boot, or a live admin request rebuilding its
-    // permission manifest) must never observe the moment between delete and
-    // recreate where Organization Admin's grants are momentarily empty.
-    await prisma.$transaction(async (tx) => {
-      await tx.rolePermission.deleteMany({ where: { roleId: adminRole.id } });
-      await tx.rolePermission.createMany({
-        data: allPerms.map(p => ({ roleId: adminRole.id, permissionId: p.id })),
-        skipDuplicates: true,
-      });
-    }, { maxWait: 5000, timeout: 15000 });
-
-    // ── Step 4: Upsert preset roles — additive only (no existing perms deleted) ─
-    for (const [roleName, slugs] of Object.entries(PRESET_ROLES)) {
-      const role = await prisma.role.upsert({
-        where: { tenantId_name: { tenantId: tenant.id, name: roleName } },
-        create: { tenantId: tenant.id, name: roleName },
-        update: {},
-      });
-      const permIds = slugs.map(s => permBySlug[s]?.id).filter(Boolean) as string[];
-      await prisma.rolePermission.createMany({
-        data: permIds.map(pid => ({ roleId: role.id, permissionId: pid })),
-        skipDuplicates: true,
-      });
-    }
-
-    // ── Step 4b: Documentation Executive marker (tenant-defined role; grant only if present) ─
-    // Role NAME is seed config (allowed). Documentation Executive is in the assignee pool but
-    // NOT the full-queue role, so it gets lead:receive:documentation only (no doc:case:view-all).
-    const docExec = await prisma.role.findFirst({
-      where: { tenantId: tenant.id, name: 'Documentation Executive', deletedAt: null },
-    });
-    if (docExec) {
-      const markerId = permBySlug['lead:receive:documentation']?.id;
-      if (markerId) {
-        await prisma.rolePermission.createMany({
-          data: [{ roleId: docExec.id, permissionId: markerId }],
-          skipDuplicates: true,
-        });
-      }
-    }
+    await seedTenantRoles(prisma, tenant.id, permBySlug);
 
     // Invalidate Redis cache for this tenant
     await permissionService.invalidatePermissionCache(tenant.id);
@@ -362,7 +395,7 @@ async function main(): Promise<void> {
   console.info(`✓ Admin role assigned to ${assignedCount}/${adminEmails.length} specified user(s)`);
 }
 
-main()
+if (require.main === module) main()
   .catch((err) => {
     console.error('Seed failed:', err);
     process.exit(1);
