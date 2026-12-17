@@ -873,11 +873,12 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         // Overwrite only duplicates in the caller's own view. Duplicate detection above stays
         // tenant-wide (the unique email/phone keys are tenant-wide), so a row matching a lead the
         // caller cannot see is reported as a duplicate and skipped, never written.
+        const ownerFilter = toUpdate.length > 0 ? await leadOwnerFilter((req as AuthenticatedRequest).user, prisma) : {};
         if (toUpdate.length > 0) {
           const visible = new Set((await prisma.lead.findMany({
             where: {
               id: { in: toUpdate.map((u) => u.id) }, tenantId, deletedAt: null,
-              ...(await leadOwnerFilter((req as AuthenticatedRequest).user, prisma)),
+              ...ownerFilter,
             },
             select: { id: true },
           })).map((l) => l.id));
@@ -918,7 +919,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
                 });
               }
               const updateResult = await tx.lead.updateMany({
-                where: { id, tenantId, deletedAt: null },
+                where: { id, tenantId, deletedAt: null, ...ownerFilter }, // re-checked at write time: count 0 rolls back
                 data: {
                   firstName: row.firstName,
                   lastName: row.lastName,
