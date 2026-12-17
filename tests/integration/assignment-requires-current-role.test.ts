@@ -64,8 +64,8 @@ async function surfaces(token: string, c: { caseId: string; leadId: string }) {
 beforeAll(async () => {
   T = uid();
   await prisma.tenant.create({ data: { id: T, name: `assign-role-${T.slice(0, 8)}` } });
-  R.procExec = await role('Process Executive', ['process:view', 'process:assignable'], { presetKey: 'process_executive', allowedScopes: [ScopeType.OWN] });
-  R.docExec = await role('Documentation Executive', ['lead:view', 'doc:view'], { presetKey: 'documentation_executive', allowedScopes: [ScopeType.OWN] });
+  R.procExec = await role('Process Executive', ['process:view', 'process:assignable']);
+  R.docExec = await role('Documentation Executive', ['lead:view', 'doc:view']);
   R.admin = await role('Admin', ['role:manage', 'role:view', 'user:view', 'lead:view']);
   admin = await mkUser([[R.admin, ScopeType.ORGANIZATION]]);
   server = http.createServer(app);
@@ -96,11 +96,8 @@ describe('processAssignedTo grants case visibility only while the assignee holds
   it('after a move out of Process (same open session), the old assignment grants nothing on the next request', async () => {
     const u = await mkUser([[R.procExec, ScopeType.OWN], [R.docExec, ScopeType.OWN]]);
     const c = await processCase(u.id);
-    const moved = await call('PUT', `/users/${u.id}/roles`, admin.token, {
-      from: [{ roleId: R.procExec, scopeType: 'OWN' }, { roleId: R.docExec, scopeType: 'OWN' }],
-      to: [{ roleId: R.docExec, scopeType: 'OWN' }],
-    });
-    expect(moved.status).toBe(200);
+    const moved = await call('DELETE', `/roles/${R.procExec}/users/${u.id}`, admin.token);
+    expect(moved.status).toBe(204);
     expect(await surfaces(u.token, c)).toEqual({ list: false, detail: 404, caseLead: 404 });
   });
 
