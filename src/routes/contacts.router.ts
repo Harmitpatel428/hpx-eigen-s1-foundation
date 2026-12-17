@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
-import { ContactService, contactScope } from '../services/contact.service';
+import { ContactService, contactScope, assertLeadIdFormat } from '../services/contact.service';
 import { ValidationError } from '../types/exceptions';
 import { buildOwnerFilter, ScopeType } from '../utils/scope.helper';
 
@@ -63,6 +63,7 @@ export function createContactsRouter(prisma: PrismaClient): Router {
         } = (req as AuthenticatedRequest).user;
 
         const leadId = req.query.leadId as string | undefined;
+        assertLeadIdFormat(leadId);
         const search = req.query.search as string | undefined;
         const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
         const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : 50;

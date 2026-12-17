@@ -4,20 +4,29 @@ import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { AuthenticatedRequest } from '../middleware/auth.middleware';
 import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { leadInScope, orNotFound } from '../utils/atomic-scope';
-import type { OwnerFilter } from '../utils/scope.helper';
+import { isOrganizationAdmin, type OwnerFilter } from '../utils/scope.helper';
 
 type Caller = AuthenticatedRequest['user'];
 
 /**
  * Contacts the caller may address. A lead-linked contact (the main one mirrors the lead's PII) only
- * while its parent lead passes the caller's lead filter; a lead-less contact keeps the existing model:
- * tenant-level on the id routes, `leadlessOwner` (contact ownerId scope) on the list.
- * Returns a top-level OR: compose it with AND, never spread it beside another OR.
+ * while its parent lead passes the caller's lead filter. Lead-less contacts are Organization Admin
+ * only (tenant-level on the id routes, `leadlessOwner` (contact ownerId scope) on the list).
+ * May return a top-level OR: compose it with AND, never spread it beside another OR.
  */
 export async function contactScope(
   user: Caller, prisma: PrismaClient, leadlessOwner: OwnerFilter = {},
 ): Promise<Prisma.ContactWhereInput> {
-  return { OR: [{ leadId: null, ...leadlessOwner }, { lead: leadInScope(user.tenantId, await leadOwnerFilter(user, prisma)) }] };
+  const viaLead = { lead: leadInScope(user.tenantId, await leadOwnerFilter(user, prisma)) };
+  if (!(await isOrganizationAdmin(prisma, user.userId))) return viaLead;
+  return { OR: [{ leadId: null, ...leadlessOwner }, viaLead] };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A supplied leadId (body or query) must be a uuid: 400, never a 500 from the uuid column. null/undefined pass. */
+export function assertLeadIdFormat(leadId: unknown): void {
+  if (leadId != null && (typeof leadId !== 'string' || !UUID_RE.test(leadId))) throw new ValidationError('leadId must be a valid id.');
 }
 
 export interface CreateContactInput {
@@ -51,6 +60,10 @@ export class ContactService {
   async createContact(ctx: Caller, input: CreateContactInput) {
     if (!input.firstName?.trim() || !input.lastName?.trim()) {
       throw new ValidationError('firstName and lastName are required.');
+    }
+    assertLeadIdFormat(input.leadId);
+    if (input.leadId == null && !(await isOrganizationAdmin(this.prisma, ctx.userId))) {
+      throw new ValidationError('leadId is required.'); // lead-less contacts are Organization Admin only
     }
     if (input.leadId) await assertLeadInScope(ctx, this.prisma, input.leadId);
 
@@ -91,6 +104,10 @@ export class ContactService {
 
   /** Update a contact */
   async updateContact(ctx: Caller, contactId: string, input: UpdateContactInput) {
+    assertLeadIdFormat(input.leadId);
+    if (input.leadId === null && !(await isOrganizationAdmin(this.prisma, ctx.userId))) {
+      throw new ValidationError('leadId is required.'); // unlinking would make it lead-less (admin only)
+    }
     if (input.leadId) await assertLeadInScope(ctx, this.prisma, input.leadId);
 
     // Scope folded into the write: out of scope / reassigned since → P2025 → 404.

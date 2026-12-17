@@ -4,7 +4,8 @@
  * A lead's main contact mirrors the lead's name/email/phone/company, so a contact with a leadId is
  * lead PII: it is visible/writable only while its parent lead passes the caller's lead filter
  * (non-admin = own leads, whatever scope the contact:* role was granted at). POST/PUT leadId must
- * name a lead in that same view (and tenant). Lead-less contacts keep their existing behaviour.
+ * name a lead in that same view (and tenant). Lead-less contacts are Organization Admin only
+ * (2026-12-17): a non-admin cannot list, read, write or create one. A malformed leadId is a 400.
  */
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
@@ -133,14 +134,14 @@ describe('non-admin (contact:* at ORGANIZATION) — contacts of another user\'s 
     expect(after?.deletedAt).toBeNull();
   });
 
-  it('(c) GET /contacts lists only own-lead + lead-less contacts; ?leadId=<foreign> is empty; totals match', async () => {
+  it('(c) GET /contacts lists only own-lead contacts (no lead-less ones); ?leadId=<foreign> is empty; totals match', async () => {
     const list = await call('GET', '/contacts?pageSize=200', W.exA.token);
     expect(list.status).toBe(200);
-    expect(ids(list)).toEqual([W.cA.id, W.cFree.id].sort());
-    expect(list.body.total).toBe(2);
+    expect(ids(list)).toEqual([W.cA.id]);
+    expect(list.body.total).toBe(1);
     const searched = await call('GET', '/contacts?pageSize=200&search=Ctcontact', W.exA.token);
-    expect(ids(searched)).toEqual([W.cA.id, W.cFree.id].sort());
-    expect(searched.body.total).toBe(2);
+    expect(ids(searched)).toEqual([W.cA.id]);
+    expect(searched.body.total).toBe(1);
     const foreign = await call('GET', `/contacts?leadId=${W.LB.id}`, W.exA.token);
     expect(foreign.status).toBe(200);
     expect(ids(foreign)).toEqual([]);
@@ -199,12 +200,46 @@ describe('positive cells — own lead, Organization Admin, lead-less contacts', 
     expect((await call('POST', '/contacts', W.admin.token, { firstName: 'Adm', lastName: 'Xt', leadId: other.LA.id })).status).toBe(404);
   });
 
-  it('lead-less contacts keep the existing behaviour (tenant-level id routes, ownerId scope on the list)', async () => {
-    expect((await call('GET', `/contacts/${W.cFree.id}`, W.exB.token)).status).toBe(200);
-    expect(ids(await call('GET', '/contacts?pageSize=200', W.exB.token))).toContain(W.cFree.id);
-    const created = await call('POST', '/contacts', W.exB.token, { firstName: 'Loose', lastName: 'Ctcontact' });
-    expect(created.status).toBe(201);
-    expect((await call('PUT', `/contacts/${created.body.id}`, W.exA.token, { title: 'peer edit' })).status).toBe(200);
+  it('lead-less contacts are Organization Admin only: non-admin list/read/PUT/DELETE miss them (404), POST without leadId → 400', async () => {
+    const before = await row(W.cFree.id);
+    expect((await call('GET', `/contacts/${W.cFree.id}`, W.exB.token)).status).toBe(404);
+    expect(ids(await call('GET', '/contacts?pageSize=200', W.exB.token))).not.toContain(W.cFree.id);
+    expect((await call('PUT', `/contacts/${W.cFree.id}`, W.exA.token, { title: 'peer edit' })).status).toBe(404);
+    expect((await call('DELETE', `/contacts/${W.cFree.id}`, W.exA.token)).status).toBe(404);
+    expect(await row(W.cFree.id)).toEqual(before);
+    for (const body of [{ firstName: 'Loose', lastName: 'Ctnolead' }, { firstName: 'Loose', lastName: 'Ctnolead', leadId: null }]) {
+      expect((await call('POST', '/contacts', W.exB.token, body)).status).toBe(400);
+    }
+    expect(await prisma.contact.count({ where: { lastName: 'Ctnolead' } })).toBe(0);
+    // A non-admin cannot unlink its own contact into a lead-less one either.
+    expect((await call('PUT', `/contacts/${W.cA.id}`, W.exA.token, { leadId: null })).status).toBe(400);
+    expect((await row(W.cA.id))?.leadId).toBe(W.LA.id);
+  });
+
+  it('Organization Admin keeps lead-less contacts (list, read, create, edit, unlink)', async () => {
+    expect((await call('GET', `/contacts/${W.cFree.id}`, W.admin.token)).status).toBe(200);
+    expect(ids(await call('GET', '/contacts?pageSize=200', W.admin.token))).toContain(W.cFree.id);
+    const created = await call('POST', '/contacts', W.admin.token, { firstName: 'Loose', lastName: 'Ctcontact' });
+    expect([created.status, created.body.leadId]).toEqual([201, null]);
+    expect((await call('PUT', `/contacts/${created.body.id}`, W.admin.token, { title: 'admin edit' })).status).toBe(200);
+    const linked = await call('POST', '/contacts', W.admin.token, { firstName: 'Unl', lastName: 'Ctcontact', leadId: W.LB.id });
+    const unlinked = await call('PUT', `/contacts/${linked.body.id}`, W.admin.token, { leadId: null });
+    expect([unlinked.status, unlinked.body.leadId]).toEqual([200, null]);
+  });
+
+  it('empty or malformed leadId (body or ?leadId=) → 400, never 500, for non-admin and admin; nothing written', async () => {
+    for (const t of [W.exA.token, W.admin.token]) {
+      for (const leadId of ['', 'not-a-uuid', 42]) {
+        expect([leadId, (await call('POST', '/contacts', t, { firstName: 'Bad', lastName: 'Ctbadlead', leadId })).status]).toEqual([leadId, 400]);
+        expect([leadId, (await call('PUT', `/contacts/${W.cA.id}`, t, { leadId, firstName: 'Bad' })).status]).toEqual([leadId, 400]);
+      }
+      for (const q of ['leadId=', 'leadId=not-a-uuid', `leadId=${W.LA.id}&leadId=${W.LA.id}`]) {
+        expect([q, (await call('GET', `/contacts?${q}`, t)).status]).toEqual([q, 400]);
+      }
+    }
+    expect(await prisma.contact.count({ where: { lastName: 'Ctbadlead' } })).toBe(0);
+    const after = await row(W.cA.id);
+    expect([after?.leadId, after?.firstName]).toEqual([W.LA.id, 'cA']);
   });
 });
 
@@ -227,8 +262,8 @@ describe('fix round 1 — purge, unlink, assigner marker', () => {
     expect(ids(list)).not.toContain(c2.id);
   });
 
-  it('PUT /contacts/:foreignId { leadId: null } → 404 and the contact keeps its leadId', async () => {
-    expect((await call('PUT', `/contacts/${W.cB.id}`, W.exA.token, { leadId: null })).status).toBe(404);
+  it('PUT /contacts/:foreignId { leadId: null } → 400 (non-admins cannot unlink) and the contact keeps its leadId', async () => {
+    expect((await call('PUT', `/contacts/${W.cB.id}`, W.exA.token, { leadId: null })).status).toBe(400);
     expect((await row(W.cB.id))?.leadId).toBe(W.LB.id);
   });
 
