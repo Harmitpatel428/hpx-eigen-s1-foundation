@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
-import { buildOwnerFilter, ScopeType, LeadOwnerFilter } from './scope.helper';
+import { buildOwnerFilter, isOrganizationAdmin, ScopeType, LeadOwnerFilter } from './scope.helper';
+import { leadInScope } from './atomic-scope';
 import { AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ResourceNotFoundError } from '../types/exceptions';
 
@@ -11,6 +12,19 @@ export async function leadOwnerFilter(
   return buildOwnerFilter(
     (user.scope ?? 'OWN') as ScopeType, user.userId, user.teamId ?? null, user.departmentId ?? null, prisma, true,
   );
+}
+
+/**
+ * Relation filter for a model with a required `lead` (Opportunity): non-admin callers reach the row only
+ * while its parent lead passes their lead filter; Organization Admin keeps the existing model ({}).
+ * Spread beside the row's own scope (distinct keys = AND); never assign `.OR` over it.
+ */
+export async function parentLeadScope(
+  user: AuthenticatedRequest['user'],
+  prisma: PrismaClient,
+): Promise<{ lead?: ReturnType<typeof leadInScope> }> {
+  if (await isOrganizationAdmin(prisma, user.userId)) return {};
+  return { lead: leadInScope(user.tenantId, await leadOwnerFilter(user, prisma)) };
 }
 
 /**

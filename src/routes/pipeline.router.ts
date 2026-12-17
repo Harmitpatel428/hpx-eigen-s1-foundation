@@ -2,11 +2,27 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, OpportunityStage } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { PipelineService } from '../services/pipeline.service';
-import { ValidationError } from '../types/exceptions';
+import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
+import { parentLeadScope } from '../utils/lead-scope.helper';
 
 export function createPipelineRouter(prisma: PrismaClient): Router {
   const router = Router();
   const pipelineService = new PipelineService(prisma);
+
+  /**
+   * /opportunities/:id/* gate: non-admins reach an opportunity only while its parent lead is in their
+   * view (404 otherwise). Organization Admin ({} scope) skips the check — unchanged behaviour.
+   */
+  async function assertLeadVisible(req: Request): Promise<void> {
+    const user = (req as AuthenticatedRequest).user;
+    const leadScope = await parentLeadScope(user, prisma);
+    if (!leadScope.lead) return;
+    const ok = await prisma.opportunity.findFirst({
+      where: { id: req.params.id, tenantId: user.tenantId, ...leadScope },
+      select: { id: true },
+    });
+    if (!ok) throw new ResourceNotFoundError();
+  }
 
   // ─── GET /api/pipeline/analytics ─────────────────────────────────
   /**
@@ -37,7 +53,9 @@ export function createPipelineRouter(prisma: PrismaClient): Router {
         throw new ValidationError(`stage must be one of: ${Object.values(OpportunityStage).join(', ')}`);
       }
 
-      const records = await pipelineService.getOpportunitiesByStage({ tenantId, userId }, stage);
+      const records = await pipelineService.getOpportunitiesByStage(
+        { tenantId, userId }, stage, await parentLeadScope((req as AuthenticatedRequest).user, prisma),
+      );
       res.json({ stage, opportunities: records, total: records.length });
     } catch (err) {
       next(err);
@@ -61,6 +79,7 @@ export function createPipelineRouter(prisma: PrismaClient): Router {
   router.get('/opportunities/:id/history', authMiddleware, permissionMiddleware('opportunity:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, tenantId } = (req as AuthenticatedRequest).user;
+      await assertLeadVisible(req);
       const history = await pipelineService.getOpportunityHistory(
         { tenantId, userId },
         req.params.id
@@ -76,6 +95,7 @@ export function createPipelineRouter(prisma: PrismaClient): Router {
   router.get('/opportunities/:id/current-stage', authMiddleware, permissionMiddleware('opportunity:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, tenantId } = (req as AuthenticatedRequest).user;
+      await assertLeadVisible(req);
       const currentStage = await pipelineService.getCurrentStage(
         { tenantId, userId },
         req.params.id
@@ -94,6 +114,7 @@ export function createPipelineRouter(prisma: PrismaClient): Router {
   router.get('/opportunities/:id/predict-close', authMiddleware, permissionMiddleware('opportunity:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, tenantId } = (req as AuthenticatedRequest).user;
+      await assertLeadVisible(req);
       const predictedDate = await pipelineService.predictClosureDate(
         { tenantId, userId },
         req.params.id

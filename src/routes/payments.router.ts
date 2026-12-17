@@ -3,6 +3,7 @@ import { PrismaClient, PaymentMethod, PaymentStatus } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { PaymentService } from '../services/payment.service';
 import { ValidationError } from '../types/exceptions';
+import { parentLeadScope } from '../utils/lead-scope.helper';
 
 export function createPaymentsRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -95,7 +96,8 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
           notes,
           attachmentUrl,
           paidAt: parsedPaidAt
-        }
+        },
+        await parentLeadScope(user, prisma)
       );
 
       res.status(201).json(payment);

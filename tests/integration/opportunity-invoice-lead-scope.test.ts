@@ -1,0 +1,248 @@
+/**
+ * Opportunities and invoices follow the shared lead filter (HTTP integration: real app, PostgreSQL, no mocks).
+ *
+ * Both embed the parent lead's PII (opportunity.lead {firstName,lastName,company}; invoice list
+ * opportunity.lead + contact rows), so for callers who are NOT Organization Admin a row is visible
+ * and addressable only while its parent lead passes the caller's lead filter, AND-composed with the
+ * existing scope — whatever scope the opportunity:* / invoice:* role was granted at.
+ * Organization Admin keeps the existing model.
+ */
+import 'dotenv/config';
+import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
+import { PrismaClient, UserStatus, ScopeType } from '@prisma/client';
+import * as crypto from 'crypto';
+import * as http from 'http';
+import * as bcryptjs from 'bcryptjs';
+import * as jwt from 'jsonwebtoken';
+
+import app from '../../src/app';
+import { prisma as appPrisma } from '../../src/db';
+
+const prisma = new PrismaClient();
+const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
+const uid = () => crypto.randomUUID();
+const pw = bcryptjs.hashSync('Password1!', 4);
+let server: http.Server;
+let baseUrl: string;
+const tenants: string[] = [];
+const ipSeq = { n: crypto.randomBytes(2).readUInt16BE(0) };
+const testIp = () => { const n = ipSeq.n++ % 65536; return `10.${(n >> 8) & 0xff}.${n & 0xff}.13`; };
+
+async function call(method: string, path: string, token: string, body?: unknown) {
+  const res = await fetch(`${baseUrl}/api/v1${path}`, {
+    method,
+    headers: { 'X-Forwarded-For': testIp(), Authorization: `Bearer ${token}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json: any = null; try { json = JSON.parse(text); } catch { json = text; }
+  return { status: res.status, body: json };
+}
+const ids = (r: { body: any }) => ((r.body?.data ?? []) as any[]).map(x => x.id as string).sort();
+
+const PERMS = [
+  'opportunity:view', 'opportunity:create', 'opportunity:edit', 'opportunity:delete',
+  'invoice:view', 'invoice:create', 'invoice:edit', 'invoice:delete', 'lead:view',
+  'payment:view', 'payment:create',
+];
+
+async function mkWorld() {
+  const tenantId = uid();
+  tenants.push(tenantId);
+  await prisma.tenant.create({ data: { id: tenantId, name: `opp-inv-scope-${tenantId.slice(0, 8)}` } });
+  const mkRole = async (name: string, isSystem = false) => {
+    const r = await prisma.role.create({ data: { tenantId, name, isSystem } });
+    const perms = await prisma.permission.findMany({ where: { slug: { in: PERMS } } });
+    if (perms.length !== PERMS.length) throw new Error(`missing perms for ${name}`);
+    await prisma.rolePermission.createMany({ data: perms.map(p => ({ roleId: r.id, permissionId: p.id })) });
+    return r.id;
+  };
+  const adminRole = await mkRole('Organization Admin', true);
+  // Non-admin granted opportunity:* / invoice:* at ORGANIZATION scope: the widest a role can be assigned.
+  const execRole = await mkRole('Sales Executive');
+  const mkUser = async (label: string, roleId: string) => {
+    const u = await prisma.user.create({ data: {
+      id: uid(), tenantId, email: `${label}-${uid().slice(0, 6)}@test.invalid`, password: pw, status: UserStatus.ACTIVE, firstName: label,
+    } });
+    await prisma.userRole.create({ data: { userId: u.id, roleId, scopeType: ScopeType.ORGANIZATION } });
+    const sessionId = uid();
+    await prisma.session.create({ data: {
+      id: sessionId, userId: u.id, tenantId, status: 'ACTIVE', expiresAt: new Date(Date.now() + 3_600_000),
+      ipAddress: '127.0.0.1', refreshTokenHash: crypto.createHash('sha256').update(uid()).digest('hex'),
+    } });
+    return { id: u.id, token: jwt.sign({ sessionId, userId: u.id, tenantId }, JWT_SECRET, { expiresIn: '1h' }) };
+  };
+  const admin = await mkUser('admin', adminRole);
+  const exA = await mkUser('exA', execRole);
+  const exB = await mkUser('exB', execRole);
+  const mkLead = (tag: string, ownerId: string) => prisma.lead.create({ data: {
+    tenantId, firstName: tag, lastName: 'Oilead', company: `${tag} Co`, email: `${tag}-${uid().slice(0, 6)}@oi.invalid`, ownerId,
+  } });
+  const LA = await mkLead('LA', exA.id);
+  const LB = await mkLead('LB', exB.id);
+  const mkOpp = async (title: string, leadId: string, ownerId: string) => {
+    const o = await prisma.opportunity.create({ data: { tenantId, leadId, ownerId, title, value: 1000 } });
+    await prisma.pipeline.create({ data: { tenantId, opportunityId: o.id, stage: 'PROSPECTING' } });
+    return o;
+  };
+  const oA = await mkOpp('oA', LA.id, exA.id);
+  const oB = await mkOpp('oB', LB.id, exB.id);
+  // Owned by exA but on exB's lead: the lead decides (AND), opportunity ownership does not widen it.
+  const oX = await mkOpp('oX', LB.id, exA.id);
+  const mkInv = (n: string, opportunityId: string) => prisma.invoice.create({ data: {
+    tenantId, opportunityId, invoiceNumber: n, amount: 100, totalAmount: 100,
+  } });
+  const iA = await mkInv('iA', oA.id);
+  const iB = await mkInv('iB', oB.id);
+  return { tenantId, admin, exA, exB, LA, LB, oA, oB, oX, iA, iB };
+}
+
+let W: Awaited<ReturnType<typeof mkWorld>>;
+
+beforeAll(async () => {
+  server = http.createServer(app);
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  W = await mkWorld();
+}, 120_000);
+
+afterAll(async () => {
+  await new Promise<void>(r => server.close(() => r()));
+  for (const tenantId of tenants) {
+    await prisma.session.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.auditLog.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.payment.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.invoice.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.pipeline.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.opportunity.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.contact.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.lead.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.userRole.deleteMany({ where: { user: { tenantId } } }).catch(() => {});
+    await prisma.rolePermission.deleteMany({ where: { role: { tenantId } } }).catch(() => {});
+    await prisma.role.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.notification.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.user.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.tenant.deleteMany({ where: { id: tenantId } }).catch(() => {});
+  }
+  await Promise.all([prisma.$disconnect(), appPrisma.$disconnect()]);
+}, 120_000);
+
+describe('I-1 opportunities — non-admin (opportunity:* at ORGANIZATION)', () => {
+  it('list shows only opportunities on own leads; total matches', async () => {
+    const r = await call('GET', '/opportunities?pageSize=200', W.exA.token);
+    expect(r.status).toBe(200);
+    expect(ids(r)).toEqual([W.oA.id]);
+    expect(r.body.total).toBe(1);
+    const won = await call('GET', '/opportunities?pageSize=200&stage=PROSPECTING', W.exA.token);
+    expect([ids(won), won.body.total]).toEqual([[W.oA.id], 1]);
+  });
+
+  it('GET /:id on another user\'s lead → 404 (also when exA owns the opportunity itself)', async () => {
+    for (const o of [W.oB, W.oX]) expect((await call('GET', `/opportunities/${o.id}`, W.exA.token)).status).toBe(404);
+  });
+
+  it('every id-addressed write on a foreign-lead opportunity → 404, row unchanged', async () => {
+    for (const o of [W.oB, W.oX]) {
+      const before = await prisma.opportunity.findUnique({ where: { id: o.id } });
+      expect((await call('PUT', `/opportunities/${o.id}`, W.exA.token, { title: 'Hacked' })).status).toBe(404);
+      expect((await call('PUT', `/opportunities/${o.id}/stage`, W.exA.token, { stage: 'QUALIFICATION' })).status).toBe(404);
+      expect((await call('POST', `/opportunities/${o.id}/close`, W.exA.token, { outcome: 'WON' })).status).toBe(404);
+      expect((await call('DELETE', `/opportunities/${o.id}`, W.exA.token)).status).toBe(404);
+      const after = await prisma.opportunity.findUnique({ where: { id: o.id } });
+      expect([after!.title, after!.stage, after!.deletedAt]).toEqual([o.title, 'PROSPECTING', null]);
+      expect(after!.updatedAt).toEqual(before!.updatedAt);
+      expect(await prisma.pipeline.count({ where: { opportunityId: o.id } })).toBe(1); // no stage move recorded
+    }
+  });
+
+  it('pipeline /opportunities/:id/{history,current-stage,predict-close} on a foreign-lead opportunity → 404', async () => {
+    for (const o of [W.oB, W.oX]) {
+      for (const sub of ['history', 'current-stage', 'predict-close']) {
+        expect([sub, (await call('GET', `/analytics/pipeline/opportunities/${o.id}/${sub}`, W.exA.token)).status]).toEqual([sub, 404]);
+      }
+    }
+  });
+
+  it('pipeline /stage/:stage (kanban list) shows only own-lead opportunities; total matches', async () => {
+    const r = await call('GET', '/analytics/pipeline/stage/PROSPECTING', W.exA.token);
+    expect(r.status).toBe(200);
+    expect(r.body.opportunities.map((x: any) => x.opportunity.id)).toEqual([W.oA.id]);
+    expect(r.body.total).toBe(1);
+  });
+
+  it('own-lead opportunity: detail 200 with the lead summary (shape unchanged)', async () => {
+    const r = await call('GET', `/opportunities/${W.oA.id}`, W.exA.token);
+    expect(r.status).toBe(200);
+    expect(r.body.lead).toEqual({ id: W.LA.id, firstName: 'LA', lastName: 'Oilead', company: 'LA Co' });
+    const list = await call('GET', '/opportunities?pageSize=200', W.exA.token);
+    expect(list.body.data[0].lead).toEqual({ id: W.LA.id, firstName: 'LA', lastName: 'Oilead', company: 'LA Co' });
+    for (const sub of ['history', 'current-stage', 'predict-close']) {
+      expect([sub, (await call('GET', `/analytics/pipeline/opportunities/${W.oA.id}/${sub}`, W.exA.token)).status]).toEqual([sub, 200]);
+    }
+  });
+
+  it('Organization Admin unchanged: sees all three, detail 200', async () => {
+    const r = await call('GET', '/opportunities?pageSize=200', W.admin.token);
+    expect(ids(r)).toEqual([W.oA.id, W.oB.id, W.oX.id].sort());
+    expect(r.body.total).toBe(3);
+    expect((await call('GET', `/opportunities/${W.oB.id}`, W.admin.token)).status).toBe(200);
+    expect((await call('GET', `/analytics/pipeline/opportunities/${W.oB.id}/history`, W.admin.token)).status).toBe(200);
+    const k = await call('GET', '/analytics/pipeline/stage/PROSPECTING', W.admin.token);
+    expect(k.body.opportunities.map((x: any) => x.opportunity.id).sort()).toEqual([W.oA.id, W.oB.id, W.oX.id].sort());
+  });
+});
+
+describe('I-2 invoices — non-admin (invoice:* at ORGANIZATION)', () => {
+  it('list shows only invoices whose opportunity lead is own; ?opportunityId=<foreign> empty', async () => {
+    const r = await call('GET', '/invoices', W.exA.token);
+    expect(r.status).toBe(200);
+    expect(ids(r)).toEqual([W.iA.id]);
+    expect(r.body.total).toBe(1);
+    expect(r.body.data[0].opportunity.lead.email).toBe(W.LA.email); // shape unchanged (full lead row)
+    const foreign = await call('GET', `/invoices?opportunityId=${W.oB.id}`, W.exA.token);
+    expect([ids(foreign), foreign.body.total]).toEqual([[], 0]);
+  });
+
+  it('GET / PATCH (fields, status→SENT) / DELETE a foreign-lead invoice → 404, row unchanged', async () => {
+    const before = await prisma.invoice.findUnique({ where: { id: W.iB.id } });
+    expect((await call('GET', `/invoices/${W.iB.id}`, W.exA.token)).status).toBe(404);
+    expect((await call('PATCH', `/invoices/${W.iB.id}`, W.exA.token, { invoiceNotes: 'Hacked' })).status).toBe(404);
+    expect((await call('PATCH', `/invoices/${W.iB.id}`, W.exA.token, { status: 'SENT' })).status).toBe(404);
+    expect((await call('DELETE', `/invoices/${W.iB.id}`, W.exA.token)).status).toBe(404);
+    const after = await prisma.invoice.findUnique({ where: { id: W.iB.id } });
+    expect([after!.invoiceNotes, after!.status, after!.deletedAt]).toEqual([null, 'DRAFT', null]);
+    expect(after!.updatedAt).toEqual(before!.updatedAt);
+  });
+
+  it('POST /payments against a foreign-lead invoice → 404, no payment, invoice unchanged', async () => {
+    const before = await prisma.invoice.findUnique({ where: { id: W.iB.id } });
+    const r = await call('POST', '/payments', W.exA.token, { invoiceId: W.iB.id, amount: 10 });
+    expect(r.status).toBe(404);
+    expect(await prisma.payment.count({ where: { invoiceId: W.iB.id } })).toBe(0);
+    const after = await prisma.invoice.findUnique({ where: { id: W.iB.id } });
+    expect([after!.status, after!.updatedAt]).toEqual([before!.status, before!.updatedAt]);
+  });
+
+  it('POST /invoices on a foreign-lead opportunity → 404, nothing written', async () => {
+    for (const o of [W.oB, W.oX]) {
+      const r = await call('POST', '/invoices', W.exA.token, { opportunityId: o.id, amount: 5, invoiceNumber: `inj-${o.id.slice(0, 6)}` });
+      expect(r.status).toBe(404);
+      expect(await prisma.invoice.count({ where: { opportunityId: o.id, invoiceNumber: `inj-${o.id.slice(0, 6)}` } })).toBe(0);
+    }
+  });
+
+  it('own invoice: read, edit, create still work', async () => {
+    expect((await call('GET', `/invoices/${W.iA.id}`, W.exA.token)).status).toBe(200);
+    expect((await call('PATCH', `/invoices/${W.iA.id}`, W.exA.token, { invoiceNotes: 'mine' })).status).toBe(200);
+    expect((await call('POST', '/invoices', W.exA.token, { opportunityId: W.oA.id, amount: 5 })).status).toBe(201);
+    expect((await call('POST', '/payments', W.exA.token, { invoiceId: W.iA.id, amount: 10 })).status).toBe(201);
+  });
+
+  it('Organization Admin unchanged: sees both, detail/edit 200', async () => {
+    const r = await call('GET', '/invoices', W.admin.token);
+    expect(ids(r)).toEqual(expect.arrayContaining([W.iA.id, W.iB.id]));
+    expect((await call('GET', `/invoices/${W.iB.id}`, W.admin.token)).status).toBe(200);
+    expect((await call('PATCH', `/invoices/${W.iB.id}`, W.admin.token, { internalNotes: 'admin' })).status).toBe(200);
+    expect((await call('POST', '/payments', W.admin.token, { invoiceId: W.iB.id, amount: 10 })).status).toBe(201);
+  });
+});

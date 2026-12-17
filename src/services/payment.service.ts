@@ -40,13 +40,14 @@ export class PaymentService {
 
   async createPayment(
     ctx: UserContext,
-    data: CreatePaymentInput
+    data: CreatePaymentInput,
+    leadScope: Prisma.OpportunityWhereInput = {} // parentLeadScope: invoice's opportunity lead in the caller's view
   ): Promise<Payment> {
     const { tenantId, userId } = ctx;
 
-    // Verify invoice belongs to tenant and get payments
+    // Verify invoice belongs to tenant (and, for non-admins, its lead is in view) and get payments
     const invoice = await this.prisma.invoice.findFirst({
-      where: { id: data.invoiceId, tenantId, deletedAt: { equals: null } },
+      where: { id: data.invoiceId, tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } },
       include: { payments: { where: { deletedAt: { equals: null }, status: { not: PaymentStatus.CANCELLED } } } }
     });
 

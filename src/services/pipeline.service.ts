@@ -1,4 +1,4 @@
-import { PrismaClient, OpportunityStage } from '@prisma/client';
+import { PrismaClient, Prisma, OpportunityStage } from '@prisma/client';
 
 export interface TenantContext {
   tenantId: string;
@@ -48,12 +48,13 @@ export class PipelineService {
   }
 
   /** Get all opportunities currently in a specific pipeline stage */
-  async getOpportunitiesByStage(ctx: TenantContext, stage: OpportunityStage) {
+  async getOpportunitiesByStage(ctx: TenantContext, stage: OpportunityStage, leadScope: Prisma.OpportunityWhereInput = {}) {
     return this.prisma.pipeline.findMany({
       where: {
         tenantId: ctx.tenantId,
         stage,
-        exitedAt: null
+        exitedAt: null,
+        opportunity: { is: leadScope }
       },
       include: {
         opportunity: {

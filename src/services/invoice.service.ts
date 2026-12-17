@@ -1,6 +1,7 @@
 import { PrismaClient, Invoice, InvoiceStatus, Prisma } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
+import { orNotFound } from '../utils/atomic-scope';
 
 export interface UserContext {
   tenantId: string;
@@ -40,6 +41,11 @@ export interface UpdateInvoiceInput {
   dueDate?: Date;
 }
 
+/**
+ * `leadScope` (every method): Opportunity filter from parentLeadScope — for non-admins the invoice's
+ * opportunity lead must be in the caller's lead view (the list embeds full lead + contact rows).
+ * `{}` = tenant-only (Organization Admin, unchanged).
+ */
 export class InvoiceService {
   private auditService: AuditService;
 
@@ -70,13 +76,14 @@ export class InvoiceService {
 
   async createInvoice(
     ctx: UserContext,
-    data: CreateInvoiceInput
+    data: CreateInvoiceInput,
+    leadScope: Prisma.OpportunityWhereInput = {}
   ): Promise<Invoice> {
     const { tenantId, userId } = ctx;
 
-    // Verify opportunity belongs to tenant
+    // Verify opportunity belongs to tenant and is inside the caller's lead view
     const opportunity = await this.prisma.opportunity.findFirst({
-      where: { id: data.opportunityId, tenantId, deletedAt: { equals: null } }
+      where: { id: data.opportunityId, tenantId, deletedAt: { equals: null }, ...leadScope }
     });
 
     if (!opportunity) {
@@ -133,13 +140,15 @@ export class InvoiceService {
 
   async listInvoices(
     ctx: UserContext,
-    filters?: { status?: InvoiceStatus; opportunityId?: string }
+    filters?: { status?: InvoiceStatus; opportunityId?: string },
+    leadScope: Prisma.OpportunityWhereInput = {}
   ): Promise<Invoice[]> {
     const { tenantId } = ctx;
 
     const where: Prisma.InvoiceWhereInput = {
       tenantId,
-      deletedAt: { equals: null }
+      deletedAt: { equals: null },
+      opportunity: { is: leadScope }
     };
 
     if (filters?.status) where.status = filters.status;
@@ -159,9 +168,9 @@ export class InvoiceService {
     });
   }
 
-  async getInvoiceById(ctx: UserContext, id: string): Promise<Invoice> {
+  async getInvoiceById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<Invoice> {
     const invoice = await this.prisma.invoice.findFirst({
-      where: { id, tenantId: ctx.tenantId, deletedAt: { equals: null } },
+      where: { id, tenantId: ctx.tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } },
       include: { payments: { where: { deletedAt: { equals: null } } } }
     });
 
@@ -174,11 +183,12 @@ export class InvoiceService {
   async updateInvoice(
     ctx: UserContext,
     id: string,
-    data: UpdateInvoiceInput
+    data: UpdateInvoiceInput,
+    leadScope: Prisma.OpportunityWhereInput = {}
   ): Promise<Invoice> {
     const { tenantId, userId } = ctx;
 
-    const existing = await this.getInvoiceById(ctx, id);
+    const existing = await this.getInvoiceById(ctx, id, leadScope);
 
     const amt = data.amount !== undefined ? data.amount : existing.amount.toNumber();
     const taxP = data.taxPercentage !== undefined ? data.taxPercentage : (existing.taxPercentage?.toNumber() || 0);
@@ -187,8 +197,8 @@ export class InvoiceService {
 
     const { taxAmount, totalAmount } = this.calculateFinancials(amt, taxP, disc, oth);
 
-    const updated = await this.prisma.invoice.update({
-      where: { id },
+    const updated = await orNotFound(this.prisma.invoice.update({
+      where: { id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
       data: {
         invoiceNumber: data.invoiceNumber !== undefined ? data.invoiceNumber : undefined,
         invoiceDate: data.invoiceDate !== undefined ? data.invoiceDate : undefined,
@@ -206,7 +216,7 @@ export class InvoiceService {
         status: data.status !== undefined ? data.status : undefined,
         dueDate: data.dueDate !== undefined ? data.dueDate : undefined
       }
-    });
+    }));
 
     await this.auditService.log({
       tenantId,
@@ -224,14 +234,14 @@ export class InvoiceService {
     return updated;
   }
 
-  async deleteInvoice(ctx: UserContext, id: string): Promise<void> {
+  async deleteInvoice(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<void> {
     const { tenantId, userId } = ctx;
-    await this.getInvoiceById(ctx, id); // validates ownership and existence
+    await this.getInvoiceById(ctx, id, leadScope); // validates ownership and existence
 
-    await this.prisma.invoice.update({
-      where: { id },
+    await orNotFound(this.prisma.invoice.update({
+      where: { id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
       data: { deletedAt: new Date() }
-    });
+    }));
 
     await this.auditService.log({
       tenantId,

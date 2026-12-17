@@ -1,7 +1,6 @@
 import { PrismaClient, Prisma, OpportunityStage, OpportunityCurrency } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { ValidationError, ResourceNotFoundError, BusinessRuleViolationError } from '../types/exceptions';
-import type { OwnerFilter } from '../utils/scope.helper';
 import { orNotFound } from '../utils/atomic-scope';
 
 export interface TenantContext {
@@ -209,7 +208,7 @@ export class OpportunityService {
   }
 
   /** Update opportunity metadata (title, value, dates, owner) */
-  async updateOpportunity(ctx: TenantContext, opportunityId: string, input: UpdateOpportunityInput, ownerFilter: OwnerFilter = {}) {
+  async updateOpportunity(ctx: TenantContext, opportunityId: string, input: UpdateOpportunityInput, ownerFilter: Prisma.OpportunityWhereInput = {}) {
     if (input.opportunityTypeId) {
       const type = await this.prisma.opportunityType.findFirst({
         where: { id: input.opportunityTypeId, tenantId: ctx.tenantId, deletedAt: { equals: null } }
@@ -266,7 +265,7 @@ export class OpportunityService {
    * Advance an opportunity to a new pipeline stage.
    * Records a Pipeline transition entry and updates stage atomically.
    */
-  async advanceStage(ctx: TenantContext, opportunityId: string, newStage: OpportunityStage, lostReason?: string, ownerFilter: OwnerFilter = {}) {
+  async advanceStage(ctx: TenantContext, opportunityId: string, newStage: OpportunityStage, lostReason?: string, ownerFilter: Prisma.OpportunityWhereInput = {}) {
     const validStages = Object.values(OpportunityStage);
     if (!validStages.includes(newStage)) {
       throw new ValidationError(`Invalid stage. Must be one of: ${validStages.join(', ')}`);
@@ -330,7 +329,7 @@ export class OpportunityService {
    * Close an opportunity as WON or LOST.
    * Convenience wrapper around advanceStage for the terminal states.
    */
-  async closeOpportunity(ctx: TenantContext, opportunityId: string, input: CloseOpportunityInput, ownerFilter: OwnerFilter = {}) {
+  async closeOpportunity(ctx: TenantContext, opportunityId: string, input: CloseOpportunityInput, ownerFilter: Prisma.OpportunityWhereInput = {}) {
     const stage = input.outcome === 'WON'
       ? OpportunityStage.CLOSED_WON
       : OpportunityStage.CLOSED_LOST;
@@ -343,7 +342,7 @@ export class OpportunityService {
   }
 
   /** Soft-delete an opportunity */
-  async deleteOpportunity(ctx: TenantContext, opportunityId: string, ownerFilter: OwnerFilter = {}) {
+  async deleteOpportunity(ctx: TenantContext, opportunityId: string, ownerFilter: Prisma.OpportunityWhereInput = {}) {
     const existing = await this.getOpportunityById(ctx, opportunityId);
     
     await orNotFound(this.prisma.opportunity.update({

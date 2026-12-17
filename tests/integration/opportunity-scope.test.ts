@@ -98,8 +98,8 @@ afterAll(async () => {
 const pw = bcryptjs.hashSync('Password1!', 4);
 const SLUGS = ['opportunity:view', 'opportunity:create', 'opportunity:edit', 'opportunity:delete'];
 
-async function mkCaller(tenantId: string, scopeType: ScopeType) {
-  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}` } });
+async function mkCaller(tenantId: string, scopeType: ScopeType, isSystem = false) {
+  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}`, isSystem } });
   for (const slug of SLUGS) {
     await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: await permId(slug) } });
   }
@@ -145,9 +145,19 @@ describe('F-OPP2 — /opportunities/:id caller scope', () => {
     expect((await call('PUT', `/${s.opp.id}`, s.owner.token, { title: 'Renamed' })).status).toBe(200);
   });
 
-  it('ORGANIZATION-scope caller can read and delete another user\'s opportunity', async () => {
+  it('ORGANIZATION-scope non-admin reaches another user\'s opportunity only while it owns the parent lead', async () => {
     const s = await seed();
-    const admin = await mkCaller(s.tenantId, ScopeType.ORGANIZATION);
+    const org = await mkCaller(s.tenantId, ScopeType.ORGANIZATION);
+    expect((await call('GET', `/${s.opp.id}`, org.token)).status).toBe(404);
+    expect((await call('DELETE', `/${s.opp.id}`, org.token)).status).toBe(404);
+    await prisma.lead.update({ where: { id: s.lead.id }, data: { ownerId: org.user.id } });
+    expect((await call('GET', `/${s.opp.id}`, org.token)).status).toBe(200);
+    expect((await call('DELETE', `/${s.opp.id}`, org.token)).status).toBe(204);
+  });
+
+  it('Organization Admin (ORGANIZATION scope) can read and delete another user\'s opportunity', async () => {
+    const s = await seed();
+    const admin = await mkCaller(s.tenantId, ScopeType.ORGANIZATION, true);
     expect((await call('GET', `/${s.opp.id}`, admin.token)).status).toBe(200);
     expect((await call('DELETE', `/${s.opp.id}`, admin.token)).status).toBe(204);
   });

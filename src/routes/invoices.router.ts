@@ -3,6 +3,7 @@ import { PrismaClient, InvoiceStatus } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { InvoiceService } from '../services/invoice.service';
 import { ValidationError } from '../types/exceptions';
+import { parentLeadScope } from '../utils/lead-scope.helper';
 
 export function createInvoicesRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -28,7 +29,8 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
 
       const invoices = await invoiceService.listInvoices(
         { tenantId, userId },
-        { status, opportunityId }
+        { status, opportunityId },
+        await parentLeadScope(user, prisma)
       );
 
       res.json({ data: invoices, total: invoices.length });
@@ -40,8 +42,9 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
   // ─── GET /api/v1/invoices/:id ───────────────────────────────────────
   router.get('/:id', permissionMiddleware('invoice:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { userId, tenantId } = (req as AuthenticatedRequest).user;
-      const invoice = await invoiceService.getInvoiceById({ tenantId, userId }, req.params.id);
+      const user = (req as AuthenticatedRequest).user;
+      const { userId, tenantId } = user;
+      const invoice = await invoiceService.getInvoiceById({ tenantId, userId }, req.params.id, await parentLeadScope(user, prisma));
       res.json(invoice);
     } catch (err) {
       next(err);
@@ -98,7 +101,8 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
           attachments,
           status,
           dueDate: parsedDueDate
-        }
+        },
+        await parentLeadScope(user, prisma)
       );
 
       res.status(201).json(invoice);
@@ -110,7 +114,8 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
   // ─── PATCH /api/v1/invoices/:id ─────────────────────────────────────
   router.patch('/:id', permissionMiddleware('invoice:edit'), async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { userId, tenantId } = (req as AuthenticatedRequest).user;
+      const user = (req as AuthenticatedRequest).user;
+      const { userId, tenantId } = user;
       const {
         invoiceNumber, invoiceDate, amount, taxPercentage, discount, otherCharges,
         paymentTerms, internalNotes, invoiceNotes, termsConditions, attachments, status, dueDate
@@ -137,7 +142,8 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
           attachments,
           status,
           dueDate: dueDate ? new Date(dueDate) : undefined
-        }
+        },
+        await parentLeadScope(user, prisma)
       );
 
       res.json(invoice);
@@ -149,8 +155,9 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
   // ─── DELETE /api/v1/invoices/:id ────────────────────────────────────
   router.delete('/:id', permissionMiddleware('invoice:delete'), async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { userId, tenantId } = (req as AuthenticatedRequest).user;
-      await invoiceService.deleteInvoice({ tenantId, userId }, req.params.id);
+      const user = (req as AuthenticatedRequest).user;
+      const { userId, tenantId } = user;
+      await invoiceService.deleteInvoice({ tenantId, userId }, req.params.id, await parentLeadScope(user, prisma));
       res.status(204).send();
     } catch (err) {
       next(err);

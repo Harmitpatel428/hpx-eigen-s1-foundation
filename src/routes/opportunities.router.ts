@@ -4,16 +4,23 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { OpportunityService } from '../services/opportunity.service';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { buildOwnerFilter, ScopeType } from '../utils/scope.helper';
-import { leadOwnerFilter } from '../utils/lead-scope.helper';
+import { leadOwnerFilter, parentLeadScope } from '../utils/lead-scope.helper';
 
 export function createOpportunitiesRouter(prisma: PrismaClient): Router {
   const router = Router();
   const opportunityService = new OpportunityService(prisma);
 
-  /** Caller's owner-scope WHERE fragment (opportunities have no managerId delegation). */
-  async function ownerFilterFor(req: Request) {
-    const { userId, scope, teamId, departmentId } = (req as AuthenticatedRequest).user;
-    return buildOwnerFilter((scope ?? 'OWN') as ScopeType, userId, teamId ?? null, departmentId ?? null, prisma);
+  /**
+   * Caller's scope WHERE fragment: the opportunity's own owner scope (no managerId delegation) AND,
+   * for non-admins, its parent lead inside the caller's lead filter (the row embeds lead PII).
+   */
+  async function ownerFilterFor(req: Request): Promise<Prisma.OpportunityWhereInput> {
+    const user = (req as AuthenticatedRequest).user;
+    const { userId, scope, teamId, departmentId } = user;
+    return {
+      ...(await buildOwnerFilter((scope ?? 'OWN') as ScopeType, userId, teamId ?? null, departmentId ?? null, prisma)),
+      ...(await parentLeadScope(user, prisma)),
+    };
   }
 
   /** ABAC gate for /:id handlers: the opportunity must be inside the caller's scope, else 404. */
@@ -102,13 +109,7 @@ export function createOpportunitiesRouter(prisma: PrismaClient): Router {
     permissionMiddleware('opportunity:view'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const {
-          userId,
-          tenantId,
-          teamId,
-          departmentId,
-          scope,
-        } = (req as AuthenticatedRequest).user;
+        const { tenantId } = (req as AuthenticatedRequest).user;
 
         const stage = req.query.stage as OpportunityStage | undefined;
         const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
@@ -120,13 +121,7 @@ export function createOpportunitiesRouter(prisma: PrismaClient): Router {
           );
         }
 
-        const ownerFilter = await buildOwnerFilter(
-          (scope ?? 'OWN') as ScopeType,
-          userId,
-          teamId,
-          departmentId,
-          prisma
-        );
+        const ownerFilter = await ownerFilterFor(req);
 
         const whereClause: Prisma.OpportunityWhereInput = {
           tenantId,
