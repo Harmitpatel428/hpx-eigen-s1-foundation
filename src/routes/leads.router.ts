@@ -1485,6 +1485,22 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           );
         }
 
+        // Changing the owner is an assignment: it needs lead:assign (as /bulk-assign does) and an
+        // active user of the caller's tenant. Same owner / omitted ownerId keep the old behaviour.
+        if (ownerId !== undefined) {
+          if (ownerId !== null && (typeof ownerId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ownerId))) {
+            throw new ValidationError('ownerId must be a valid user id.');
+          }
+          const current = await prisma.lead.findFirst({ where: { id: req.params.id, tenantId }, select: { ownerId: true } });
+          if (ownerId !== current?.ownerId) {
+            const grant = userReq.user.permissions['lead:assign'];
+            if (!grant || (typeof grant === 'object' && !grant.allowed)) throw new AuthorizationError();
+            if (ownerId !== null && !(await prisma.user.findFirst({
+              where: { id: ownerId, tenantId, deletedAt: null, status: UserStatus.ACTIVE }, select: { id: true },
+            }))) throw new ValidationError('Invalid owner.');
+          }
+        }
+
         const lead = await leadService.updateLead(
           { tenantId, userId },
           decision,

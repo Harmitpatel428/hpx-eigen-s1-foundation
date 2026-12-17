@@ -588,3 +588,44 @@ describe('F. a lead created or imported without an owner defaults to its non-adm
     expect((await byEmail(email))!.ownerId).toBe(W.exB.id);
   });
 });
+
+describe('G. PUT /leads/:id changing the owner needs lead:assign and an active same-tenant owner', () => {
+  const row = async (id: string) => (await prisma.lead.findUnique({ where: { id } }))!;
+  const mk = (ownerId: string, tag: string) => prisma.lead.create({ data: { tenantId: W.tenantId, firstName: tag, lastName: 'Owner', ownerId } });
+  const snap = (l: { ownerId: string | null; managerId: string | null; updatedAt: Date }) => [l.ownerId, l.managerId, l.updatedAt];
+
+  it('(a) lead:edit without lead:assign: changing ownerId → 403, nothing written; same owner / omitted → 200 as before', async () => {
+    const l = await mk(W.exA.id, 'Ga');
+    const before = await row(l.id);
+    for (const ownerId of [W.exB.id, null]) {
+      expect((await call('PUT', `/leads/${l.id}`, W.exA.token, { ownerId, firstName: 'Moved' })).status).toBe(403);
+    }
+    const after = await row(l.id);
+    expect([after.firstName, ...snap(after)]).toEqual(['Ga', ...snap(before)]);
+    expect((await call('PUT', `/leads/${l.id}`, W.exA.token, { ownerId: W.exA.id, firstName: 'Same' })).status).toBe(200);
+    expect((await call('PUT', `/leads/${l.id}`, W.exA.token, { firstName: 'Omitted' })).status).toBe(200);
+    expect((await row(l.id)).ownerId).toBe(W.exA.id);
+  });
+
+  it('(b) lead:assign holder: non-uuid / unknown / other-tenant / inactive owner → 400, nothing written; active same-tenant user → 200', async () => {
+    const l = await mk(W.salesMgr.id, 'Gb');
+    const inactive = await W.mkUser('gInactive', W.sales);
+    await prisma.user.update({ where: { id: inactive.id }, data: { status: UserStatus.SUSPENDED } });
+    const before = await row(l.id);
+    for (const ownerId of ['not-a-uuid', '', uid(), other.exA.id, inactive.id]) {
+      expect([ownerId, (await call('PUT', `/leads/${l.id}`, W.salesMgr.token, { ownerId })).status]).toEqual([ownerId, 400]);
+    }
+    expect(snap(await row(l.id))).toEqual(snap(before));
+    const ok = await call('PUT', `/leads/${l.id}`, W.salesMgr.token, { ownerId: W.exA.id });
+    expect(ok.status).toBe(200);
+    expect([(await row(l.id)).ownerId, (await row(l.id)).managerId]).toEqual([W.exA.id, W.salesMgr.id]);
+  });
+
+  it('(c) Organization Admin keeps reassigning via PUT; a non-uuid owner is a 400 there too', async () => {
+    const l = await mk(W.exA.id, 'Gc');
+    expect((await call('PUT', `/leads/${l.id}`, W.admin.token, { ownerId: W.exB.id })).status).toBe(200);
+    expect((await row(l.id)).ownerId).toBe(W.exB.id);
+    expect((await call('PUT', `/leads/${l.id}`, W.admin.token, { ownerId: 'nope' })).status).toBe(400);
+    expect((await row(l.id)).ownerId).toBe(W.exB.id);
+  });
+});
