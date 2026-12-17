@@ -921,9 +921,11 @@ export class LeadService {
     if (!lead) throw new ResourceNotFoundError();
     if (!lead.deletedAt) throw new ValidationError('Lead must be soft-deleted before permanent deletion.');
 
-    await orNotFound(this.prisma.lead.delete({
-      where: { id: leadId, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter } as Prisma.LeadWhereUniqueInput,
-    }));
+    const where = { id: leadId, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter };
+    await this.prisma.$transaction(async (tx) => {
+      await this.softDeleteContactsOf(tx, ctx.tenantId, where);
+      await orNotFound(tx.lead.delete({ where: where as Prisma.LeadWhereUniqueInput }));
+    });
 
     await this.audit.log({
       tenantId: ctx.tenantId,
@@ -938,8 +940,10 @@ export class LeadService {
 
   /** Bulk permanently delete leads */
   async bulkPermanentDelete(ctx: TenantContext, leadIds: string[], ownerFilter: LeadOwnerFilter = {}) {
-    const result = await this.prisma.lead.deleteMany({
-      where: { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter },
+    const where = { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter };
+    const result = await this.prisma.$transaction(async (tx) => {
+      await this.softDeleteContactsOf(tx, ctx.tenantId, where);
+      return tx.lead.deleteMany({ where });
     });
 
     await this.audit.log({
@@ -954,6 +958,18 @@ export class LeadService {
     });
 
     return { count: result.count };
+  }
+
+  /**
+   * Purge companion: Contact.lead is onDelete SetNull, so a purged lead's contacts (the main one
+   * mirrors the lead's PII) would turn into lead-less, tenant-readable rows. Soft-delete them first,
+   * in the purge transaction, scoped by the same lead where.
+   */
+  private async softDeleteContactsOf(tx: Prisma.TransactionClient, tenantId: string, leadWhere: Prisma.LeadWhereInput) {
+    await tx.contact.updateMany({
+      where: { tenantId, deletedAt: null, lead: { is: leadWhere } },
+      data: { deletedAt: new Date() },
+    });
   }
 
   // ponytail: active workload = not terminal (DISQUALIFIED/CONVERTED) and not soft-deleted

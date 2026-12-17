@@ -52,9 +52,11 @@ async function mkWorld() {
     await prisma.rolePermission.createMany({ data: perms.map(p => ({ roleId: r.id, permissionId: p.id })) });
     return r.id;
   };
-  const adminRole = await mkRole('Organization Admin', [...CONTACT, 'lead:view'], true);
+  const adminRole = await mkRole('Organization Admin', [...CONTACT, 'lead:view', 'lead:delete', 'role:manage'], true);
   // Non-admin granted contact:* at ORGANIZATION scope: the widest a role can be assigned.
-  const execRole = await mkRole('Sales Executive', [...CONTACT, 'lead:view']);
+  const execRole = await mkRole('Sales Executive', [...CONTACT, 'lead:view', 'lead:delete']);
+  // Assigner visibility marker on its own role, so removing it leaves the contact:* role intact.
+  const markerRole = await mkRole('Assigner Marker', ['lead:view:assigned-by-me']);
   const mkUser = async (label: string, roleId: string): Promise<{ id: string; token: string }> => {
     const u = await prisma.user.create({ data: {
       id: uid(), tenantId, email: `${label}-${uid().slice(0, 6)}@test.invalid`, password: pw, status: UserStatus.ACTIVE, firstName: label,
@@ -70,8 +72,10 @@ async function mkWorld() {
   const admin = await mkUser('admin', adminRole);
   const exA = await mkUser('exA', execRole);
   const exB = await mkUser('exB', execRole);
-  const mkLead = (tag: string, ownerId: string) => prisma.lead.create({ data: {
-    tenantId, firstName: tag, lastName: 'Ctlead', email: `${tag}-${uid().slice(0, 6)}@ct.invalid`, ownerId,
+  const mgr = await mkUser('mgr', execRole);
+  await prisma.userRole.create({ data: { userId: mgr.id, roleId: markerRole, scopeType: ScopeType.OWN } });
+  const mkLead = (tag: string, ownerId: string, extra: { managerId?: string; deletedAt?: Date } = {}) => prisma.lead.create({ data: {
+    tenantId, firstName: tag, lastName: 'Ctlead', email: `${tag}-${uid().slice(0, 6)}@ct.invalid`, ownerId, ...extra,
   } });
   const LA = await mkLead('LA', exA.id);
   const LA2 = await mkLead('LA2', exA.id);
@@ -83,7 +87,7 @@ async function mkWorld() {
   const cA = await mkContact('cA', LA.id);
   const cB = await mkContact('cB', LB.id);
   const cFree = await mkContact('cFree', null);
-  return { tenantId, admin, exA, exB, LA, LA2, LB, cA, cB, cFree };
+  return { tenantId, admin, exA, exB, mgr, markerRole, LA, LA2, LB, cA, cB, cFree, mkLead, mkContact };
 }
 
 let W: Awaited<ReturnType<typeof mkWorld>>;
@@ -101,6 +105,7 @@ afterAll(async () => {
   await new Promise<void>(r => server.close(() => r()));
   for (const tenantId of tenants) {
     await prisma.session.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.auditLog.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.contact.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.lead.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.userRole.deleteMany({ where: { user: { tenantId } } }).catch(() => {});
@@ -200,5 +205,43 @@ describe('positive cells — own lead, Organization Admin, lead-less contacts', 
     const created = await call('POST', '/contacts', W.exB.token, { firstName: 'Loose', lastName: 'Ctcontact' });
     expect(created.status).toBe(201);
     expect((await call('PUT', `/contacts/${created.body.id}`, W.exA.token, { title: 'peer edit' })).status).toBe(200);
+  });
+});
+
+describe('fix round 1 — purge, unlink, assigner marker', () => {
+  it('a purged lead\'s contacts do not become tenant-readable lead-less rows (single purge by owner, bulk purge by admin)', async () => {
+    const del = new Date();
+    const own = await W.mkLead('P1', W.exA.id, { deletedAt: del });
+    const bulk = await W.mkLead('P2', W.exA.id, { deletedAt: del });
+    const c1 = await W.mkContact('cP1', own.id);
+    const c2 = await W.mkContact('cP2', bulk.id);
+    expect((await call('DELETE', `/leads/${own.id}/permanent`, W.exA.token)).status).toBe(204);
+    expect((await call('POST', '/leads/bulk-permanent-delete', W.admin.token, { ids: [bulk.id] })).status).toBe(200);
+    expect(await prisma.lead.count({ where: { id: { in: [own.id, bulk.id] } } })).toBe(0);
+    for (const c of [c1, c2]) {
+      expect((await call('GET', `/contacts/${c.id}`, W.exB.token)).status).toBe(404);
+      expect((await row(c.id))?.deletedAt).not.toBeNull();
+    }
+    const list = await call('GET', '/contacts?pageSize=200', W.exB.token);
+    expect(ids(list)).not.toContain(c1.id);
+    expect(ids(list)).not.toContain(c2.id);
+  });
+
+  it('PUT /contacts/:foreignId { leadId: null } → 404 and the contact keeps its leadId', async () => {
+    expect((await call('PUT', `/contacts/${W.cB.id}`, W.exA.token, { leadId: null })).status).toBe(404);
+    expect((await row(W.cB.id))?.leadId).toBe(W.LB.id);
+  });
+
+  it('assigner (lead:view:assigned-by-me) sees/edits contacts of a lead it assigned, and loses them when the marker role is removed', async () => {
+    const lead = await W.mkLead('M1', W.exB.id, { managerId: W.mgr.id });
+    const c = await W.mkContact('cM1', lead.id);
+    expect((await call('GET', `/contacts/${c.id}`, W.mgr.token)).status).toBe(200);
+    expect(ids(await call('GET', `/contacts?leadId=${lead.id}`, W.mgr.token))).toEqual([c.id]);
+    expect((await call('PUT', `/contacts/${c.id}`, W.mgr.token, { title: 'by assigner' })).status).toBe(200);
+    expect((await call('DELETE', `/roles/${W.markerRole}/users/${W.mgr.id}`, W.admin.token)).status).toBe(204);
+    expect((await call('GET', `/contacts/${c.id}`, W.mgr.token)).status).toBe(404);
+    expect(ids(await call('GET', `/contacts?leadId=${lead.id}`, W.mgr.token))).toEqual([]);
+    expect((await call('PUT', `/contacts/${c.id}`, W.mgr.token, { title: 'after removal' })).status).toBe(404);
+    expect((await row(c.id))?.title).toBe('by assigner');
   });
 });
