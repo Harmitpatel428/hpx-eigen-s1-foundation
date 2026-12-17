@@ -240,7 +240,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
         if (!leadId) throw new ValidationError('leadId is required.');
         // A case can only be opened on a lead in the caller's own lead view (404 otherwise); holders of
         // doc:case:view-all (Documentation Manager) are exempt. The service's tenant-pinned lookup still applies.
-        if (!(req as AuthenticatedRequest).user.permissions['doc:case:view-all'])
+        if (!hasPermission(req, 'doc:case:view-all'))
           await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
         const docCase = await svc.createCase({ tenantId, userId }, {
           leadId, presetId, assignedTo,
