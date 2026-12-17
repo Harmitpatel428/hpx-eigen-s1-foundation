@@ -98,11 +98,11 @@ describe('resolution caps an assignment at the role\'s widest allowed scope', ()
     expect(await leadIds(legacy.token)).not.toContain(foreign.id);
   });
 
-  it('a manager at DEPARTMENT still sees the department (allowed scope, unchanged)', async () => {
+  it('a manager at DEPARTMENT is accepted but does not see the department\'s leads (assigned-only policy)', async () => {
     const owner = await mkUser([[R.exec, ScopeType.OWN]]);
     const lead = await prisma.lead.create({ data: { tenantId: T, firstName: 'Team', lastName: 'Lead', ownerId: owner.id } });
     const mgr = await mkUser([[R.mgr, ScopeType.DEPARTMENT]]);
-    expect(await leadIds(mgr.token)).toContain(lead.id);
+    expect(await leadIds(mgr.token)).not.toContain(lead.id);
   });
 });
 

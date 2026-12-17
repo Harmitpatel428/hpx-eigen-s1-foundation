@@ -23,6 +23,18 @@ export function docCaseVisibilityWhere(restrictToUserId?: string): Prisma.DocCas
   };
 }
 
+/**
+ * Leads reachable through a Documentation case the caller can see — the Documentation queue's
+ * "Assign" action (POST /leads/bulk-assign) works on these, e.g. a handed-off lead still owned by
+ * Sales. Same contract as case detail: doc:view, plus doc:case:view-all or the rule above. null when
+ * the caller has no doc:view (no case path at all).
+ */
+export function leadViaVisibleCaseWhere(user: AuthenticatedRequest['user']): Prisma.LeadWhereInput | null {
+  if (!granted(user.permissions['doc:view'])) return null;
+  const restrictToUserId = granted(user.permissions['doc:case:view-all']) ? undefined : user.userId;
+  return { docCases: { some: { tenantId: user.tenantId, deletedAt: null, AND: [docCaseVisibilityWhere(restrictToUserId)] } } };
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const granted = (v: unknown) => typeof v === 'string' || (!!v && (v as { allowed?: boolean }).allowed === true);
 

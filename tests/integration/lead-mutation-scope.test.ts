@@ -104,8 +104,8 @@ afterAll(async () => {
 
 const pw = bcryptjs.hashSync('Password1!', 4);
 
-async function mkCaller(tenantId: string, scopeType: ScopeType) {
-  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}` } });
+async function mkCaller(tenantId: string, scopeType: ScopeType, isSystem = false) {
+  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}`, isSystem } });
   for (const slug of ['lead:view', 'lead:edit', 'lead:delete']) {
     await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: await permId(slug) } });
   }
@@ -122,11 +122,12 @@ async function seed() {
   await prisma.tenant.create({ data: { id: tenantId, name: `mutscope-${tenantId.slice(0, 8)}` } });
   const owner = await mkCaller(tenantId, ScopeType.OWN);
   const other = await mkCaller(tenantId, ScopeType.OWN);
-  const admin = await mkCaller(tenantId, ScopeType.ORGANIZATION);
+  const admin = await mkCaller(tenantId, ScopeType.ORGANIZATION, true);   // Organization Admin (system role)
+  const wide = await mkCaller(tenantId, ScopeType.ORGANIZATION);          // non-admin role at ORGANIZATION scope
   const lead = await prisma.lead.create({ data: { tenantId, firstName: 'Own', lastName: 'Ed', ownerId: owner.user.id } });
   const contact = await prisma.contact.create({ data: { tenantId, leadId: lead.id, firstName: 'Pat', lastName: 'Contact', isMain: true } });
   const note = await prisma.leadNote.create({ data: { tenantId, leadId: lead.id, authorId: owner.user.id, content: 'secret note' } });
-  return { tenantId, owner, other, admin, lead, contact, note };
+  return { tenantId, owner, other, admin, wide, lead, contact, note };
 }
 
 describe('lead:edit / lead:delete mutations - caller scope', () => {
@@ -198,8 +199,11 @@ describe('lead:edit / lead:delete mutations - caller scope', () => {
     expect((await call('PATCH', `/leads/${s.lead.id}/notes/${s.note.id}`, s.owner.token, { content: 'edited' })).status).toBe(200);
   });
 
-  it('ORGANIZATION-scope caller can edit a lead owned by someone else', async () => {
+  it('Organization Admin can edit a lead owned by someone else; ORGANIZATION scope alone cannot', async () => {
     const s = await seed();
+    // Assigned-only policy: a non-admin role at ORGANIZATION scope no longer widens lead visibility.
+    expect((await call('PUT', `/leads/${s.lead.id}`, s.wide.token, { firstName: 'WideEdit' })).status).toBe(404);
+    expect((await call('POST', `/leads/${s.lead.id}/notes`, s.wide.token, { content: 'wide' })).status).toBe(404);
     expect((await call('PUT', `/leads/${s.lead.id}`, s.admin.token, { firstName: 'AdminEdit' })).status).toBe(200);
     expect((await call('POST', `/leads/${s.lead.id}/notes`, s.admin.token, { content: 'adm' })).status).toBe(201);
   });

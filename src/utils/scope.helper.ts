@@ -42,6 +42,11 @@ export const ASSIGNER_VISIBILITY_SLUG = 'lead:view:assigned-by-me';
  * Pass includeManagerId=true only for Lead queries — Lead is the only model with
  * a managerId field. Even then, managerId is added for OWN scope only when the
  * caller currently holds ASSIGNER_VISIBILITY_SLUG through a live role.
+ *
+ * Lead mode (includeManagerId=true) is assigned-only: TEAM/DEPARTMENT/ORGANIZATION widen lead
+ * visibility ONLY for Organization Admin (a current, non-deleted isSystem role in the caller's own
+ * tenant). Every other caller gets the OWN branch whatever scope its roles were assigned at.
+ * Unknown scopes still fail closed. Non-lead callers (contacts, opportunities) are unchanged.
  */
 export async function buildOwnerFilter(
   scope: ScopeType, userId: string, teamId: string | null,
@@ -59,6 +64,18 @@ export async function buildOwnerFilter(
   prisma: PrismaClient,
   includeManagerId = false
 ): Promise<LeadOwnerFilter> {
+  // Read on every call (like the marker below), so a role add/remove reaches an open session on
+  // its next request. UserRole/Role are not tenant-scoped by db.ts: the role must be in the
+  // caller's own tenant.
+  const sameTenant = { tenant: { users: { some: { id: userId } } } };
+  if (includeManagerId && (scope === 'TEAM' || scope === 'DEPARTMENT' || scope === 'ORGANIZATION')) {
+    const admin = await prisma.userRole.findFirst({
+      where: { userId, role: { isSystem: true, deletedAt: null, ...sameTenant } },
+      select: { roleId: true },
+    });
+    if (!admin) scope = 'OWN';
+  }
+
   switch (scope) {
     case 'OWN': {
       if (!includeManagerId) return { ownerId: userId };
@@ -67,7 +84,7 @@ export async function buildOwnerFilter(
       const assigner = await prisma.userRole.findFirst({
         where: {
           userId,
-          role: { deletedAt: null, permissions: { some: { permission: { slug: ASSIGNER_VISIBILITY_SLUG } } } },
+          role: { deletedAt: null, ...sameTenant, permissions: { some: { permission: { slug: ASSIGNER_VISIBILITY_SLUG } } } },
         },
         select: { roleId: true },
       });

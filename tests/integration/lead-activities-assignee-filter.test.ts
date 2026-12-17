@@ -101,22 +101,22 @@ async function mkUser(tenantId: string) {
   });
 }
 
-async function mkCaller(tenantId: string, scopeType: ScopeType) {
-  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}` } });
+async function mkCaller(tenantId: string, scopeType: ScopeType, isSystem = false) {
+  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}`, isSystem } });
   await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: await permId('lead:view') } });
   const user = await mkUser(tenantId);
   await prisma.userRole.create({ data: { userId: user.id, roleId: role.id, scopeType } });
   return { user, token: await makeSession(user.id, tenantId) };
 }
 
-// ORGANIZATION-scope caller + two lead owners (A, B) + a role that owns A,
+// Organization Admin (system role, ORGANIZATION scope: the only tenant-wide lead view) + two lead owners (A, B) + a role that owns A,
 // each with one activity — the fixture the assignee-filter assertions share.
 async function seed() {
   const tenantId = uid();
   trackedTenants.push(tenantId);
   await prisma.tenant.create({ data: { id: tenantId, name: `act-assignee-${tenantId.slice(0, 8)}` } });
 
-  const admin = await mkCaller(tenantId, ScopeType.ORGANIZATION);
+  const admin = await mkCaller(tenantId, ScopeType.ORGANIZATION, true);
   const ownerA = await mkUser(tenantId);
   const ownerB = await mkUser(tenantId);
 
@@ -165,7 +165,7 @@ describe('GET /lead-activities — Role/Assignee filter (ownerId/roleId)', () =>
     expect(res.body.data.map((a: any) => a.id)).toEqual([s.actU.id]);
   });
 
-  it('no assignee filter: ORGANIZATION-scope caller still sees every activity (unchanged default)', async () => {
+  it('no assignee filter: Organization Admin still sees every activity (unchanged default)', async () => {
     const s = await seed();
     const res = await get('/lead-activities?filter=ALL', s.admin.token);
     const ids = res.body.data.map((a: any) => a.id);

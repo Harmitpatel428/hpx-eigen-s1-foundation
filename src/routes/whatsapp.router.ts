@@ -2,8 +2,9 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import * as crypto from 'crypto';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
-import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
+import { ValidationError } from '../types/exceptions';
 import { resolveLeadWhatsAppChannel } from './lead-wa-channels.router';
+import { assertLeadInScope } from '../utils/lead-scope.helper';
 import { defaultAdapter } from '../adapters/whatsapp/whatsapp.adapter';
 
 // ── Webhook HMAC verification ────────────────────────────────────────────────
@@ -68,11 +69,7 @@ export function createWhatsAppRouter(prisma: PrismaClient): Router {
         if (!leadId) throw new ValidationError('leadId is required.');
         if (!message?.body?.trim()) throw new ValidationError('message.body is required.');
 
-        const lead = await (prisma as any).lead.findFirst({
-          where: { id: leadId, tenantId, deletedAt: null },
-          select: { id: true },
-        });
-        if (!lead) throw new ResourceNotFoundError();
+        await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
 
         // Resolve the channel: explicit override → primary active → null
         let channel: { id: string; channelType: string; identifier: string; displayName: string } | null = null;
@@ -238,11 +235,7 @@ export function createWhatsAppRouter(prisma: PrismaClient): Router {
         const { tenantId } = (req as AuthenticatedRequest).user;
         const { leadId } = req.params;
 
-        const lead = await (prisma as any).lead.findFirst({
-          where: { id: leadId, tenantId, deletedAt: null },
-          select: { id: true },
-        });
-        if (!lead) throw new ResourceNotFoundError();
+        await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
 
         const conversations = await (prisma as any).conversation.findMany({
           where: { leadId, tenantId },

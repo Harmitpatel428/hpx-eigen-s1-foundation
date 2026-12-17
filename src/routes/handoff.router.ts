@@ -6,6 +6,7 @@ import { PortalService } from '../services/portal.service';
 import { CaseIdService } from '../services/case-id.service';
 import { CaseLifecycleService, CaseClosedReason } from '../services/case-lifecycle.service';
 import { ValidationError } from '../types/exceptions';
+import { assertLeadInScope } from '../utils/lead-scope.helper';
 
 const RETURN_REASONS = Object.values(HandoffReturnReason);
 
@@ -201,6 +202,8 @@ export function createLeadHandoffRouter(prisma: PrismaClient): Router {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const { presetId } = req.body as { presetId?: string };
         const leadId = (req.params as { leadId: string }).leadId;
+        // Sales can hand off only a lead in its own lead view (404 otherwise).
+        await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
         const data = await handoff.confirmHandoff({ tenantId, userId }, leadId, presetId);
         res.status(201).json({ success: true, data });
       } catch (err) { next(err); }

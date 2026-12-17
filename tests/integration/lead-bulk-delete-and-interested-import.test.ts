@@ -128,7 +128,8 @@ async function makeAdminTenant(slugs: string[]) {
   const user = await prisma.user.create({
     data: { id: uid(), tenantId, email: `admin-${uid()}@test.invalid`, password: pwHash, status: UserStatus.ACTIVE },
   });
-  const role = await prisma.role.create({ data: { tenantId, name: `AdminRole-${uid().slice(0, 6)}` } });
+  // Organization Admin = the system role (the only caller whose lead view is the whole tenant).
+  const role = await prisma.role.create({ data: { tenantId, name: `AdminRole-${uid().slice(0, 6)}`, isSystem: true } });
   for (const slug of slugs) {
     await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: await getPermId(slug) } });
   }

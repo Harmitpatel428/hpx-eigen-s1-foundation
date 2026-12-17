@@ -18,6 +18,7 @@ import {
   effectiveDocumentContentTypes,
 } from '../domain/document-upload';
 import { virusScanService } from '../services/virus-scan.service';
+import { assertLeadInScope } from '../utils/lead-scope.helper';
 import { logger } from '../utils/logger';
 import { storageService } from '../services/storage.service';
 import { pipeline } from 'stream/promises';
@@ -237,6 +238,8 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
           dueDate?: string; priority?: number; notes?: string;
         };
         if (!leadId) throw new ValidationError('leadId is required.');
+        // A case can only be opened on a lead in the caller's own lead view (404 otherwise).
+        await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
         const docCase = await svc.createCase({ tenantId, userId }, {
           leadId, presetId, assignedTo,
           dueDate: dueDate ? new Date(dueDate) : undefined,

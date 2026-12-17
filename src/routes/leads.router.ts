@@ -14,7 +14,7 @@ import { LeadService, FOLLOW_UP_REQUIRED_STAGES } from '../services/lead.service
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { checkImportRateLimit, checkBulkOperationLimit } from '../services/auth/RateLimitService';
 import { buildOwnerFilter, buildAssigneeConjuncts, ScopeType } from '../utils/scope.helper';
-import { leadReadableViaCase } from '../utils/doc-case-visibility.helper';
+import { leadReadableViaCase, leadViaVisibleCaseWhere } from '../utils/doc-case-visibility.helper';
 import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { normalizePhone } from '../utils/phone.util';
@@ -328,7 +328,8 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
 
         const duplicates = await leadService.checkDuplicates(
           { tenantId, userId: (req as AuthenticatedRequest).user.userId },
-          { email, phone, company, firstName, lastName, excludeId }
+          { email, phone, company, firstName, lastName, excludeId },
+          await leadOwnerFilter((req as AuthenticatedRequest).user, prisma)
         );
 
         res.json({ data: duplicates });
@@ -351,13 +352,24 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : 50;
         if (page < 1 || isNaN(page)) throw new ValidationError('page must be a positive integer.');
         if (pageSize < 1 || pageSize > 200 || isNaN(pageSize)) throw new ValidationError('pageSize must be between 1 and 200.');
-        const result = await leadService.listDeleted({ tenantId, userId }, page, pageSize);
+        const result = await leadService.listDeleted(
+          { tenantId, userId }, page, pageSize, await leadOwnerFilter((req as AuthenticatedRequest).user, prisma),
+        );
         res.json(result);
       } catch (err) {
         next(err);
       }
     }
   );
+
+  // Leads a caller may assign: its own lead view, plus leads reached through a Documentation case
+  // it can see (the Documentation queue's Assign action, e.g. a handed-off lead still owned by Sales).
+  // Any other id is skipped, never assigned.
+  const assignableLeadWhere = async (user: AuthenticatedRequest['user']): Promise<Prisma.LeadWhereInput> => {
+    const own = await leadOwnerFilter(user, prisma);
+    const viaCase = leadViaVisibleCaseWhere(user);
+    return viaCase ? { OR: [own, viaCase] } : own;
+  };
 
   // ─── POST /api/v1/leads/bulk-assign/preview ─────────────────────
   router.post(
@@ -371,7 +383,9 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         if (!Array.isArray(leadIds) || leadIds.length === 0) throw new ValidationError('leadIds array is required.');
         if (leadIds.length > 200) throw new ValidationError('Maximum 200 leads per bulk operation.');
         if (!departmentId) throw new ValidationError('departmentId is required.');
-        const result = await leadService.previewAutoAssign({ tenantId, userId }, leadIds, departmentId);
+        const result = await leadService.previewAutoAssign(
+          { tenantId, userId }, leadIds, departmentId, await assignableLeadWhere((req as AuthenticatedRequest).user),
+        );
         res.json({ data: result });
       } catch (err) { next(err); }
     }
@@ -395,7 +409,10 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         if (leadIds.length > 200) throw new ValidationError('Maximum 200 leads per bulk operation.');
         if (mode !== 'MANUAL' && mode !== 'AUTO') throw new ValidationError('mode must be MANUAL or AUTO.');
         await checkBulkOperationLimit(userId, tenantId);
-        const result = await leadService.bulkAssign({ tenantId, userId }, { leadIds, mode, userId: targetUserId, departmentId });
+        const result = await leadService.bulkAssign(
+          { tenantId, userId }, { leadIds, mode, userId: targetUserId, departmentId },
+          await assignableLeadWhere((req as AuthenticatedRequest).user),
+        );
         res.json({ data: result });
       } catch (err) { next(err); }
     }
@@ -722,7 +739,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         }
 
         const toCreate: typeof rows = [];
-        const toUpdate: Array<{ id: string; row: typeof rows[0] }> = [];
+        let toUpdate: Array<{ id: string; row: typeof rows[0] }> = [];
         const duplicates: Array<{ row: number; email?: string; phone?: string }> = [];
 
         for (let i = 0; i < rows.length; i++) {
@@ -851,6 +868,20 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             if (err?.code === 'P2002') raceSkipped++; // concurrent import raced the same unique key
             else errors.push({ row: idx + 1, message: err.message ?? 'Insert failed' });
           }
+        }
+
+        // Overwrite only duplicates in the caller's own view. Duplicate detection above stays
+        // tenant-wide (the unique email/phone keys are tenant-wide), so a row matching a lead the
+        // caller cannot see is reported as a duplicate and skipped, never written.
+        if (toUpdate.length > 0) {
+          const visible = new Set((await prisma.lead.findMany({
+            where: {
+              id: { in: toUpdate.map((u) => u.id) }, tenantId, deletedAt: null,
+              ...(await leadOwnerFilter((req as AuthenticatedRequest).user, prisma)),
+            },
+            select: { id: true },
+          })).map((l) => l.id));
+          toUpdate = toUpdate.filter((u) => visible.has(u.id));
         }
 
         // Merge custom fields for overwrite targets in one fetch — imported

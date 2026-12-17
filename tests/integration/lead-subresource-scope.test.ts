@@ -95,8 +95,8 @@ afterAll(async () => {
 
 const pw = bcryptjs.hashSync('Password1!', 4);
 
-async function mkCaller(tenantId: string, scopeType: ScopeType) {
-  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}` } });
+async function mkCaller(tenantId: string, scopeType: ScopeType, isSystem = false) {
+  const role = await prisma.role.create({ data: { tenantId, name: `Role-${uid().slice(0, 8)}`, isSystem } });
   await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: await permId('lead:view') } });
   const user = await prisma.user.create({
     data: { id: uid(), tenantId, email: `u-${uid()}@test.invalid`, password: pw, status: UserStatus.ACTIVE },
@@ -142,9 +142,12 @@ describe('GET /leads/:leadId/{contacts,notes,notes/summary} — caller scope', (
     expect((await get(`/${s.lead.id}/notes/summary`, s.owner.token)).status).toBe(200);
   });
 
-  it('ORGANIZATION-scope caller sees subresources of a lead owned by someone else', async () => {
+  it('Organization Admin sees subresources of a lead owned by someone else; ORGANIZATION scope alone does not', async () => {
     const s = await seed();
-    const admin = await mkCaller(s.tenantId, ScopeType.ORGANIZATION);
+    const wide = await mkCaller(s.tenantId, ScopeType.ORGANIZATION);
+    // Assigned-only policy: a non-admin role at ORGANIZATION scope no longer widens lead visibility.
+    for (const p of ['contacts', 'notes', 'notes/summary']) expect((await get(`/${s.lead.id}/${p}`, wide.token)).status).toBe(404);
+    const admin = await mkCaller(s.tenantId, ScopeType.ORGANIZATION, true);
     const c = await get(`/${s.lead.id}/contacts`, admin.token);
     expect(c.status).toBe(200);
     expect(c.body.data).toHaveLength(1);

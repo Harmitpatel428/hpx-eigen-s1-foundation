@@ -84,7 +84,8 @@ const pw = bcryptjs.hashSync('Password1!', 4);
 export type Caller = { id: string; token: string };
 
 async function mkCaller(tenantId: string, scopeType: ScopeType): Promise<Caller> {
-  const role = await prisma.role.create({ data: { tenantId, name: `FU-${uid().slice(0, 8)}` } });
+  // The tenant-wide caller is Organization Admin (the system role): only it keeps the scope model for leads.
+  const role = await prisma.role.create({ data: { tenantId, name: `FU-${uid().slice(0, 8)}`, isSystem: scopeType === ScopeType.ORGANIZATION } });
   const perms = await prisma.permission.findMany({ where: { slug: { in: ['lead:view', 'lead:create', 'lead:edit'] } } });
   if (perms.length !== 3) throw new Error('lead permissions not seeded');
   await prisma.rolePermission.createMany({ data: perms.map(p => ({ roleId: role.id, permissionId: p.id })) });

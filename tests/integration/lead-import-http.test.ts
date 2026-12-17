@@ -127,7 +127,8 @@ async function makeImporterTenant() {
   const user = await prisma.user.create({
     data: { id: uid(), tenantId, email: `importer-${uid()}@test.invalid`, password: pwHash, status: UserStatus.ACTIVE },
   });
-  const role = await prisma.role.create({ data: { tenantId, name: `ImporterRole-${uid().slice(0, 6)}` } });
+  // Tenant-wide importer = Organization Admin (system role): overwrite targets leads it does not own.
+  const role = await prisma.role.create({ data: { tenantId, name: `ImporterRole-${uid().slice(0, 6)}`, isSystem: true } });
   await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: createPermId } });
   await prisma.userRole.create({ data: { userId: user.id, roleId: role.id, scopeType: ScopeType.ORGANIZATION } });
   const token = await makeSession(user.id, tenantId);

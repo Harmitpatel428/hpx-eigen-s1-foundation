@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { OpportunityService } from '../services/opportunity.service';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { buildOwnerFilter, ScopeType } from '../utils/scope.helper';
+import { leadOwnerFilter } from '../utils/lead-scope.helper';
 
 export function createOpportunitiesRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -60,6 +61,13 @@ export function createOpportunitiesRouter(prisma: PrismaClient): Router {
         if (!leadId || !title || value === undefined) {
           throw new ValidationError('leadId, title, and value are required.');
         }
+        // The lead must be in the caller's own lead view; same 400 as the service's tenant check,
+        // so a foreign lead is indistinguishable from a missing one.
+        const leadVisible = await prisma.lead.findFirst({
+          where: { id: leadId, tenantId, deletedAt: null, ...(await leadOwnerFilter((req as AuthenticatedRequest).user, prisma)) },
+          select: { id: true },
+        });
+        if (!leadVisible) throw new ValidationError('Invalid lead.');
 
         const opportunity = await opportunityService.createOpportunity(
           { tenantId, userId },

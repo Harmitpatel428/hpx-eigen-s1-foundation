@@ -645,7 +645,7 @@ export class LeadService {
    * Returns leads that match on email, phone, or company+name combination.
    * Does NOT block creation — purely informational.
    */
-  async checkDuplicates(ctx: TenantContext, input: DuplicateCheckInput): Promise<any[]> {
+  async checkDuplicates(ctx: TenantContext, input: DuplicateCheckInput, ownerFilter: LeadOwnerFilter = {}): Promise<any[]> {
     const conditions: Prisma.LeadWhereInput[] = [];
 
     if (input.email) {
@@ -668,10 +668,12 @@ export class LeadService {
 
     if (!conditions.length) return [];
 
+    // The match conditions go through AND: the owner filter may itself be a top-level OR.
     const where: Prisma.LeadWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: { equals: null },
-      OR: conditions,
+      ...ownerFilter,
+      AND: [{ OR: conditions }],
       ...(input.excludeId ? { id: { not: input.excludeId } } : {}),
     };
 
@@ -841,10 +843,11 @@ export class LeadService {
   }
 
   /** List soft-deleted leads */
-  async listDeleted(ctx: TenantContext, page = 1, pageSize = 50) {
+  async listDeleted(ctx: TenantContext, page = 1, pageSize = 50, ownerFilter: LeadOwnerFilter = {}) {
     const where: Prisma.LeadWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: { not: null },
+      ...ownerFilter,
     };
 
     const [data, total] = await Promise.all([
@@ -960,10 +963,12 @@ export class LeadService {
     ctx: TenantContext,
     leadIds: string[],
     departmentId: string,
-    db: Prisma.TransactionClient | PrismaClient
+    db: Prisma.TransactionClient | PrismaClient,
+    ownerFilter: Prisma.LeadWhereInput = {}
   ) {
+    // Only leads in the caller's view are eligible; foreign ids are skipped, never assigned.
     const leads = await (db as any).lead.findMany({
-      where: { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: null },
+      where: { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter },
       select: { id: true },
     });
     if (leads.length === 0) throw new ValidationError('No eligible leads found to assign.');
@@ -1031,15 +1036,17 @@ export class LeadService {
   async previewAutoAssign(
     ctx: TenantContext,
     leadIds: string[],
-    departmentId: string
+    departmentId: string,
+    ownerFilter: Prisma.LeadWhereInput = {}
   ) {
-    const { employees, eligibleLeadIds } = await this.computeDistribution(ctx, leadIds, departmentId, this.prisma);
+    const { employees, eligibleLeadIds } = await this.computeDistribution(ctx, leadIds, departmentId, this.prisma, ownerFilter);
     return { employees, totalLeads: eligibleLeadIds.length };
   }
 
   async bulkAssign(
     ctx: TenantContext,
-    input: { leadIds: string[]; mode: 'MANUAL' | 'AUTO'; userId?: string; departmentId?: string }
+    input: { leadIds: string[]; mode: 'MANUAL' | 'AUTO'; userId?: string; departmentId?: string },
+    ownerFilter: Prisma.LeadWhereInput = {}
   ): Promise<{ count: number }> {
     // Deduplicate lead IDs at service boundary — router guarantees non-empty and ≤200
     const uniqueLeadIds = [...new Set(input.leadIds)];
@@ -1062,9 +1069,9 @@ export class LeadService {
         });
         if (!target) throw new ResourceNotFoundError();
 
-        // Validate that at least some requested leads exist and belong to this tenant
+        // Only leads in this tenant AND in the caller's view are assigned; foreign ids are skipped.
         const validLeads = await (tx as any).lead.findMany({
-          where: { id: { in: uniqueLeadIds }, tenantId: ctx.tenantId, deletedAt: null },
+          where: { id: { in: uniqueLeadIds }, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter },
           select: { id: true },
         });
         if (validLeads.length === 0) throw new ValidationError('No eligible leads found to assign.');
@@ -1125,7 +1132,7 @@ export class LeadService {
       await (tx as any).$executeRaw`SELECT pg_advisory_xact_lock(${k1}::integer, ${k2}::integer)`;
 
       // Server always recomputes fresh from current DB state — never trusts preview data
-      const { assignments } = await this.computeDistribution(ctx, uniqueLeadIds, input.departmentId!, tx);
+      const { assignments } = await this.computeDistribution(ctx, uniqueLeadIds, input.departmentId!, tx, ownerFilter);
       if (assignments.length === 0) throw new ValidationError('No eligible employees in the selected department.');
 
       // Group assignments by employee → O(employees) updateMany instead of O(leads) individual updates

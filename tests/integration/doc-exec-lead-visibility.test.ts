@@ -234,9 +234,10 @@ afterAll(async () => {
 async function transitioned(label: string, from: 'salesMgr' | 'salesExec', to: 'docMgr' | 'docExec', removeOld: boolean) {
   const me = await mkUser(label, deptId);
   expect((await assignRole(R[from], me.id)).status).toBe(201);
-  // Sales era: a Sales Manager assigns a lead to a Sales Executive (Lead.managerId = them).
+  // Sales era: a Sales Manager assigns its own lead to a Sales Executive (Lead.managerId = them). A non-admin
+  // can assign only leads it can see, so the lead starts as the manager's own.
   if (from === 'salesMgr') {
-    const salesLead = await mkLead(`${label}-salesera`, null);
+    const salesLead = await mkLead(`${label}-salesera`, me.id);
     expect((await call('POST', '/leads/bulk-assign', me.token, { mode: 'MANUAL', leadIds: [salesLead], userId: salesExec.id })).status).toBe(200);
   }
   // The Members page "Assign Role" is additive; OrgManagement can also remove the old role.
@@ -353,7 +354,7 @@ describe('Sales-era assignments after the move', () => {
   it('SalesMgr→DocExec keeps the leads it assigned only while it still holds Sales Manager (same session)', async () => {
     const me = await mkUser('residue', deptId);
     expect((await assignRole(R.salesMgr, me.id)).status).toBe(201);
-    const salesLead = await mkLead('residue-salesera', null);
+    const salesLead = await mkLead('residue-salesera', me.id);
     expect((await call('POST', '/leads/bulk-assign', me.token, { mode: 'MANUAL', leadIds: [salesLead], userId: salesExec.id })).status).toBe(200);
     expect((await assignRole(R.docExec, me.id)).status).toBe(201);
     // Still a Sales Manager too (Members page is additive): assigner visibility stays.
@@ -384,7 +385,7 @@ describe('Sales regression', () => {
   });
 
   it('Sales Manager: own + leads it assigned (delegation), search never widens', async () => {
-    const assigned = await mkLead('sm-assigned', null);
+    const assigned = await mkLead('sm-assigned', salesMgr.id);
     expect((await call('POST', '/leads/bulk-assign', salesMgr.token, { mode: 'MANUAL', leadIds: [assigned], userId: salesExec.id })).status).toBe(200);
     const other = await mkLead('sm-other', docExecB.id);
     const list = await call('GET', '/leads?pageSize=200', salesMgr.token);
@@ -397,7 +398,7 @@ describe('Sales regression', () => {
 
 describe('Sales Manager assigner visibility (regression)', () => {
   it('a current Sales Manager still lists, searches and opens the leads it assigned', async () => {
-    const assigned = await mkLead('sm-reg-assigned', null);
+    const assigned = await mkLead('sm-reg-assigned', salesMgr.id);
     expect((await call('POST', '/leads/bulk-assign', salesMgr.token, { mode: 'MANUAL', leadIds: [assigned], userId: salesExec.id })).status).toBe(200);
     expect(ids(await call('GET', '/leads?pageSize=200', salesMgr.token))).toContain(assigned);
     expect(ids(await call('GET', '/leads?pageSize=200&search=sm-reg-assigned', salesMgr.token))).toEqual([assigned]);
