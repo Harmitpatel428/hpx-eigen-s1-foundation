@@ -529,11 +529,32 @@ describe('F. a lead created or imported without an owner defaults to its non-adm
     expect((await row(i.id))!.ownerId).not.toBeNull();
   });
 
-  it('(e) non-admin POST /leads with an explicit ownerId (another active tenant user) keeps that owner', async () => {
-    const email = `fe-${uid().slice(0, 6)}@vis.invalid`;
-    const c = await call('POST', '/leads', W.exA.token, { firstName: 'Fe', lastName: 'Explicit', email, ownerId: W.exB.id });
+  it('(e) non-admin POST /leads with an explicit ownerId of another user → 403, nothing written', async () => {
+    for (const ownerId of [W.exB.id, W.salesMgr.id, uid()]) {
+      const email = `fe-${uid().slice(0, 6)}@vis.invalid`;
+      const c = await call('POST', '/leads', W.exA.token, { firstName: 'Fe', lastName: 'Explicit', email, ownerId });
+      expect(c.status).toBe(403);
+      expect(await byEmail(email)).toBeNull();
+    }
+  });
+
+  it('(e2) non-admin POST /leads with ownerId = self → 201 owned by self; ownerId "" → treated as absent (creator owns it)', async () => {
+    for (const ownerId of [W.exA.id, '']) {
+      const email = `fe2-${uid().slice(0, 6)}@vis.invalid`;
+      const c = await call('POST', '/leads', W.exA.token, { firstName: 'Fe2', lastName: 'Self', email, ownerId });
+      expect([JSON.stringify(ownerId), c.status]).toEqual([JSON.stringify(ownerId), 201]);
+      expect((await row(c.body.data.id))!.ownerId).toBe(W.exA.id);
+    }
+  });
+
+  it('(e3) Organization Admin may still set any owner on POST /leads; "" → unassigned', async () => {
+    const email = `fe3-${uid().slice(0, 6)}@vis.invalid`;
+    const c = await call('POST', '/leads', W.admin.token, { firstName: 'Fe3', lastName: 'Adm', email, ownerId: W.exB.id });
     expect(c.status).toBe(201);
     expect((await row(c.body.data.id))!.ownerId).toBe(W.exB.id);
+    const blank = await call('POST', '/leads', W.admin.token, { firstName: 'Fe3', lastName: 'Blank', email: `fe3b-${uid().slice(0, 6)}@vis.invalid`, ownerId: '' });
+    expect(blank.status).toBe(201);
+    expect((await row(blank.body.data.id))!.ownerId).toBeNull();
   });
 
   it('(f) non-admin import row naming an invalid (non-id) owner lands on the importer', async () => {

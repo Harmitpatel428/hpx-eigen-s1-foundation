@@ -11,7 +11,7 @@ import {
 } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { LeadService, FOLLOW_UP_REQUIRED_STAGES } from '../services/lead.service';
-import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
+import { ValidationError, ResourceNotFoundError, AuthorizationError } from '../types/exceptions';
 import { checkImportRateLimit, checkBulkOperationLimit } from '../services/auth/RateLimitService';
 import { buildOwnerFilter, buildAssigneeConjuncts, isOrganizationAdmin, ScopeType } from '../utils/scope.helper';
 import { leadReadableViaCase, leadViaVisibleCaseWhere } from '../utils/doc-case-visibility.helper';
@@ -273,6 +273,11 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           );
         }
 
+        // "" = no owner. A non-admin may only own its own lead (no owner given → creator owns it,
+        // else it vanishes from them); naming anyone else is a 403. Organization Admin may set any owner.
+        const isAdmin = await isOrganizationAdmin(prisma, userId);
+        if (!isAdmin && ownerId && ownerId !== userId) throw new AuthorizationError();
+
         const lead = await leadService.createLead(
           { tenantId, userId },
           {
@@ -283,8 +288,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             company,
             source,
             notes,
-            // No owner given: a non-admin creator owns its own lead (else it vanishes from them).
-            ownerId: ownerId ?? ((await isOrganizationAdmin(prisma, userId)) ? undefined : userId),
+            ownerId: ownerId || (isAdmin ? undefined : userId),
             score,
             stage,
             followUpDate,
