@@ -400,3 +400,40 @@ describe('I-5 analytics — sums/counts over opportunities follow the lead filte
     expect((await call('GET', '/analytics/pipeline/velocity', W.admin.token)).body.velocity).toEqual([{ stage: 'PROSPECTING', avgDays: 10, count: 1 }]);
   });
 });
+
+describe('I-6 opportunity contactId — a non-admin may only reference a contact it can address (contactScope)', () => {
+  let cA: { id: string }; let cB: { id: string }; let cFree: { id: string };
+  const mkC = (tag: string, leadId: string | null) =>
+    prisma.contact.create({ data: { tenantId: W.tenantId, leadId, firstName: tag, lastName: 'Ctopp' } });
+  beforeAll(async () => {
+    cA = await mkC('cA', W.LA.id); cB = await mkC('cB', W.LB.id); cFree = await mkC('cFree', null);
+  });
+
+  it('POST /opportunities with a lead-less or foreign-lead contactId → 404, nothing written', async () => {
+    for (const c of [cFree, cB]) {
+      const r = await call('POST', '/opportunities', W.exA.token, { leadId: W.LA.id, contactId: c.id, title: `inj-${c.id.slice(0, 6)}`, value: 1 });
+      expect(r.status).toBe(404);
+      expect(await prisma.opportunity.count({ where: { title: `inj-${c.id.slice(0, 6)}` } })).toBe(0);
+    }
+  });
+
+  it('PUT /opportunities/:own { contactId: lead-less / foreign } → 404, link unchanged', async () => {
+    const before = await prisma.opportunity.findUnique({ where: { id: W.oA.id } });
+    for (const c of [cFree, cB]) {
+      expect((await call('PUT', `/opportunities/${W.oA.id}`, W.exA.token, { contactId: c.id, title: 'Linked' })).status).toBe(404);
+    }
+    const after = await prisma.opportunity.findUnique({ where: { id: W.oA.id } });
+    expect([after!.contactId, after!.title, after!.updatedAt]).toEqual([before!.contactId, before!.title, before!.updatedAt]);
+  });
+
+  it('own-lead contact still links (create + update)', async () => {
+    const r = await call('POST', '/opportunities', W.exA.token, { leadId: W.LA.id, contactId: cA.id, title: 'withContact', value: 1 });
+    expect(r.status).toBe(201);
+    expect((await call('PUT', `/opportunities/${r.body.id}`, W.exA.token, { contactId: cA.id })).status).toBe(200);
+  });
+
+  it('Organization Admin unchanged: may link a lead-less contact', async () => {
+    const r = await call('POST', '/opportunities', W.admin.token, { leadId: W.LB.id, contactId: cFree.id, title: 'admFree', value: 1 });
+    expect(r.status).toBe(201);
+  });
+});

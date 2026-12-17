@@ -3,8 +3,9 @@ import { PrismaClient, OpportunityStage, OpportunityCurrency, Prisma } from '@pr
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { OpportunityService } from '../services/opportunity.service';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
-import { buildOwnerFilter, ScopeType } from '../utils/scope.helper';
+import { buildOwnerFilter, isOrganizationAdmin, ScopeType } from '../utils/scope.helper';
 import { leadOwnerFilter, parentLeadScope } from '../utils/lead-scope.helper';
+import { contactScope } from '../services/contact.service';
 
 export function createOpportunitiesRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -32,6 +33,17 @@ export function createOpportunitiesRouter(prisma: PrismaClient): Router {
       select: { id: true },
     });
     if (!inScope) throw new ResourceNotFoundError();
+  }
+
+  /** A referenced contact must be one a non-admin caller can address (contactScope), else 404. */
+  async function assertContactVisible(req: Request, contactId: string | null | undefined): Promise<void> {
+    const user = (req as AuthenticatedRequest).user;
+    if (!contactId || await isOrganizationAdmin(prisma, user.userId)) return;
+    const ok = await prisma.contact.findFirst({
+      where: { id: contactId, tenantId: user.tenantId, deletedAt: null, AND: [await contactScope(user, prisma)] },
+      select: { id: true },
+    });
+    if (!ok) throw new ResourceNotFoundError();
   }
 
   // ─── POST /api/v1/opportunities ───────────────────────────────────
@@ -75,6 +87,7 @@ export function createOpportunitiesRouter(prisma: PrismaClient): Router {
           select: { id: true },
         });
         if (!leadVisible) throw new ValidationError('Invalid lead.');
+        await assertContactVisible(req, contactId);
 
         const opportunity = await opportunityService.createOpportunity(
           { tenantId, userId },
@@ -204,6 +217,7 @@ export function createOpportunitiesRouter(prisma: PrismaClient): Router {
         };
 
         await assertInScope(req);
+        await assertContactVisible(req, contactId);
         const opportunity = await opportunityService.updateOpportunity(
           { tenantId, userId },
           req.params.id,

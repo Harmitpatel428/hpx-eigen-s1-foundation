@@ -176,7 +176,8 @@ describe('F-OPP1 — cross-tenant leadId/contactId/ownerId', () => {
     const a = await seed();
     const b = await seed();
     const contact = await prisma.contact.create({ data: { tenantId: b.tenantId, firstName: 'C', lastName: 'X' } });
-    expect((await call('POST', '', a.owner.token, { leadId: a.lead.id, contactId: contact.id, title: 'x', value: 1 })).status).toBe(400);
+    // Non-admin: a contact outside contactScope (here: another tenant's) is 404, like any out-of-view contact.
+    expect((await call('POST', '', a.owner.token, { leadId: a.lead.id, contactId: contact.id, title: 'x', value: 1 })).status).toBe(404);
     expect((await call('POST', '', a.owner.token, { leadId: a.lead.id, ownerId: b.owner.user.id, title: 'x', value: 1 })).status).toBe(400);
   });
 
@@ -184,7 +185,7 @@ describe('F-OPP1 — cross-tenant leadId/contactId/ownerId', () => {
     const a = await seed();
     const b = await seed();
     const contact = await prisma.contact.create({ data: { tenantId: b.tenantId, firstName: 'C', lastName: 'X' } });
-    expect((await call('PUT', `/${a.opp.id}`, a.owner.token, { contactId: contact.id })).status).toBe(400);
+    expect((await call('PUT', `/${a.opp.id}`, a.owner.token, { contactId: contact.id })).status).toBe(404);
     expect((await call('PUT', `/${a.opp.id}`, a.owner.token, { ownerId: b.owner.user.id })).status).toBe(400);
     const row = await prisma.opportunity.findUnique({ where: { id: a.opp.id } });
     expect(row?.contactId).toBeNull();
