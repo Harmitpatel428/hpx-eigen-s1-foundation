@@ -274,7 +274,10 @@ describe('D. adversarial — ids, filters, pagination and tenant boundaries', ()
     expect(ids(await call('GET', `/leads?pageSize=200&ownerId=${W.exB.id}`, W.exA.token))).toEqual([]);
     expect(ids(await call('GET', '/leads?pageSize=200&ownerId=UNASSIGNED', W.exA.token))).toEqual([]);
     expect(ids(await call('GET', `/leads?pageSize=200&roleId=${W.R.salesExec}`, W.exA.token))).toEqual([W.L.A1.id, W.L.A2.id, W.L.A3.id].sort());
-    expect(ids(await call('GET', '/leads?pageSize=200&search=B1', W.exA.token))).toEqual([]);
+    // Search the company "B1 Co" (a space cannot occur in the random-hex fixture emails) and prove the
+    // term does hit B1 for a caller who may see it, so the empty result is a real denial.
+    expect(ids(await call('GET', '/leads?pageSize=200&search=B1%20Co', W.exB.token))).toContain(W.L.B1.id);
+    expect(ids(await call('GET', '/leads?pageSize=200&search=B1%20Co', W.exA.token))).toEqual([]);
     expect(leadIdsOf(await call('GET', `/lead-activities?filter=ALL&pageSize=200&ownerId=${W.exB.id}`, W.exA.token))).toEqual([]);
   });
 
@@ -336,6 +339,42 @@ describe('A. roles are additive; changes reach an open session on the next reque
     expect((await W.removeRole(W.R.docExec, me.id)).status).toBe(204);
     expect((await call('GET', '/documentation/cases', me.token)).status).toBe(403);
     expect((await prisma.userRole.findMany({ where: { userId: me.id } })).map(r => r.roleId)).toEqual([W.R.salesExec]);
+  });
+
+  it('Organization Admin + Sales Executive: removing the admin role narrows the same token on its next request', async () => {
+    const me = await W.mkUser('adminNarrow', W.sales);
+    expect((await W.addRole(W.R.salesExec, me.id)).status).toBe(201);
+    expect((await W.addRole(W.R.orgAdmin, me.id, ScopeType.ORGANIZATION)).status).toBe(201);
+    const own = await prisma.lead.create({ data: { tenantId: W.tenantId, firstName: 'Narrow', lastName: 'Own', ownerId: me.id } });
+    try {
+      const all = ids(await call('GET', '/leads?pageSize=200', me.token));
+      expect(all).toEqual(expect.arrayContaining([own.id, W.L.A1.id, W.L.B1.id, W.L.D1.id, W.L.U.id]));
+      expect((await call('GET', `/leads/${W.L.B1.id}`, me.token)).status).toBe(200);
+
+      expect((await W.removeRole(W.R.orgAdmin, me.id)).status).toBe(204);
+      expect(ids(await call('GET', '/leads?pageSize=200', me.token))).toEqual([own.id]);
+      expect((await call('GET', `/leads/${W.L.B1.id}`, me.token)).status).toBe(404);
+    } finally {
+      await prisma.lead.deleteMany({ where: { id: own.id } });
+    }
+  });
+
+  it('Sales Manager marker: removing the role drops assigned-by-me leads on the same token\'s next request', async () => {
+    const me = await W.mkUser('markerDrop', W.sales);
+    expect((await W.addRole(W.R.salesMgr, me.id)).status).toBe(201);
+    expect((await W.addRole(W.R.salesExec, me.id)).status).toBe(201);   // keeps lead:view after the removal
+    const assigned = await prisma.lead.create({ data: { tenantId: W.tenantId, firstName: 'Marker', lastName: 'Assigned', ownerId: W.exA.id, managerId: me.id } });
+    try {
+      expect(ids(await call('GET', '/leads?pageSize=200', me.token))).toEqual([assigned.id]);
+      expect((await call('GET', `/leads/${assigned.id}`, me.token)).status).toBe(200);
+
+      expect((await W.removeRole(W.R.salesMgr, me.id)).status).toBe(204);
+      expect((await call('GET', '/leads?pageSize=200', me.token)).status).toBe(200);
+      expect(ids(await call('GET', '/leads?pageSize=200', me.token))).toEqual([]);
+      expect((await call('GET', `/leads/${assigned.id}`, me.token)).status).toBe(404);
+    } finally {
+      await prisma.lead.deleteMany({ where: { id: assigned.id } });
+    }
   });
 
   it('two concurrent adds of the same role leave exactly one UserRole row', async () => {
