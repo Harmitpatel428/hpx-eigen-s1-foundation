@@ -528,4 +528,20 @@ describe('F. a lead created or imported without an owner defaults to its non-adm
     expect((await row(c.id))!.ownerId).toBe(W.exA.id);
     expect((await row(i.id))!.ownerId).not.toBeNull();
   });
+
+  it('(e) non-admin POST /leads with an explicit ownerId (another active tenant user) keeps that owner', async () => {
+    const email = `fe-${uid().slice(0, 6)}@vis.invalid`;
+    const c = await call('POST', '/leads', W.exA.token, { firstName: 'Fe', lastName: 'Explicit', email, ownerId: W.exB.id });
+    expect(c.status).toBe(201);
+    expect((await row(c.body.data.id))!.ownerId).toBe(W.exB.id);
+  });
+
+  it('(f) non-admin import row naming an invalid (non-id) owner lands on the importer', async () => {
+    const email = `ff-${uid().slice(0, 6)}@vis.invalid`;
+    const r = await call('POST', '/leads/import', W.exA.token, { rows: [{ firstName: 'Ff', lastName: 'Imported', email, ownerId: 'someone@else.invalid' }] });
+    expect(r.status).toBe(200);
+    const l = (await byEmail(email))!;
+    expect(l.ownerId).toBe(W.exA.id);
+    expect(await listIds(W.exA.token)).toContain(l.id);
+  });
 });

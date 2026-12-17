@@ -174,6 +174,8 @@ describe('POST /documentation/cases (manual New Case) honours the view-all polic
       expect(r.status).not.toBe(201);
       expect(await prisma.docCase.count({ where: { leadId: foreign.id } })).toBe(0);
     } finally {
+      // A regression could have created a case on the foreign lead: remove it before the lead.
+      await prisma.docCase.deleteMany({ where: { leadId: foreign.id } });
       await prisma.lead.deleteMany({ where: { tenantId: t2 } });
       await prisma.tenant.deleteMany({ where: { id: t2 } });
     }
