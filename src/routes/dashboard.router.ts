@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
+import { parentLeadScope } from '../utils/lead-scope.helper';
 
 interface AuthenticatedRequest extends Request {
   user: {
@@ -118,7 +119,7 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
       let metrics: Record<string, unknown>;
       switch (deptType) {
         case 'SALES':
-          metrics = await getSalesMetrics(prisma, tenantId);
+          metrics = await getSalesMetrics(prisma, tenantId, await parentLeadScope((authReq as any).user, prisma));
           break;
         case 'PROCESS':
           metrics = await getProcessMetrics(prisma, tenantId);
@@ -127,7 +128,7 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
           metrics = await getDocumentationMetrics(prisma, tenantId);
           break;
         default:
-          metrics = await getSalesMetrics(prisma, tenantId);
+          metrics = await getSalesMetrics(prisma, tenantId, await parentLeadScope((authReq as any).user, prisma));
       }
 
       return res.json({
@@ -155,82 +156,57 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
 
 // ─── SALES METRICS (Real data from existing schema) ─────────────────
 
-async function getSalesMetrics(prisma: PrismaClient, tenantId: string) {
+/** `leadScope` from parentLeadScope: non-admins aggregate only opportunities on leads in their view ({} = admin). */
+async function getSalesMetrics(prisma: PrismaClient, tenantId: string, leadScope: Prisma.OpportunityWhereInput) {
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  const scoped = { tenantId, ...leadScope };
+  const open: Prisma.OpportunityWhereInput = { ...scoped, stage: { notIn: ['CLOSED_WON', 'CLOSED_LOST'] } };
+  const recent: Prisma.OpportunityWhereInput = { ...scoped, createdAt: { gte: ninetyDaysAgo } };
 
   const [
     pipelineAgg,
     activeDeals,
-    winRateResult,
-    velocityResult,
+    recentCount,
+    recentWon,
+    wonRecent,
     byStage
   ] = await Promise.all([
     // Pipeline value: sum of open opportunities
-    prisma.opportunity.aggregate({
-      where: {
-        tenantId,
-        stage: { notIn: ['CLOSED_WON', 'CLOSED_LOST'] }
-      },
-      _sum: { value: true }
-    }),
+    prisma.opportunity.aggregate({ where: open, _sum: { value: true } }),
 
     // Active deals count
-    prisma.opportunity.count({
-      where: {
-        tenantId,
-        stage: { notIn: ['CLOSED_WON', 'CLOSED_LOST'] }
-      }
-    }),
+    prisma.opportunity.count({ where: open }),
 
     // Win rate (last 90 days)
-    prisma.$queryRaw<{ win_rate: number }[]>`
-      SELECT 
-        CASE 
-          WHEN COUNT(*) = 0 THEN 0
-          ELSE ROUND(
-            COUNT(*) FILTER (WHERE stage = 'CLOSED_WON') * 100.0 / COUNT(*), 
-            2
-          )
-        END as win_rate
-      FROM "Opportunity"
-      WHERE "tenantId" = ${tenantId}::uuid
-      AND "createdAt" >= ${ninetyDaysAgo}
-    `,
+    prisma.opportunity.count({ where: recent }),
+    prisma.opportunity.count({ where: { ...recent, stage: 'CLOSED_WON' } }),
 
-    // Average velocity: days from created → closed (WON only, last 90 days)
-    prisma.$queryRaw<{ avg_velocity: number }[]>`
-      SELECT 
-        COALESCE(
-          AVG(
-            EXTRACT(EPOCH FROM ("closedAt" - "createdAt")) / 86400
-          ), 
-          0
-        ) as avg_velocity
-      FROM "Opportunity"
-      WHERE "tenantId" = ${tenantId}::uuid
-      AND stage = 'CLOSED_WON'
-      AND "closedAt" IS NOT NULL
-      AND "createdAt" >= ${ninetyDaysAgo}
-    `,
+    // Average velocity: days from created → closed (WON only, last 90 days).
+    // ponytail: averaged in app over the 90-day won rows; move back to SQL if that set gets large.
+    prisma.opportunity.findMany({
+      where: { ...recent, stage: 'CLOSED_WON', closedAt: { not: null } },
+      select: { createdAt: true, closedAt: true }
+    }),
 
     // Per-stage breakdown of open pipeline — lets the frontend render the
     // momentum bars without fetching every opportunity row
     prisma.opportunity.groupBy({
       by: ['stage'],
-      where: {
-        tenantId,
-        stage: { notIn: ['CLOSED_WON', 'CLOSED_LOST'] }
-      },
+      where: open,
       _count: { _all: true },
       _sum: { value: true }
     })
   ]);
 
+  const avgDays = wonRecent.length
+    ? wonRecent.reduce((s, o) => s + (o.closedAt!.getTime() - o.createdAt.getTime()), 0) / wonRecent.length / 86_400_000
+    : 0;
+
   return {
     pipelineValue: pipelineAgg?._sum?.value?.toNumber() ?? 0,
     activeDeals,
-    winRate: Number(winRateResult[0]?.win_rate ?? 0),
-    avgVelocity: Math.round(Number(velocityResult[0]?.avg_velocity ?? 0)),
+    winRate: recentCount ? Math.round((recentWon * 10_000) / recentCount) / 100 : 0,
+    avgVelocity: Math.round(avgDays),
     currency: 'INR',
     pipelineByStage: byStage.map(g => ({
       stage: g.stage,

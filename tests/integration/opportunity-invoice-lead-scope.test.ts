@@ -28,10 +28,10 @@ const tenants: string[] = [];
 const ipSeq = { n: crypto.randomBytes(2).readUInt16BE(0) };
 const testIp = () => { const n = ipSeq.n++ % 65536; return `10.${(n >> 8) & 0xff}.${n & 0xff}.13`; };
 
-async function call(method: string, path: string, token: string, body?: unknown) {
+async function call(method: string, path: string, token: string, body?: unknown, extra: Record<string, string> = {}) {
   const res = await fetch(`${baseUrl}/api/v1${path}`, {
     method,
-    headers: { 'X-Forwarded-For': testIp(), Authorization: `Bearer ${token}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    headers: { 'X-Forwarded-For': testIp(), Authorization: `Bearer ${token}`, ...extra, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -124,6 +124,7 @@ afterAll(async () => {
     await prisma.role.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.notification.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.user.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.department.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.tenant.deleteMany({ where: { id: tenantId } }).catch(() => {});
   }
   await Promise.all([prisma.$disconnect(), appPrisma.$disconnect()]);
@@ -353,5 +354,49 @@ describe('I-4 activities — non-admin (activity:* at ORGANIZATION); every activ
     expect((await call('GET', `/activities/${aB.id}`, W.admin.token)).status).toBe(200);
     expect((await call('PUT', `/activities/${aB.id}`, W.admin.token, { notes: 'admin' })).status).toBe(200);
     expect((await call('POST', '/activities', W.admin.token, { opportunityId: W.oB.id, type: 'CALL', subject: 'adm' })).status).toBe(201);
+  });
+});
+
+describe('I-5 analytics — sums/counts over opportunities follow the lead filter (opportunity:view: Sales Manager + Sales Executive presets)', () => {
+  let h: Record<string, string>;
+  beforeAll(async () => {
+    // A won deal on exB's lead: 10 days created→closed, one completed PROSPECTING stage of 10 days.
+    const day = 86_400_000; const now = Date.now();
+    const won = await prisma.opportunity.create({ data: {
+      tenantId: W.tenantId, leadId: W.LB.id, ownerId: W.exB.id, title: 'oBw', value: 500, stage: 'CLOSED_WON',
+      createdAt: new Date(now - 10 * day), closedAt: new Date(now),
+    } });
+    await prisma.pipeline.create({ data: { tenantId: W.tenantId, opportunityId: won.id, stage: 'PROSPECTING', enteredAt: new Date(now - 10 * day), exitedAt: new Date(now) } });
+    await prisma.pipeline.create({ data: { tenantId: W.tenantId, opportunityId: won.id, stage: 'CLOSED_WON', enteredAt: new Date(now) } });
+    const sales = await prisma.department.create({ data: { tenantId: W.tenantId, name: 'Sales' } });
+    await prisma.user.updateMany({ where: { id: { in: [W.exA.id, W.admin.id] } }, data: { departmentId: sales.id } });
+    h = { 'x-department-id': sales.id };
+  });
+
+  it('GET /dashboard/metrics (Sales): non-admin totals cover only own-lead opportunities', async () => {
+    const r = await call('GET', '/dashboard/metrics', W.exA.token, undefined, h);
+    expect(r.status).toBe(200);
+    const { pipelineValue, activeDeals, winRate, avgVelocity, pipelineByStage } = r.body.data;
+    expect({ pipelineValue, activeDeals, winRate, avgVelocity, pipelineByStage })
+      .toEqual({ pipelineValue: 1000, activeDeals: 1, winRate: 0, avgVelocity: 0, pipelineByStage: [{ stage: 'PROSPECTING', count: 1, value: 1000 }] });
+  });
+
+  it('GET /analytics/pipeline/analytics and /velocity: non-admin totals cover only own-lead opportunities', async () => {
+    const a = await call('GET', '/analytics/pipeline/analytics', W.exA.token);
+    expect(a.status).toBe(200);
+    expect([a.body.totalActiveOpportunities, a.body.totalPipelineValue, a.body.byStage.PROSPECTING, a.body.byStage.CLOSED_WON, a.body.closureStats, a.body.stageVelocity])
+      .toEqual([1, '1000.00', 1, 0, { won: 0, lost: 0, winRate: 0 }, []]);
+    const v = await call('GET', '/analytics/pipeline/velocity', W.exA.token);
+    expect([v.status, v.body.velocity]).toEqual([200, []]);
+  });
+
+  it('Organization Admin totals unchanged (tenant-wide)', async () => {
+    const d = (await call('GET', '/dashboard/metrics', W.admin.token, undefined, h)).body.data;
+    expect([d.pipelineValue, d.activeDeals, d.winRate, d.avgVelocity, d.pipelineByStage])
+      .toEqual([3000, 3, 25, 10, [{ stage: 'PROSPECTING', count: 3, value: 3000 }]]);
+    const a = (await call('GET', '/analytics/pipeline/analytics', W.admin.token)).body;
+    expect([a.totalActiveOpportunities, a.totalPipelineValue, a.byStage.PROSPECTING, a.byStage.CLOSED_WON, a.closureStats, a.stageVelocity])
+      .toEqual([3, '3000.00', 3, 1, { won: 1, lost: 0, winRate: 100 }, [{ stage: 'PROSPECTING', avgDays: 10, count: 1 }]]);
+    expect((await call('GET', '/analytics/pipeline/velocity', W.admin.token)).body.velocity).toEqual([{ stage: 'PROSPECTING', avgDays: 10, count: 1 }]);
   });
 });

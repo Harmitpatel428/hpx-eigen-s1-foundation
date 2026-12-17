@@ -32,7 +32,9 @@ export function createPipelineRouter(prisma: PrismaClient): Router {
   router.get('/analytics', authMiddleware, permissionMiddleware('opportunity:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, tenantId } = (req as AuthenticatedRequest).user;
-      const analytics = await pipelineService.getPipelineAnalytics({ tenantId, userId });
+      const analytics = await pipelineService.getPipelineAnalytics(
+        { tenantId, userId }, await parentLeadScope((req as AuthenticatedRequest).user, prisma),
+      );
       res.json(analytics);
     } catch (err) {
       next(err);
@@ -67,7 +69,9 @@ export function createPipelineRouter(prisma: PrismaClient): Router {
   router.get('/velocity', authMiddleware, permissionMiddleware('opportunity:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, tenantId } = (req as AuthenticatedRequest).user;
-      const velocity = await pipelineService.getStageVelocity({ tenantId, userId });
+      const velocity = await pipelineService.getStageVelocity(
+        { tenantId, userId }, await parentLeadScope((req as AuthenticatedRequest).user, prisma),
+      );
       res.json({ velocity });
     } catch (err) {
       next(err);

@@ -73,11 +73,12 @@ export class PipelineService {
   }
 
   /** Compute stage velocity metrics — average days per stage */
-  async getStageVelocity(ctx: TenantContext) {
+  async getStageVelocity(ctx: TenantContext, leadScope: Prisma.OpportunityWhereInput = {}) {
     const records = await this.prisma.pipeline.findMany({
       where: {
         tenantId: ctx.tenantId,
-        exitedAt: { not: null }
+        exitedAt: { not: null },
+        opportunity: { is: leadScope }
       },
       select: {
         stage: true,
@@ -110,7 +111,7 @@ export class PipelineService {
    * Compute comprehensive pipeline analytics for the tenant's dashboard.
    * Aggregates opportunity counts, values, closure rates, and velocity.
    */
-  async getPipelineAnalytics(ctx: TenantContext): Promise<PipelineAnalytics> {
+  async getPipelineAnalytics(ctx: TenantContext, leadScope: Prisma.OpportunityWhereInput = {}): Promise<PipelineAnalytics> {
     const activeStages: OpportunityStage[] = [
       OpportunityStage.PROSPECTING,
       OpportunityStage.QUALIFICATION,
@@ -120,7 +121,7 @@ export class PipelineService {
 
     // Fetch all non-deleted opportunities for the tenant
     const opportunities = await this.prisma.opportunity.findMany({
-      where: { tenantId: ctx.tenantId, deletedAt: { equals: null } },
+      where: { tenantId: ctx.tenantId, deletedAt: { equals: null }, ...leadScope },
       select: { stage: true, value: true }
     });
 
@@ -152,7 +153,7 @@ export class PipelineService {
     const winRate = totalClosed > 0 ? Math.round((won / totalClosed) * 100) : 0;
 
     // Stage velocity
-    const stageVelocity = await this.getStageVelocity(ctx);
+    const stageVelocity = await this.getStageVelocity(ctx, leadScope);
 
     return {
       totalActiveOpportunities,
