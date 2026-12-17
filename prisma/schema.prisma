@@ -215,12 +215,9 @@ model Role {
   tenantId  String    @db.Uuid
   name      String
   isSystem  Boolean   @default(false)
-  // Stable identity of a seeded preset role (e.g. sales_manager); null for custom roles. The seed
-  // grants by this key, never by display name, so a renamed preset keeps its grants. Access-control
-  // code never reads it.
+  // presetKey and allowedScopes are INERT since the 2026-12-17 revert: seed, assignment and
+  // permission resolution no longer read them. To be dropped in a later migration.
   presetKey String?
-  // Scopes this role may be assigned at. Assignment rejects any other scope; permission resolution
-  // caps an existing assignment at the widest scope listed here.
   allowedScopes ScopeType[] @default([OWN, TEAM, DEPARTMENT, ORGANIZATION])
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
