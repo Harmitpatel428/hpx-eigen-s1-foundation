@@ -152,10 +152,30 @@ describe('Documentation Executive without view-all and without ownership', () =>
   });
 });
 
-describe('pin: POST /documentation/cases (manual New Case) for a Doc Manager on a Sales-owned lead it does not own', () => {
-  it('current behaviour: 404 (lead outside the manager\'s own lead view)', async () => {
+describe('POST /documentation/cases (manual New Case) honours the view-all policy', () => {
+  it('Doc Manager (view-all) can open a case on a Sales-owned lead it does not own: 201', async () => {
     const r = await call('POST', '/documentation/cases', docMgr.token, { leadId: freeLeadId });
-    expect(r.status).toBe(404);
-    expect(await prisma.docCase.count({ where: { leadId: freeLeadId } })).toBe(0);
+    expect(r.status).toBe(201);
+    expect(await prisma.docCase.count({ where: { leadId: freeLeadId } })).toBe(1);
+  });
+
+  it('Doc Executive (no view-all) on a lead it cannot see: 404, nothing created', async () => {
+    const lead = await prisma.lead.create({ data: { tenantId, firstName: 'execprobe', lastName: 'Gate', ownerId: salesExec.id } });
+    expect((await call('POST', '/documentation/cases', docExec.token, { leadId: lead.id })).status).toBe(404);
+    expect(await prisma.docCase.count({ where: { leadId: lead.id } })).toBe(0);
+  });
+
+  it('Doc Manager with a lead id from another tenant: not 201, nothing created', async () => {
+    const t2 = uid();
+    await prisma.tenant.create({ data: { id: t2, name: `doc-mgr-gate-x-${t2.slice(0, 8)}` } });
+    const foreign = await prisma.lead.create({ data: { tenantId: t2, firstName: 'foreign', lastName: 'Gate' } });
+    try {
+      const r = await call('POST', '/documentation/cases', docMgr.token, { leadId: foreign.id });
+      expect(r.status).not.toBe(201);
+      expect(await prisma.docCase.count({ where: { leadId: foreign.id } })).toBe(0);
+    } finally {
+      await prisma.lead.deleteMany({ where: { tenantId: t2 } });
+      await prisma.tenant.deleteMany({ where: { id: t2 } });
+    }
   });
 });
