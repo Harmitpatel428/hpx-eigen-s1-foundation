@@ -13,7 +13,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { LeadService, FOLLOW_UP_REQUIRED_STAGES } from '../services/lead.service';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { checkImportRateLimit, checkBulkOperationLimit } from '../services/auth/RateLimitService';
-import { buildOwnerFilter, buildAssigneeConjuncts, ScopeType } from '../utils/scope.helper';
+import { buildOwnerFilter, buildAssigneeConjuncts, isOrganizationAdmin, ScopeType } from '../utils/scope.helper';
 import { leadReadableViaCase, leadViaVisibleCaseWhere } from '../utils/doc-case-visibility.helper';
 import { assertLeadInScope, leadOwnerFilter } from '../utils/lead-scope.helper';
 import { phoneSearchCondition } from '../utils/phone-search.util';
@@ -283,7 +283,8 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             company,
             source,
             notes,
-            ownerId,
+            // No owner given: a non-admin creator owns its own lead (else it vanishes from them).
+            ownerId: ownerId ?? ((await isOrganizationAdmin(prisma, userId)) ? undefined : userId),
             score,
             stage,
             followUpDate,
@@ -368,7 +369,9 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
   const assignableLeadWhere = async (user: AuthenticatedRequest['user']): Promise<Prisma.LeadWhereInput> => {
     const own = await leadOwnerFilter(user, prisma);
     const viaCase = leadViaVisibleCaseWhere(user);
-    return viaCase ? { OR: [own, viaCase] } : own;
+    // `{}` (unrestricted, Organization Admin) must not go inside OR: Prisma drops an empty element, so the
+    // OR would match nothing and the admin could assign no lead at all.
+    return viaCase && Object.keys(own).length > 0 ? { OR: [own, viaCase] } : own;
   };
 
   // ─── POST /api/v1/leads/bulk-assign/preview ─────────────────────
@@ -797,11 +800,13 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           return out;
         };
 
+        // Ownerless import rows: a non-admin importer owns them (admin: stay unassigned for distribution).
+        const defaultOwnerId = (await isOrganizationAdmin(prisma, userId)) ? null : userId;
         const buildLeadData = (row: typeof rows[0]) => {
           const rowStage = (row.stage as LeadStage | undefined) ?? LeadStage.NEW;
           return {
           tenantId,
-          ownerId: row.ownerId && validOwnerIds.has(row.ownerId) ? row.ownerId : null,
+          ownerId: row.ownerId && validOwnerIds.has(row.ownerId) ? row.ownerId : defaultOwnerId,
           firstName: row.firstName,
           lastName: row.lastName,
           // Normalize empty strings to null so the partial unique index treats them

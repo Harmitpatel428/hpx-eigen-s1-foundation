@@ -32,6 +32,19 @@ export type LeadOwnerFilter =
 export const ASSIGNER_VISIBILITY_SLUG = 'lead:view:assigned-by-me';
 
 /**
+ * Organization Admin = caller currently holds a non-deleted isSystem role in its own tenant.
+ * Read on every call (UserRole/Role are not tenant-scoped by db.ts). Single source for the
+ * lead-scope widening above and the create/import "default owner to creator" rule.
+ */
+export async function isOrganizationAdmin(prisma: PrismaClient, userId: string): Promise<boolean> {
+  const admin = await prisma.userRole.findFirst({
+    where: { userId, role: { isSystem: true, deletedAt: null, tenant: { users: { some: { id: userId } } } } },
+    select: { roleId: true },
+  });
+  return !!admin;
+}
+
+/**
  * Build the ownerId where-clause fragment for a given ABAC scope.
  *
  * For TEAM and DEPARTMENT scopes, this fetches the member user IDs from the DB.
@@ -69,11 +82,7 @@ export async function buildOwnerFilter(
   // caller's own tenant.
   const sameTenant = { tenant: { users: { some: { id: userId } } } };
   if (includeManagerId && (scope === 'TEAM' || scope === 'DEPARTMENT' || scope === 'ORGANIZATION')) {
-    const admin = await prisma.userRole.findFirst({
-      where: { userId, role: { isSystem: true, deletedAt: null, ...sameTenant } },
-      select: { roleId: true },
-    });
-    if (!admin) scope = 'OWN';
+    if (!(await isOrganizationAdmin(prisma, userId))) scope = 'OWN';
   }
 
   switch (scope) {

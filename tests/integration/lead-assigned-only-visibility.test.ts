@@ -466,3 +466,66 @@ describe('E. writes and bulk endpoints never act on a lead outside the caller\'s
     expect(await prisma.opportunity.count({ where: { leadId: foreign.id } })).toBe(0);
   });
 });
+
+describe('F. a lead created or imported without an owner defaults to its non-admin creator', () => {
+  const row = (id: string) => prisma.lead.findUnique({ where: { id } });
+  const listIds = async (t: string) => ids(await call('GET', '/leads?limit=100', t));
+  const byEmail = (email: string) => prisma.lead.findFirst({ where: { tenantId: W.tenantId, email } });
+
+  it('(a) POST /leads with no ownerId: creator owns it and sees it; another executive does not', async () => {
+    const email = `fa-${uid().slice(0, 6)}@vis.invalid`;
+    const c = await call('POST', '/leads', W.exA.token, { firstName: 'Fa', lastName: 'Created', email });
+    expect(c.status).toBe(201);
+    const id = c.body.data.id as string;
+    expect((await row(id))!.ownerId).toBe(W.exA.id);
+    expect(await listIds(W.exA.token)).toContain(id);
+    expect((await call('GET', `/leads/${id}`, W.exA.token)).status).toBe(200);
+    expect(await listIds(W.exB.token)).not.toContain(id);
+    expect((await call('GET', `/leads/${id}`, W.exB.token)).status).toBe(404);
+  });
+
+  it('(b) POST /leads/import with no owner column: creator sees the row; another executive does not', async () => {
+    const email = `fb-${uid().slice(0, 6)}@vis.invalid`;
+    const r = await call('POST', '/leads/import', W.exA.token, { rows: [{ firstName: 'Fb', lastName: 'Imported', email }] });
+    expect(r.status).toBe(200);
+    const l = (await byEmail(email))!;
+    expect(l.ownerId).toBe(W.exA.id);
+    expect(await listIds(W.exA.token)).toContain(l.id);
+    expect((await call('GET', `/leads/${l.id}`, W.exA.token)).status).toBe(200);
+    expect(await listIds(W.exB.token)).not.toContain(l.id);
+    expect((await call('GET', `/leads/${l.id}`, W.exB.token)).status).toBe(404);
+  });
+
+  it('(c) Sales Manager imports ownerless rows then assigns one: assignee and manager see it, a third executive does not', async () => {
+    const e1 = `fc1-${uid().slice(0, 6)}@vis.invalid`, e2 = `fc2-${uid().slice(0, 6)}@vis.invalid`;
+    const r = await call('POST', '/leads/import', W.salesMgr.token, { rows: [
+      { firstName: 'Fc1', lastName: 'Mgr', email: e1 }, { firstName: 'Fc2', lastName: 'Mgr', email: e2 },
+    ] });
+    expect(r.status).toBe(200);
+    const [l1, l2] = [(await byEmail(e1))!, (await byEmail(e2))!];
+    expect(await listIds(W.salesMgr.token)).toEqual(expect.arrayContaining([l1.id, l2.id]));
+    const a = await call('POST', '/leads/bulk-assign', W.salesMgr.token, { mode: 'MANUAL', leadIds: [l1.id], userId: W.exA.id });
+    expect([a.status, a.body.data.count]).toEqual([200, 1]);
+    expect(await listIds(W.exA.token)).toContain(l1.id);
+    expect(await listIds(W.salesMgr.token)).toContain(l1.id);     // managerId + marker
+    expect(await listIds(W.exB.token)).not.toContain(l1.id);
+    expect((await call('GET', `/leads/${l1.id}`, W.exB.token)).status).toBe(404);
+    expect(await listIds(W.exA.token)).not.toContain(l2.id);       // the unassigned one stays the manager's
+  });
+
+  it('(d) Organization Admin create/import with no owner stays unassigned and distributable (regression guard)', async () => {
+    const eC = `fd1-${uid().slice(0, 6)}@vis.invalid`, eI = `fd2-${uid().slice(0, 6)}@vis.invalid`;
+    const before = (await call('GET', '/leads/assignment-summary', W.admin.token)).body.data.unassigned as number;
+    expect((await call('POST', '/leads', W.admin.token, { firstName: 'Fd1', lastName: 'Adm', email: eC })).status).toBe(201);
+    expect((await call('POST', '/leads/import', W.admin.token, { rows: [{ firstName: 'Fd2', lastName: 'Adm', email: eI }] })).status).toBe(200);
+    const [c, i] = [(await byEmail(eC))!, (await byEmail(eI))!];
+    expect([c.ownerId, i.ownerId]).toEqual([null, null]);
+    expect((await call('GET', '/leads/assignment-summary', W.admin.token)).body.data.unassigned).toBe(before + 2);
+    const m = await call('POST', '/leads/bulk-assign', W.admin.token, { mode: 'MANUAL', leadIds: [c.id], userId: W.exA.id });
+    expect([m.status, m.body.data.count]).toEqual([200, 1]);
+    const au = await call('POST', '/leads/bulk-assign', W.admin.token, { mode: 'AUTO', leadIds: [i.id], departmentId: W.sales });
+    expect([au.status, au.body.data.count]).toEqual([200, 1]);
+    expect((await row(c.id))!.ownerId).toBe(W.exA.id);
+    expect((await row(i.id))!.ownerId).not.toBeNull();
+  });
+});
