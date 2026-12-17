@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
-import { ContactService } from '../services/contact.service';
+import { ContactService, contactScope } from '../services/contact.service';
 import { ValidationError } from '../types/exceptions';
 import { buildOwnerFilter, ScopeType } from '../utils/scope.helper';
 
@@ -17,7 +17,6 @@ export function createContactsRouter(prisma: PrismaClient): Router {
     permissionMiddleware('contact:create'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const { userId, tenantId } = (req as AuthenticatedRequest).user;
         const { firstName, lastName, email, phone, title, company, leadId } = req.body as {
           firstName: string;
           lastName: string;
@@ -33,7 +32,7 @@ export function createContactsRouter(prisma: PrismaClient): Router {
         }
 
         const contact = await contactService.createContact(
-          { tenantId, userId },
+          (req as AuthenticatedRequest).user,
           { firstName, lastName, email, phone, title, company, leadId }
         );
 
@@ -76,10 +75,11 @@ export function createContactsRouter(prisma: PrismaClient): Router {
           prisma
         );
 
+        // Lead-linked contacts follow the parent lead's filter; lead-less ones keep the ownerId scope.
         const whereClause: Prisma.ContactWhereInput = {
           tenantId,
           deletedAt: { equals: null },
-          ...ownerFilter,
+          AND: [await contactScope((req as AuthenticatedRequest).user, prisma, ownerFilter)],
         };
 
         if (leadId) whereClause.leadId = leadId;
@@ -113,8 +113,7 @@ export function createContactsRouter(prisma: PrismaClient): Router {
     permissionMiddleware('contact:view'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const { userId, tenantId } = (req as AuthenticatedRequest).user;
-        const contact = await contactService.getContactById({ tenantId, userId }, req.params.id);
+        const contact = await contactService.getContactById((req as AuthenticatedRequest).user, req.params.id);
         res.json(contact);
       } catch (err) {
         next(err);
@@ -130,7 +129,6 @@ export function createContactsRouter(prisma: PrismaClient): Router {
     permissionMiddleware('contact:edit'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const { userId, tenantId } = (req as AuthenticatedRequest).user;
         const { firstName, lastName, email, phone, title, company, leadId } = req.body as {
           firstName?: string;
           lastName?: string;
@@ -142,7 +140,7 @@ export function createContactsRouter(prisma: PrismaClient): Router {
         };
 
         const contact = await contactService.updateContact(
-          { tenantId, userId },
+          (req as AuthenticatedRequest).user,
           req.params.id,
           { firstName, lastName, email, phone, title, company, leadId }
         );
@@ -162,8 +160,7 @@ export function createContactsRouter(prisma: PrismaClient): Router {
     permissionMiddleware('contact:delete'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const { userId, tenantId } = (req as AuthenticatedRequest).user;
-        await contactService.deleteContact({ tenantId, userId }, req.params.id);
+        await contactService.deleteContact((req as AuthenticatedRequest).user, req.params.id);
         res.status(204).send();
       } catch (err) {
         next(err);
