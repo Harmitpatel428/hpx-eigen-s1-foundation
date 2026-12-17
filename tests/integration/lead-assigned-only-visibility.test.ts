@@ -557,12 +557,34 @@ describe('F. a lead created or imported without an owner defaults to its non-adm
     expect((await row(blank.body.data.id))!.ownerId).toBeNull();
   });
 
-  it('(f) non-admin import row naming an invalid (non-id) owner lands on the importer', async () => {
-    const email = `ff-${uid().slice(0, 6)}@vis.invalid`;
-    const r = await call('POST', '/leads/import', W.exA.token, { rows: [{ firstName: 'Ff', lastName: 'Imported', email, ownerId: 'someone@else.invalid' }] });
+  it('(f) non-admin import: a row naming any other owner (non-id text, a foreign active user\'s id) is a per-row error, not written; ownerless / self rows land on the importer', async () => {
+    const e = [1, 2, 3, 4].map(n => `ff${n}-${uid().slice(0, 6)}@vis.invalid`);
+    const r = await call('POST', '/leads/import', W.exA.token, { rows: [
+      { firstName: 'Ff1', lastName: 'Imported', email: e[0], ownerId: 'someone@else.invalid' },
+      { firstName: 'Ff2', lastName: 'Imported', email: e[1], ownerId: W.exB.id },
+      { firstName: 'Ff3', lastName: 'Imported', email: e[2] },
+      { firstName: 'Ff4', lastName: 'Imported', email: e[3], ownerId: W.exA.id },
+    ] });
     expect(r.status).toBe(200);
-    const l = (await byEmail(email))!;
-    expect(l.ownerId).toBe(W.exA.id);
-    expect(await listIds(W.exA.token)).toContain(l.id);
+    expect(r.body.data.imported).toBe(2);
+    expect((r.body.data.errors as any[]).map(x => x.row).sort()).toEqual([1, 2]);
+    expect([await byEmail(e[0]!), await byEmail(e[1]!)]).toEqual([null, null]);
+    for (const em of [e[2]!, e[3]!]) {
+      const l = (await byEmail(em))!;
+      expect(l.ownerId).toBe(W.exA.id);
+      expect(await listIds(W.exA.token)).toContain(l.id);
+    }
+    // Only a foreign-owner row → every row failed → the existing 400 summary, nothing written.
+    const only = `ff5-${uid().slice(0, 6)}@vis.invalid`;
+    const r2 = await call('POST', '/leads/import', W.exA.token, { rows: [{ firstName: 'Ff5', lastName: 'Imported', email: only, ownerId: W.exB.id }] });
+    expect([r2.status, r2.body.error?.code]).toEqual([400, 'IMPORT_VALIDATION_FAILED']);
+    expect(await byEmail(only)).toBeNull();
+  });
+
+  it('(f2) Organization Admin import keeps a row\'s explicit owner (unchanged)', async () => {
+    const email = `ff6-${uid().slice(0, 6)}@vis.invalid`;
+    const r = await call('POST', '/leads/import', W.admin.token, { rows: [{ firstName: 'Ff6', lastName: 'Imported', email, ownerId: W.exB.id }] });
+    expect([r.status, r.body.data.imported]).toEqual([200, 1]);
+    expect((await byEmail(email))!.ownerId).toBe(W.exB.id);
   });
 });

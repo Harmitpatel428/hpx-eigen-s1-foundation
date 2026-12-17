@@ -698,6 +698,17 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         // A foreign/unknown UUID fails the row loudly instead of silently
         // reassigning (or silently dropping) ownership. Non-UUID text (e.g. an
         // email column from an external file) maps to unassigned below.
+        // A non-admin may only import leads it owns: any other non-empty owner fails the row.
+        const isAdmin = await isOrganizationAdmin(prisma, userId);
+        if (!isAdmin) {
+          for (const i of stillValidIdx()) {
+            const oid = rows[i]!.ownerId;
+            if (oid && oid !== userId) {
+              rowErrors.push({ row: i + 1, message: 'You can only import leads owned by yourself.' });
+              invalidRowIndices.add(i);
+            }
+          }
+        }
         const ownerCandidates = [...new Set(stillValidIdx()
           .map((i) => rows[i]!.ownerId)
           .filter((v): v is string => !!v && UUID_RE.test(v)))];
@@ -805,7 +816,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         };
 
         // Ownerless import rows: a non-admin importer owns them (admin: stay unassigned for distribution).
-        const defaultOwnerId = (await isOrganizationAdmin(prisma, userId)) ? null : userId;
+        const defaultOwnerId = isAdmin ? null : userId;
         const buildLeadData = (row: typeof rows[0]) => {
           const rowStage = (row.stage as LeadStage | undefined) ?? LeadStage.NEW;
           return {
