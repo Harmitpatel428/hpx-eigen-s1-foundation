@@ -74,7 +74,6 @@ export class OrgInitService {
       data: {
         tenantId,
         name: DEFAULT_ADMIN_ROLE_NAME,
-        presetKey: 'org_admin', // stable identity the seed grants by (never the display name)
         isSystem: true,
       }
     });
