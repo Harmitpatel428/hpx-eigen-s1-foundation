@@ -12,6 +12,7 @@ function makePrismaMock() {
       findMany: jest.fn(),
       update: jest.fn()
     },
+    opportunity: { findFirst: jest.fn().mockResolvedValue({ id: 'opp-1' }) },
     auditLog: {
       findFirst: jest.fn().mockResolvedValue(null),
       count: jest.fn().mockResolvedValue(0),

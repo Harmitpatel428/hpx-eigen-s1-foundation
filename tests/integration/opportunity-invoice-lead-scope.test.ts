@@ -44,6 +44,7 @@ const PERMS = [
   'opportunity:view', 'opportunity:create', 'opportunity:edit', 'opportunity:delete',
   'invoice:view', 'invoice:create', 'invoice:edit', 'invoice:delete', 'lead:view',
   'payment:view', 'payment:create', 'payment:edit', 'payment:delete',
+  'activity:view', 'activity:create', 'activity:edit', 'activity:delete',
 ];
 
 async function mkWorld() {
@@ -112,6 +113,7 @@ afterAll(async () => {
     await prisma.session.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.auditLog.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.payment.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.activity.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.invoice.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.pipeline.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.opportunity.deleteMany({ where: { tenantId } }).catch(() => {});
@@ -290,5 +292,66 @@ describe('I-3 payments — non-admin (payment:* at ORGANIZATION); a payment reso
     expect(r.body.total).toBe(r.body.data.length);
     expect((await call('GET', `/payments/${pB.id}`, W.admin.token)).status).toBe(200);
     expect((await call('PATCH', `/payments/${pB.id}`, W.admin.token, { notes: 'admin' })).status).toBe(200);
+  });
+});
+
+describe('I-4 activities — non-admin (activity:* at ORGANIZATION); every activity hangs off an opportunity (opportunityId is required)', () => {
+  let aA: { id: string }; let aB: { id: string }; let aX: { id: string };
+  const mkAct = (opportunityId: string, userId: string, subject: string) =>
+    prisma.activity.create({ data: { tenantId: W.tenantId, opportunityId, userId, type: 'CALL', subject } });
+  beforeAll(async () => {
+    aA = await mkAct(W.oA.id, W.exA.id, 'aA');
+    aB = await mkAct(W.oB.id, W.exB.id, 'aB');
+    aX = await mkAct(W.oB.id, W.exA.id, 'aX'); // logged by exA, but on exB's lead: the lead decides
+  });
+
+  it('every list mode excludes activities on another user\'s lead; totals match', async () => {
+    for (const q of [`?opportunityId=${W.oB.id}`, `?opportunityId=${W.oX.id}`, `?actorUserId=${W.exB.id}`]) {
+      const r = await call('GET', `/activities${q}`, W.exA.token);
+      expect([q, r.status, ids(r), r.body.total]).toEqual([q, 200, [], 0]);
+    }
+    for (const q of ['', '?type=CALL', `?actorUserId=${W.exA.id}`]) {
+      const r = await call('GET', `/activities${q}`, W.exA.token);
+      expect([q, r.status, ids(r), r.body.total]).toEqual([q, 200, [aA.id], 1]);
+    }
+  });
+
+  it('POST with a foreign-lead (or cross-tenant / unknown) opportunityId → 404, nothing written', async () => {
+    for (const opportunityId of [W.oB.id, W.oX.id, uid()]) {
+      const r = await call('POST', '/activities', W.exA.token, { opportunityId, type: 'CALL', subject: `inj-${opportunityId.slice(0, 6)}` });
+      expect(r.status).toBe(404);
+      expect(await prisma.activity.count({ where: { subject: `inj-${opportunityId.slice(0, 6)}` } })).toBe(0);
+    }
+  });
+
+  it('GET / PUT / complete / DELETE an activity on a foreign-lead opportunity → 404, row unchanged', async () => {
+    for (const a of [aB, aX]) {
+      const before = await prisma.activity.findUnique({ where: { id: a.id } });
+      expect((await call('GET', `/activities/${a.id}`, W.exA.token)).status).toBe(404);
+      expect((await call('PUT', `/activities/${a.id}`, W.exA.token, { subject: 'Hacked' })).status).toBe(404);
+      expect((await call('POST', `/activities/${a.id}/complete`, W.exA.token)).status).toBe(404);
+      expect((await call('DELETE', `/activities/${a.id}`, W.exA.token)).status).toBe(404);
+      const after = await prisma.activity.findUnique({ where: { id: a.id } });
+      expect([after!.subject, after!.completedAt, after!.deletedAt]).toEqual([before!.subject, null, null]);
+      expect(after!.updatedAt).toEqual(before!.updatedAt);
+    }
+  });
+
+  it('own-lead activity: create, list by opportunity, read, edit, complete, delete still work', async () => {
+    const c = await call('POST', '/activities', W.exA.token, { opportunityId: W.oA.id, type: 'EMAIL', subject: 'own' });
+    expect(c.status).toBe(201);
+    expect(ids(await call('GET', `/activities?opportunityId=${W.oA.id}`, W.exA.token))).toEqual([aA.id, c.body.id].sort());
+    expect((await call('GET', `/activities/${aA.id}`, W.exA.token)).status).toBe(200);
+    expect((await call('PUT', `/activities/${c.body.id}`, W.exA.token, { subject: 'own2' })).body.subject).toBe('own2');
+    expect((await call('POST', `/activities/${c.body.id}/complete`, W.exA.token)).body.completedAt).not.toBeNull();
+    expect((await call('DELETE', `/activities/${c.body.id}`, W.exA.token)).status).toBe(204);
+  });
+
+  it('Organization Admin unchanged: lists, reads and logs against any lead\'s opportunity', async () => {
+    const r = await call('GET', `/activities?opportunityId=${W.oB.id}`, W.admin.token);
+    expect([ids(r), r.body.total]).toEqual([[aB.id, aX.id].sort(), 2]);
+    expect((await call('GET', `/activities/${aB.id}`, W.admin.token)).status).toBe(200);
+    expect((await call('PUT', `/activities/${aB.id}`, W.admin.token, { notes: 'admin' })).status).toBe(200);
+    expect((await call('POST', '/activities', W.admin.token, { opportunityId: W.oB.id, type: 'CALL', subject: 'adm' })).status).toBe(201);
   });
 });
