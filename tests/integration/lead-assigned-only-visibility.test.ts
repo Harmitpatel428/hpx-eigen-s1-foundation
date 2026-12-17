@@ -343,7 +343,8 @@ describe('A. roles are additive; changes reach an open session on the next reque
 
   it('Organization Admin + Sales Executive: removing the admin role narrows the same token on its next request', async () => {
     const me = await W.mkUser('adminNarrow', W.sales);
-    expect((await W.addRole(W.R.salesExec, me.id)).status).toBe(201);
+    // DEPARTMENT scope on the surviving role: only the isSystem check keeps it from widening the view.
+    expect((await W.addRole(W.R.salesExec, me.id, ScopeType.DEPARTMENT)).status).toBe(201);
     expect((await W.addRole(W.R.orgAdmin, me.id, ScopeType.ORGANIZATION)).status).toBe(201);
     const own = await prisma.lead.create({ data: { tenantId: W.tenantId, firstName: 'Narrow', lastName: 'Own', ownerId: me.id } });
     try {
