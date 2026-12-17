@@ -37,7 +37,6 @@ export function createRolesRouter(prisma: PrismaClient): Router {
           id: true,
           name: true,
           isSystem: true,
-          allowedScopes: true,
           createdAt: true,
           _count: { select: { users: true } },
         },
