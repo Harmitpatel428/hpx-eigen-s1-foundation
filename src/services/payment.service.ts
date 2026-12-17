@@ -3,6 +3,11 @@ import { AuditService } from './audit.service';
 import { ResourceNotFoundError } from '../types/exceptions';
 import { UserContext } from './invoice.service';
 import { ValidationError } from '../types/exceptions';
+import { orNotFound } from '../utils/atomic-scope';
+
+/** Payment → invoice → opportunity filter; `leadScope` from parentLeadScope ({} = Organization Admin, unchanged). */
+const viaInvoice = (leadScope: Prisma.OpportunityWhereInput) =>
+  ({ invoice: { is: { opportunity: { is: leadScope } } } });
 
 export interface CreatePaymentInput {
   invoiceId: string;
@@ -96,10 +101,10 @@ export class PaymentService {
       });
 
       if (invoice.status !== newInvoiceStatus) {
-        await tx.invoice.update({
-          where: { id: invoice.id },
+        await orNotFound(tx.invoice.update({
+          where: { id: invoice.id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
           data: { status: newInvoiceStatus }
-        });
+        }));
       }
 
       return p;
@@ -120,13 +125,15 @@ export class PaymentService {
 
   async listPayments(
     ctx: UserContext,
-    filters?: { invoiceId?: string; method?: PaymentMethod }
+    filters?: { invoiceId?: string; method?: PaymentMethod },
+    leadScope: Prisma.OpportunityWhereInput = {}
   ): Promise<Payment[]> {
     const { tenantId } = ctx;
 
     const where: Prisma.PaymentWhereInput = {
       tenantId,
-      deletedAt: { equals: null }
+      deletedAt: { equals: null },
+      ...viaInvoice(leadScope)
     };
 
     if (filters?.invoiceId) where.invoiceId = filters.invoiceId;
@@ -141,20 +148,13 @@ export class PaymentService {
   async updatePayment(
     ctx: UserContext,
     id: string,
-    data: UpdatePaymentInput
+    data: UpdatePaymentInput,
+    leadScope: Prisma.OpportunityWhereInput = {}
   ): Promise<Payment> {
-    const { tenantId, userId } = ctx;
+    const { tenantId } = ctx;
 
-    const existing = await this.prisma.payment.findFirst({
-      where: { id, tenantId, deletedAt: { equals: null } }
-    });
-
-    if (!existing) {
-      throw new ResourceNotFoundError();
-    }
-
-    const updated = await this.prisma.payment.update({
-      where: { id },
+    const updated = await orNotFound(this.prisma.payment.update({
+      where: { id, tenantId, deletedAt: null, ...viaInvoice(leadScope) },
       data: {
         amount: data.amount !== undefined ? data.amount : undefined,
         method: data.method !== undefined ? data.method : undefined,
@@ -167,14 +167,14 @@ export class PaymentService {
         attachmentUrl: data.attachmentUrl !== undefined ? data.attachmentUrl : undefined,
         paidAt: data.paidAt !== undefined ? data.paidAt : undefined
       }
-    });
+    }));
 
     return updated;
   }
 
-  async getPaymentById(ctx: UserContext, id: string): Promise<Payment> {
+  async getPaymentById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<Payment> {
     const payment = await this.prisma.payment.findFirst({
-      where: { id, tenantId: ctx.tenantId, deletedAt: { equals: null } }
+      where: { id, tenantId: ctx.tenantId, deletedAt: { equals: null }, ...viaInvoice(leadScope) }
     });
 
     if (!payment) {
@@ -183,14 +183,13 @@ export class PaymentService {
     return payment;
   }
 
-  async deletePayment(ctx: UserContext, id: string): Promise<void> {
+  async deletePayment(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<void> {
     const { tenantId, userId } = ctx;
-    await this.getPaymentById(ctx, id); // validates ownership and existence
 
-    await this.prisma.payment.update({
-      where: { id },
+    await orNotFound(this.prisma.payment.update({
+      where: { id, tenantId, deletedAt: null, ...viaInvoice(leadScope) },
       data: { deletedAt: new Date() }
-    });
+    }));
 
     await this.auditService.log({
       tenantId,

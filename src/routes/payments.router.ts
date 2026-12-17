@@ -29,7 +29,8 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
 
       const payments = await paymentService.listPayments(
         { tenantId, userId },
-        { method, invoiceId }
+        { method, invoiceId },
+        await parentLeadScope(user, prisma)
       );
 
       res.json({ data: payments, total: payments.length });
@@ -41,8 +42,9 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
   // ─── GET /api/v1/payments/:id ───────────────────────────────────────
   router.get('/:id', permissionMiddleware('payment:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { userId, tenantId } = (req as AuthenticatedRequest).user;
-      const payment = await paymentService.getPaymentById({ tenantId, userId }, req.params.id);
+      const user = (req as AuthenticatedRequest).user;
+      const { userId, tenantId } = user;
+      const payment = await paymentService.getPaymentById({ tenantId, userId }, req.params.id, await parentLeadScope(user, prisma));
       res.json(payment);
     } catch (err) {
       next(err);
@@ -109,7 +111,8 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
   // ─── PATCH /api/v1/payments/:id ─────────────────────────────────────
   router.patch('/:id', permissionMiddleware('payment:edit'), async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { userId, tenantId } = (req as AuthenticatedRequest).user;
+      const user = (req as AuthenticatedRequest).user;
+      const { userId, tenantId } = user;
       const {
         amount, method, referenceNumber, bankName, chequeNumber,
         status, receivedBy, notes, attachmentUrl, paidAt
@@ -136,7 +139,8 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
           notes,
           attachmentUrl,
           paidAt: paidAt ? new Date(paidAt) : undefined
-        }
+        },
+        await parentLeadScope(user, prisma)
       );
 
       res.json(payment);
@@ -148,8 +152,9 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
   // ─── DELETE /api/v1/payments/:id ────────────────────────────────────
   router.delete('/:id', permissionMiddleware('payment:delete'), async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { userId, tenantId } = (req as AuthenticatedRequest).user;
-      await paymentService.deletePayment({ tenantId, userId }, req.params.id);
+      const user = (req as AuthenticatedRequest).user;
+      const { userId, tenantId } = user;
+      await paymentService.deletePayment({ tenantId, userId }, req.params.id, await parentLeadScope(user, prisma));
       res.status(204).send();
     } catch (err) {
       next(err);

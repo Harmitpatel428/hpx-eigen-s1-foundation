@@ -43,7 +43,7 @@ const ids = (r: { body: any }) => ((r.body?.data ?? []) as any[]).map(x => x.id 
 const PERMS = [
   'opportunity:view', 'opportunity:create', 'opportunity:edit', 'opportunity:delete',
   'invoice:view', 'invoice:create', 'invoice:edit', 'invoice:delete', 'lead:view',
-  'payment:view', 'payment:create',
+  'payment:view', 'payment:create', 'payment:edit', 'payment:delete',
 ];
 
 async function mkWorld() {
@@ -244,5 +244,51 @@ describe('I-2 invoices — non-admin (invoice:* at ORGANIZATION)', () => {
     expect((await call('GET', `/invoices/${W.iB.id}`, W.admin.token)).status).toBe(200);
     expect((await call('PATCH', `/invoices/${W.iB.id}`, W.admin.token, { internalNotes: 'admin' })).status).toBe(200);
     expect((await call('POST', '/payments', W.admin.token, { invoiceId: W.iB.id, amount: 10 })).status).toBe(201);
+  });
+});
+
+describe('I-3 payments — non-admin (payment:* at ORGANIZATION); a payment resolves its lead via invoice → opportunity → lead', () => {
+  let pA: { id: string }; let pB: { id: string };
+  beforeAll(async () => {
+    pA = await prisma.payment.create({ data: { tenantId: W.tenantId, invoiceId: W.iA.id, amount: 1, notes: 'pA' } });
+    pB = await prisma.payment.create({ data: { tenantId: W.tenantId, invoiceId: W.iB.id, amount: 1, notes: 'pB' } });
+  });
+
+  it('list shows only payments whose invoice lead is own; total matches; ?invoiceId=<foreign> empty', async () => {
+    const r = await call('GET', '/payments', W.exA.token);
+    expect(r.status).toBe(200);
+    expect(ids(r)).toContain(pA.id);
+    expect(ids(r)).not.toContain(pB.id);
+    expect((r.body.data as any[]).every(x => x.invoiceId === W.iA.id)).toBe(true);
+    expect(r.body.total).toBe(r.body.data.length);
+    const foreign = await call('GET', `/payments?invoiceId=${W.iB.id}`, W.exA.token);
+    expect([ids(foreign), foreign.body.total]).toEqual([[], 0]);
+  });
+
+  it('GET / PATCH / DELETE a foreign-lead payment → 404, row unchanged', async () => {
+    const before = await prisma.payment.findUnique({ where: { id: pB.id } });
+    expect((await call('GET', `/payments/${pB.id}`, W.exA.token)).status).toBe(404);
+    expect((await call('PATCH', `/payments/${pB.id}`, W.exA.token, { notes: 'Hacked', status: 'CANCELLED' })).status).toBe(404);
+    expect((await call('DELETE', `/payments/${pB.id}`, W.exA.token)).status).toBe(404);
+    const after = await prisma.payment.findUnique({ where: { id: pB.id } });
+    expect([after!.notes, after!.status, after!.deletedAt]).toEqual(['pB', before!.status, null]);
+    expect(after!.updatedAt).toEqual(before!.updatedAt);
+  });
+
+  it('own payment: read, edit, delete still work', async () => {
+    expect((await call('GET', `/payments/${pA.id}`, W.exA.token)).status).toBe(200);
+    const e = await call('PATCH', `/payments/${pA.id}`, W.exA.token, { notes: 'mine' });
+    expect([e.status, e.body.notes]).toEqual([200, 'mine']);
+    const extra = await prisma.payment.create({ data: { tenantId: W.tenantId, invoiceId: W.iA.id, amount: 1 } });
+    expect((await call('DELETE', `/payments/${extra.id}`, W.exA.token)).status).toBe(204);
+    expect((await prisma.payment.findUnique({ where: { id: extra.id } }))!.deletedAt).not.toBeNull();
+  });
+
+  it('Organization Admin unchanged: sees both, detail/edit 200', async () => {
+    const r = await call('GET', '/payments', W.admin.token);
+    expect(ids(r)).toEqual(expect.arrayContaining([pA.id, pB.id]));
+    expect(r.body.total).toBe(r.body.data.length);
+    expect((await call('GET', `/payments/${pB.id}`, W.admin.token)).status).toBe(200);
+    expect((await call('PATCH', `/payments/${pB.id}`, W.admin.token, { notes: 'admin' })).status).toBe(200);
   });
 });
