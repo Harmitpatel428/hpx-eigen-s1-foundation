@@ -249,8 +249,10 @@ describe('POST /api/v1/leads/import — HTTP integration', () => {
     // Per-row validation: valid rows imported, invalid rows reported in errors
     expect(r.status).toBe(200);
     expect(r.body.data.imported).toBe(1);
-    expect(r.body.data.skipped).toBeGreaterThanOrEqual(2);
-    expect(r.body.data.errors.length).toBeGreaterThanOrEqual(2);
+    // Invalid rows are errors, not "skipped" (skipped = already-existing leads only).
+    expect(r.body.data.skipped).toBe(0);
+    expect(r.body.data.failed).toBe(2);
+    expect(r.body.data.errors.map((e: { row: number }) => e.row)).toEqual([2, 3]);
 
     // Verify the valid row was actually created
     const leads = await prisma.lead.findMany({ where: { tenantId, email, deletedAt: null } });
@@ -372,6 +374,102 @@ describe('POST /api/v1/leads/import — HTTP integration', () => {
       where: { tenantId, email: null, deletedAt: null },
     });
     expect(leads.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('I15 — existing email in different capitals is a duplicate (skipped, not created)', async () => {
+    const { tenantId, token } = await makeImporterTenant();
+    const email = `case-${uid().slice(0, 8)}@test.invalid`;
+    await api('POST', '/api/v1/leads/import', { token, body: { rows: [{ firstName: 'Orig', lastName: 'Case', email }] } });
+
+    const r = await api('POST', '/api/v1/leads/import', {
+      token, body: { rows: [{ firstName: 'Upper', lastName: 'Case', email: email.toUpperCase() }] },
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.data.imported).toBe(0);
+    expect(r.body.data.skipped).toBe(1);
+    expect(r.body.data.duplicates).toEqual([expect.objectContaining({ row: 1 })]);
+    expect(await prisma.lead.count({ where: { tenantId, deletedAt: null } })).toBe(1);
+  });
+
+  it('I16 — phone written in a different style is a duplicate (normalized digits)', async () => {
+    const { tenantId, token } = await makeImporterTenant();
+    const digits = `9${String(Math.floor(Math.random() * 1e9)).padStart(9, '0')}`;
+    const pretty = `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
+    await api('POST', '/api/v1/leads/import', { token, body: { rows: [{ firstName: 'Orig', lastName: 'Phone', phone: pretty }] } });
+
+    const r = await api('POST', '/api/v1/leads/import', {
+      token, body: { rows: [{ firstName: 'Plain', lastName: 'Phone', phone: digits }] },
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.data.imported).toBe(0);
+    expect(r.body.data.skipped).toBe(1);
+    expect(await prisma.lead.count({ where: { tenantId, deletedAt: null } })).toBe(1);
+  });
+
+  it('I16b — phone match also works for leads with no phone history (seeded / legacy rows)', async () => {
+    const { tenantId, token } = await makeImporterTenant();
+    const digits = `8${String(Math.floor(Math.random() * 1e9)).padStart(9, '0')}`;
+    // Direct create: Lead.phone set, but no LeadPhone row — like seeded or pre-history leads.
+    await prisma.lead.create({
+      data: { tenantId, firstName: 'Legacy', lastName: 'Phone', phone: `+91${digits}`, status: 'NEW' as any, source: 'OTHER' as any },
+    });
+    expect(await prisma.leadPhone.count({ where: { tenantId } })).toBe(0);
+
+    const r = await api('POST', '/api/v1/leads/import', {
+      token, body: { rows: [{ firstName: 'Spaced', lastName: 'Phone', phone: `${digits.slice(0, 5)} ${digits.slice(5)}` }] },
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.data.imported).toBe(0);
+    expect(r.body.data.skipped).toBe(1);
+  });
+
+  it('I17 — a repeat inside the same file is reported as an in-file duplicate with its row number', async () => {
+    const { tenantId, token } = await makeImporterTenant();
+    const email = `twin-${uid().slice(0, 8)}@test.invalid`;
+    const r = await api('POST', '/api/v1/leads/import', {
+      token,
+      body: { rows: [
+        { firstName: 'Twin', lastName: 'One', email },
+        { firstName: 'Other', lastName: 'Lead' },
+        { firstName: 'Twin', lastName: 'Two', email: email.toUpperCase() },
+      ] },
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.data.imported).toBe(2);
+    expect(r.body.data.skipped).toBe(1);
+    expect(r.body.data.duplicates).toEqual([expect.objectContaining({ row: 3, inFile: true })]);
+    expect(await prisma.lead.count({ where: { tenantId, deletedAt: null } })).toBe(2);
+  });
+
+  it('I18 — on-screen stage labels ("Call Back Requested", "Follow-Up") are accepted', async () => {
+    const { tenantId, token } = await makeImporterTenant();
+    const TOMORROW = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const r = await api('POST', '/api/v1/leads/import', {
+      token,
+      body: { rows: [
+        { firstName: 'Label', lastName: 'Cbr', stage: 'Call Back Requested', followUpDate: TOMORROW },
+        { firstName: 'Label', lastName: 'Fu', stage: 'Follow-Up', followUpDate: TOMORROW },
+        { firstName: 'Label', lastName: 'Cnr', stage: 'call not received', followUpDate: TOMORROW },
+      ] },
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.data.imported).toBe(3);
+    const stages = (await prisma.lead.findMany({ where: { tenantId }, select: { stage: true } })).map(l => l.stage).sort();
+    expect(stages).toEqual([LeadStage.CALL_BACK_REQUESTED, LeadStage.CALL_NOT_RECEIVED, LeadStage.FOLLOW_UP].sort());
+  });
+
+  it('I19 — an unparseable Expected Close Date is a clear row error, not a save failure', async () => {
+    const { token } = await makeImporterTenant();
+    const r = await api('POST', '/api/v1/leads/import', {
+      token,
+      body: { rows: [
+        { firstName: 'Ok', lastName: 'Row' },
+        { firstName: 'Bad', lastName: 'Close', expectedCloseDate: '2027-29-12' },
+      ] },
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.data.imported).toBe(1);
+    expect(r.body.data.errors).toEqual([{ row: 2, message: 'Expected Close Date is not a valid date.' }]);
   });
 
 });

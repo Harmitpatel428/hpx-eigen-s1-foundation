@@ -573,10 +573,11 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
 
         // Per-row validation: skip invalid rows, import valid ones
         const SELECTABLE_STAGES_IMPORT = new Set<string>([LeadStage.NEW, LeadStage.QUALIFIED, LeadStage.INTERESTED, LeadStage.FOLLOW_UP, LeadStage.CALL_BACK_REQUESTED, LeadStage.CALL_NOT_RECEIVED, LeadStage.OTHER, LeadStage.DISQUALIFIED]);
+        // Keys are post-normalization (spaces/hyphens → '_'), so the on-screen labels
+        // ("Follow-Up", "Call Back Requested", "Call Not Received") all resolve.
         const STAGE_ALIASES: Record<string, string> = {
-          'FOLLOW UP': 'FOLLOW_UP', 'FOLLOW-UP': 'FOLLOW_UP',
-          'CALLBACK': 'CALL_BACK_REQUESTED', 'CALL BACK': 'CALL_BACK_REQUESTED', 'CALL-BACK': 'CALL_BACK_REQUESTED',
-          'NOT RECEIVED': 'CALL_NOT_RECEIVED', 'CALL NOT RECEIVED': 'CALL_NOT_RECEIVED',
+          CALLBACK: 'CALL_BACK_REQUESTED', CALL_BACK: 'CALL_BACK_REQUESTED',
+          NOT_RECEIVED: 'CALL_NOT_RECEIVED',
         };
         const SOURCE_ALIASES: Record<string, LeadSource> = {
           LINKEDIN: LeadSource.SOCIAL_MEDIA, FACEBOOK: LeadSource.SOCIAL_MEDIA,
@@ -594,7 +595,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         };
         const normalizeStage = (v: string | undefined): string | undefined => {
           if (!v) return v;
-          const up = v.trim().toUpperCase();
+          const up = v.trim().toUpperCase().replace(/[\s-]+/g, '_');
           return STAGE_ALIASES[up] ?? up;
         };
         const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -630,6 +631,11 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
               invalidRowIndices.add(i);
               continue;
             }
+          }
+          if (row.expectedCloseDate && isNaN(new Date(row.expectedCloseDate).getTime())) {
+            rowErrors.push({ row: i + 1, message: 'Expected Close Date is not a valid date.' });
+            invalidRowIndices.add(i);
+            continue;
           }
           // Normalize + validate priority (import writes it directly via
           // createMany — an invalid enum would fail the whole chunk).
@@ -731,53 +737,74 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           return res.status(400).json({ error: { message: 'All rows failed validation.', code: 'IMPORT_VALIDATION_FAILED', errors: rowErrors } });
         }
 
-        // Batch duplicate detection — one query for all emails + phones (valid rows only)
-        const emails = rows.filter((_, i) => !invalidRowIndices.has(i)).map(r => r.email).filter(Boolean) as string[];
-        const phones = rows.filter((_, i) => !invalidRowIndices.has(i)).map(r => r.phone).filter(Boolean) as string[];
-        const dupeWhere: any[] = [];
-        if (emails.length) dupeWhere.push({ email: { in: emails } });
-        if (phones.length) dupeWhere.push({ phone: { in: phones } });
+        // Batch duplicate detection — one query for all emails + phones (valid rows only).
+        // Emails compare case-insensitively; phones compare by normalized digits (so
+        // "+91 98765 43210" matches "9876543210"), against the lead's own phone and
+        // every ACTIVE number in its phone history.
+        const emailKey = (v?: string | null) => (v ? v.trim().toLowerCase() : '');
+        const phoneKey = (v?: string | null) => (v ? normalizePhone(v) ?? v.trim() : '');
+        const validRows = rows.filter((_, i) => !invalidRowIndices.has(i));
+        const emails = [...new Set(validRows.map(r => r.email?.trim()).filter(Boolean))] as string[];
+        const rawPhones = validRows.map(r => r.phone?.trim()).filter(Boolean) as string[];
+        const phoneKeys = [...new Set(rawPhones.map(p => phoneKey(p)))];
+        const dupeWhere: Prisma.LeadWhereInput[] = [];
+        if (emails.length) dupeWhere.push({ email: { in: emails, mode: 'insensitive' } });
+        if (rawPhones.length) {
+          dupeWhere.push({ phone: { in: [...new Set([...rawPhones, ...phoneKeys])] } });
+          dupeWhere.push({ phones: { some: { tenantId, status: 'ACTIVE', phoneNormalized: { in: phoneKeys } } } });
+        }
 
         const existing = dupeWhere.length
           ? await prisma.lead.findMany({
               where: { tenantId, deletedAt: null, OR: dupeWhere },
-              select: { id: true, email: true, phone: true },
+              select: {
+                id: true, email: true, phone: true,
+                phones: { where: { status: 'ACTIVE' }, select: { phoneNormalized: true } },
+              },
             })
           : [];
 
-        const existingEmails = new Set(existing.map(e => e.email).filter(Boolean));
-        const existingPhones = new Set(existing.map(e => e.phone).filter(Boolean));
-        // R6: normalized phone dedup — compare normalized values client-side
-        const existingNormalizedPhones = new Map<string, typeof existing[0]>();
+        const existingByEmail = new Map<string, string>();
+        const existingByPhone = new Map<string, string>();
         for (const e of existing) {
-          if (e.phone) {
-            const n = normalizePhone(e.phone);
-            if (n) existingNormalizedPhones.set(n, e);
-          }
+          if (e.email) existingByEmail.set(emailKey(e.email), e.id);
+          if (e.phone) existingByPhone.set(phoneKey(e.phone), e.id);
+          for (const p of e.phones) if (p.phoneNormalized) existingByPhone.set(p.phoneNormalized, e.id);
+        }
+        // Many leads (seeded, or created before phone history existed) have no LeadPhone rows,
+        // so also compare Lead.phone itself, normalized in SQL exactly like normalizePhone():
+        // digits only, a 12-digit number starting 91 loses the 91.
+        if (phoneKeys.length) {
+          const byStoredPhone = await prisma.$queryRaw<Array<{ id: string; k: string }>>`
+            SELECT id, k FROM (
+              SELECT id, CASE WHEN length(d) = 12 AND d LIKE '91%' THEN substr(d, 3) ELSE d END AS k
+              FROM (SELECT id, regexp_replace(phone, '\\D', '', 'g') AS d FROM "Lead"
+                    WHERE "tenantId" = ${tenantId}::uuid AND "deletedAt" IS NULL AND phone IS NOT NULL) s
+            ) n WHERE k = ANY(${phoneKeys}::text[])`;
+          for (const r of byStoredPhone) if (!existingByPhone.has(r.k)) existingByPhone.set(r.k, r.id);
         }
 
-        const toCreate: typeof rows = [];
-        let toUpdate: Array<{ id: string; row: typeof rows[0] }> = [];
-        const duplicates: Array<{ row: number; email?: string; phone?: string }> = [];
+        const toCreate: Array<{ i: number; row: typeof rows[0] }> = [];
+        let toUpdate: Array<{ i: number; id: string; row: typeof rows[0] }> = [];
+        // inFile: the same email/phone already appeared on an earlier row of this file.
+        const duplicates: Array<{ row: number; email?: string; phone?: string; inFile?: boolean }> = [];
+        const seenEmails = new Set<string>();
+        const seenPhones = new Set<string>();
 
         for (let i = 0; i < rows.length; i++) {
           if (invalidRowIndices.has(i)) continue;
           const row = rows[i]!;
-          const rowNormalized = row.phone ? normalizePhone(row.phone) : null;
-          const isDuplicate =
-            (row.email && existingEmails.has(row.email)) ||
-            (row.phone && existingPhones.has(row.phone)) ||
-            (rowNormalized && existingNormalizedPhones.has(rowNormalized));
-          if (isDuplicate) {
-            duplicates.push({ row: i + 1, email: row.email, phone: row.phone });
-            if (onDuplicates === 'overwrite') {
-              const ex = existing.find(e =>
-                (row.email && e.email === row.email) || (row.phone && e.phone === row.phone)
-              ) ?? (rowNormalized ? existingNormalizedPhones.get(rowNormalized) : undefined);
-              if (ex) toUpdate.push({ id: ex.id, row });
-            }
+          const ek = emailKey(row.email);
+          const pk = phoneKey(row.phone);
+          const existingId = (ek && existingByEmail.get(ek)) || (pk && existingByPhone.get(pk)) || undefined;
+          const inFile = !existingId && ((!!ek && seenEmails.has(ek)) || (!!pk && seenPhones.has(pk)));
+          if (ek) seenEmails.add(ek);
+          if (pk) seenPhones.add(pk);
+          if (existingId || inFile) {
+            duplicates.push({ row: i + 1, email: row.email, phone: row.phone, ...(inFile ? { inFile: true } : {}) });
+            if (onDuplicates === 'overwrite' && existingId) toUpdate.push({ i, id: existingId, row });
           } else {
-            toCreate.push(row);
+            toCreate.push({ i, row });
           }
         }
 
@@ -854,7 +881,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
           customFieldValues: (row.customFieldValues ?? []).map((v) => ({ fieldId: v.fieldId, value: v.value })),
         }; };
 
-        for (const [idx, row] of toCreate.entries()) {
+        for (const { i, row } of toCreate) {
           try {
             await prisma.$transaction(async (tx) => {
               const tagIds = await resolveTagIdsForImport(row.tagNames);
@@ -885,8 +912,14 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             });
             imported++;
           } catch (err: any) {
-            if (err?.code === 'P2002') raceSkipped++; // concurrent import raced the same unique key
-            else errors.push({ row: idx + 1, message: err.message ?? 'Insert failed' });
+            if (err?.code === 'P2002') { // concurrent import raced the same unique key
+              raceSkipped++;
+              duplicates.push({ row: i + 1, email: row.email, phone: row.phone });
+            } else {
+              // Row numbers are the caller's own (index in `rows`), never a position in toCreate.
+              logger.warn({ tenantId, row: i + 1, code: err?.code }, 'lead_import_row_failed');
+              errors.push({ row: i + 1, message: 'This lead could not be saved. Check the row and try again.' });
+            }
           }
         }
 
@@ -927,7 +960,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         }
 
         // Overwrite duplicates individually
-        for (const { id, row } of toUpdate) {
+        for (const { i, id, row } of toUpdate) {
           try {
             await prisma.$transaction(async (tx) => {
               const tagIds = await resolveTagIdsForImport(row.tagNames);
@@ -998,14 +1031,18 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             imported++;
           } catch (err: any) {
             if (err.message === 'Overwrite target no longer exists or is inaccessible') {
-              errors.push({ row: -1, message: err.message });
+              errors.push({ row: i + 1, message: err.message });
             } else {
-              errors.push({ row: -1, message: err.message ?? 'Update failed' });
+              logger.warn({ tenantId, row: i + 1, code: err?.code }, 'lead_import_overwrite_failed');
+              errors.push({ row: i + 1, message: 'This lead could not be updated. Check the row and try again.' });
             }
           }
         }
 
-        const allErrors = [...rowErrors, ...errors];
+        const allErrors = [...rowErrors, ...errors].sort((a, b) => a.row - b.row);
+        // Skipped = rows left out because the lead already exists (or repeats an earlier row).
+        // Invalid rows are NOT counted here — they are already reported in errors/failed.
+        const skipped = onDuplicates === 'skip' ? duplicates.length : raceSkipped;
         // Structured summary — counts and row numbers only, never cell contents.
         logger.info(
           {
@@ -1013,7 +1050,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             userId,
             rowsReceived: rows.length,
             imported,
-            skipped: (onDuplicates === 'skip' ? duplicates.length : 0) + raceSkipped + invalidRowIndices.size,
+            skipped,
             duplicates: duplicates.length,
             failed: allErrors.length,
           },
@@ -1022,7 +1059,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         res.json({
           data: {
             imported,
-            skipped: (onDuplicates === 'skip' ? duplicates.length : 0) + raceSkipped + invalidRowIndices.size,
+            skipped,
             duplicates,
             failed: allErrors.length,
             errors: allErrors,
