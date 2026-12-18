@@ -515,3 +515,12 @@ export function missingPermissionCopy(slugs: readonly string[]): string[] {
     return !c || !c.when_on?.trim() || !c.when_off?.trim() || !c.example?.trim();
   });
 }
+
+/** DB Permission rows whose slug is not in the catalog (legacy rows the seed never touches). */
+export function permissionsOutsideCatalog<T extends { slug: string }>(
+  rows: readonly T[],
+  catalogSlugs: readonly string[],
+): T[] {
+  const known = new Set(catalogSlugs);
+  return rows.filter((r) => !known.has(r.slug));
+}

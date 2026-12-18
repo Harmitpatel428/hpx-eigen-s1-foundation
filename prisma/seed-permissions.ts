@@ -26,7 +26,7 @@ import 'dotenv/config';
 import { PrismaClient, ScopeType } from '@prisma/client';
 import { PermissionService } from '../src/services/permission.service';
 import { redisClose } from '../src/redis';
-import { PERMISSION_COPY, missingPermissionCopy } from './permission-copy';
+import { PERMISSION_COPY, missingPermissionCopy, permissionsOutsideCatalog } from './permission-copy';
 
 const prisma = new PrismaClient();
 const permissionService = new PermissionService(prisma);
@@ -326,6 +326,30 @@ async function main(): Promise<void> {
     );
     for (const r of missingAssignerVisibility) {
       console.warn(`   - tenant "${r.tenant.name}" / role "${r.name}" (${r.id}, ${r._count.users} user(s))`);
+    }
+  }
+
+  // ── Step 4d: Report Permission rows outside the catalog (read-only) ────────
+  // Legacy rows the seed never upserts; they show "No description available yet" in the UI
+  // when their tooltip copy is null. Nothing is written, updated or deleted here.
+  const dbPerms = await prisma.permission.findMany({
+    select: {
+      slug: true, module: true, description: true, when_on: true, when_off: true, example: true,
+      _count: { select: { roles: true } },
+    },
+    orderBy: { slug: 'asc' },
+  });
+  const outside = permissionsOutsideCatalog(dbPerms, PERMISSIONS.map(p => p.slug));
+  if (outside.length === 0) {
+    console.info('✓ Step 4d: no Permission rows outside the catalog.');
+  } else {
+    console.warn(`⚠️  Step 4d: ${outside.length} Permission row(s) outside the catalog (not touched by this seed):`);
+    for (const r of outside) {
+      const missing = (['when_on', 'when_off', 'example'] as const).filter(f => !r[f]?.trim());
+      console.warn(
+        `   - ${r.slug} [module ${r.module}] "${r.description}" — ${r._count.roles} role(s); ` +
+        `missing copy: ${missing.length ? missing.join(', ') : 'none'}`,
+      );
     }
   }
 
