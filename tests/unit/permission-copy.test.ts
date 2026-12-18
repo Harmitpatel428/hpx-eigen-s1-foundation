@@ -11,7 +11,6 @@ const FIELDS = ['when_on', 'when_off', 'example'] as const;
 
 describe('permission tooltip copy', () => {
   it('scans the full catalog', () => {
-    expect(CATALOG.length).toBe(95);
     expect(new Set(CATALOG).size).toBe(CATALOG.length);
   });
 

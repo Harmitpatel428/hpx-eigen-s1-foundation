@@ -10,7 +10,7 @@ export type PermissionCopy = { when_on: string; when_off: string; example: strin
 export const PERMISSION_COPY: Record<string, PermissionCopy> = {
   // ── Leads ───────────────────────────────────────────────────────────────
   'lead:view': {
-    when_on: 'Can open the Leads list, lead details, follow-ups and notes for the leads assigned to them (an Organization Admin sees all leads).',
+    when_on: 'Can open the Leads list, lead details, follow-ups and notes for the leads assigned to them (an Organization Admin sees leads across their role\'s scope, normally the whole organisation).',
     when_off: 'The Leads area and every lead page are closed to them.',
     example: 'A Sales Executive opens the leads assigned to them each morning to plan calls; they do not see a colleague\'s leads.',
   },
@@ -20,8 +20,8 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'After a trade fair, a rep imports a sheet of 200 visitor contacts as new leads.',
   },
   'lead:edit': {
-    when_on: 'Can change the details of leads they can see, log and update follow-ups, add lead contacts, restore deleted leads and manage lead tags and custom lead fields.',
-    when_off: 'They can look at leads but cannot change them or their follow-ups.',
+    when_on: 'Can change the details of leads they can see, add and edit notes and follow-ups, convert a lead to an opportunity, flag it as waiting on a higher authority, restore deleted leads, and manage lead contacts, tags, custom fields and WhatsApp channels.',
+    when_off: 'They can read leads, notes and follow-ups but cannot change any of them.',
     example: 'A rep updates a lead\'s phone number and moves its next follow-up to Friday.',
   },
   'lead:delete': {
@@ -42,7 +42,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
 
   // ── Contacts ────────────────────────────────────────────────────────────
   'contact:view': {
-    when_on: 'Can see the contacts list and contact details for the contacts within their reach.',
+    when_on: 'Can see the contacts list and the contact people on leads they can see (an Organization Admin sees every contact).',
     when_off: 'The contacts list and contact pages are hidden from them.',
     example: 'Before a meeting, a rep looks up the finance head\'s email in Contacts.',
   },
@@ -64,7 +64,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
 
   // ── Opportunities ───────────────────────────────────────────────────────
   'opportunity:view': {
-    when_on: 'Can see opportunities, the sales pipeline, pipeline analytics and the list of opportunity types.',
+    when_on: 'Can see the opportunities on leads they can see, the sales pipeline, pipeline analytics and the list of opportunity types (an Organization Admin sees every opportunity).',
     when_off: 'Opportunities and the pipeline views are closed to them.',
     example: 'A manager checks the pipeline to see which deals are expected to close this month.',
   },
@@ -86,7 +86,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
 
   // ── Activities (logged against opportunities) ───────────────────────────
   'activity:view': {
-    when_on: 'Can see the calls, meetings and tasks logged against the opportunities they can reach.',
+    when_on: 'Can see the calls, meetings and tasks logged against opportunities on leads they can see (an Organization Admin sees all of them).',
     when_off: 'Opportunity activity history is hidden from them (lead follow-ups are governed by the Leads permissions).',
     example: 'A manager reviews the calls logged on a large deal before a pricing meeting.',
   },
@@ -108,7 +108,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
 
   // ── Invoices ────────────────────────────────────────────────────────────
   'invoice:view': {
-    when_on: 'Can see invoices and their amounts for the deals within their reach.',
+    when_on: 'Can see the invoices raised on deals for leads they can see, with their amounts (an Organization Admin sees every invoice).',
     when_off: 'Invoices are hidden from them.',
     example: 'An account owner checks whether an invoice has gone out for a closed deal.',
   },
@@ -130,7 +130,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
 
   // ── Payments ────────────────────────────────────────────────────────────
   'payment:view': {
-    when_on: 'Can see payments recorded against invoices within their reach.',
+    when_on: 'Can see the payments recorded against invoices for leads they can see (an Organization Admin sees every payment).',
     when_off: 'Payment records are hidden from them.',
     example: 'An account owner checks whether a client\'s bank transfer has been recorded.',
   },
@@ -167,9 +167,9 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'An admin checks the audit log to see who deleted a lead last week.',
   },
   'user:view': {
-    when_on: 'Can see the list of people in the organisation, for example to pick an assignee.',
-    when_off: 'The member list is hidden from them, so people pickers stay empty.',
-    example: 'A Process Manager picks an executive from the member list to take a case.',
+    when_on: 'Can see the list of people in the organisation, as used on the Members screen and when reassigning leads.',
+    when_off: 'The member list is hidden, including the people picker used when reassigning leads.',
+    example: 'A Sales Manager picks an executive from the member list when reassigning a lead.',
   },
   'user:manage': {
     when_on: 'Can invite new people, suspend them, and remove them from the organisation.',
@@ -177,7 +177,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'A new hire joins on Monday and is invited to the CRM by email.',
   },
   'user:password:reset': {
-    when_on: 'Can set a new password for another member (meant for Organization Admins only).',
+    when_on: 'Can set a new password for another member, which also signs that member out of every session (meant for Organization Admins only).',
     when_off: 'They cannot change anyone else\'s password; members must use "Forgot password" themselves.',
     example: 'A member is locked out before a client call and an admin sets a temporary password.',
   },
@@ -269,8 +269,8 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'A client withdraws before sending any papers, so the case is closed.',
   },
   'cases:reopen': {
-    when_on: 'Can reopen a case that was closed.',
-    when_off: 'Closed cases stay closed for them.',
+    when_on: 'Can reopen a case that was closed without documents.',
+    when_off: 'Cases closed without documents stay closed for them.',
     example: 'A client who withdrew comes back a month later and the case is reopened.',
   },
   'mandate:send': {
@@ -291,11 +291,11 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
   'lead:receive:documentation': {
     when_on: 'They appear in the list of people who can be assigned Documentation leads.',
     when_off: 'They cannot be picked as the assignee for a Documentation lead.',
-    example: 'A new Documentation Executive is given this so managers can start assigning them cases.',
+    example: 'A new Documentation Executive is given this so managers can start assigning them Documentation leads.',
   },
   'doc:case:view-all': {
-    when_on: 'Can see every Documentation case in the organisation, not just their own.',
-    when_off: 'They see only the Documentation cases they own or are assigned to.',
+    when_on: 'Can see every Documentation case in the organisation, find any case by its number, and open a case on any lead.',
+    when_off: 'They see only cases whose lead is assigned to them, cases handed to them in Process, or cases they accepted while the lead had no assignee, and can open cases only on their own leads.',
     example: 'A Documentation Manager scans the whole queue to rebalance work between executives.',
   },
 
@@ -326,9 +326,9 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'A rep adds the missing phone number and resends the handoff.',
   },
   'handoff:manager_review': {
-    when_on: 'Can clear the manager-review lock that a case gets after being returned too often.',
+    when_on: 'Can clear the manager-review lock a case gets when it is sent back a second time, or straight away when it is sent back as a duplicate or for a compliance problem.',
     when_off: 'A case locked for manager review stays locked until someone who holds this clears it.',
-    example: 'A case bounced back three times; a manager reviews it and clears the lock so work can continue.',
+    example: 'A case bounced back twice; a manager reviews it and clears the lock so work can continue.',
   },
 
   // ── Client Portal ───────────────────────────────────────────────────────
@@ -385,8 +385,8 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'Process finds an expired ID document and returns the case to Documentation.',
   },
   'process:case:view-all': {
-    when_on: 'Can see every Process case and is notified about Process cases, not just their own.',
-    when_off: 'They see only the Process cases assigned to them.',
+    when_on: 'Can see every Process case, including its timeline and stages, and is alerted about unassigned Process cases and deadline breaches.',
+    when_off: 'They see only the Process cases assigned to them; other cases\' timelines and stages stay hidden.',
     example: 'A Process Manager reviews the whole queue to spot cases nobody has picked up.',
   },
   'process:assign': {
@@ -411,7 +411,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
   },
   'process:case:complete': {
     when_on: 'Can mark a Process case as finished once Process has done its work.',
-    when_off: 'They cannot mark Process cases as complete; a manager must sign them off.',
+    when_off: 'They cannot mark Process cases as complete; someone who holds this must mark them complete.',
     example: 'Registration is done, so the Process Manager marks the case complete.',
   },
 
@@ -477,7 +477,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'A filed form is sent back by the authority, so the filing stage is reopened.',
   },
   'case-stage:override': {
-    when_on: 'Can force-complete a stage that is not yet ready and change how long a stage has left, with a reason.',
+    when_on: 'Can change how long a stage has left, with a reason, and, together with Complete stage, force-complete a stage that is not yet ready.',
     when_off: 'Stages must follow the normal rules; they cannot bypass requirements or change stage durations.',
     example: 'A stage is waiting on a formality already handled offline, so a manager overrides it to complete.',
   },
@@ -492,8 +492,8 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'The bank replies, so the executive resumes the stage.',
   },
   'case-exception:approve': {
-    when_on: 'Can approve a case whose timeline can no longer meet its target date, with a reason.',
-    when_off: 'Cases that cannot meet their target date wait for someone who can approve the exception.',
+    when_on: 'Can approve, with a reason, a case that can no longer meet its target date, so its stages stop being flagged overdue or auto-locked.',
+    when_off: 'Such cases keep showing as overdue and their stages can lock until someone who holds this approves the exception.',
     example: 'A case cannot finish by its promised date because of a court holiday; a manager approves the delay.',
   },
   'case-calendar:manage': {
