@@ -151,7 +151,7 @@ export function createRolesRouter(prisma: PrismaClient): Router {
       const rolePerms = await prisma.rolePermission.findMany({
         where: { roleId: req.params.id },
         include: {
-          permission: { select: { id: true, slug: true, module: true, description: true } },
+          permission: { select: { id: true, slug: true, module: true, description: true, when_on: true, when_off: true, example: true } },
         },
       });
 
@@ -496,7 +496,7 @@ export function createRolesRouter(prisma: PrismaClient): Router {
   router.get('/permissions/all', permissionMiddleware('role:view'), async (_req: Request, res: Response, next: NextFunction) => {
     try {
       const permissions = await prisma.permission.findMany({
-        select: { id: true, slug: true, module: true, description: true },
+        select: { id: true, slug: true, module: true, description: true, when_on: true, when_off: true, example: true },
         orderBy: [{ module: 'asc' }, { slug: 'asc' }],
       });
       res.json(permissions);
