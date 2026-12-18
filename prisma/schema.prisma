@@ -241,6 +241,10 @@ model Permission {
   slug        String @unique
   module      String
   description String
+  // Plain-language tooltip copy (role editor). Display-only: never read for authorization.
+  when_on     String?
+  when_off    String?
+  example     String?
 
   roles RolePermission[]
 }
