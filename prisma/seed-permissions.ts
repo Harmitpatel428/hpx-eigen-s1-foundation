@@ -26,6 +26,7 @@ import 'dotenv/config';
 import { PrismaClient, ScopeType } from '@prisma/client';
 import { PermissionService } from '../src/services/permission.service';
 import { redisClose } from '../src/redis';
+import { PERMISSION_COPY, missingPermissionCopy } from './permission-copy';
 
 const prisma = new PrismaClient();
 const permissionService = new PermissionService(prisma);
@@ -213,13 +214,23 @@ const PRESET_ROLES: Record<string, string[]> = {
 };
 
 async function main(): Promise<void> {
+  // ── Step 0: Every catalog permission must carry its tooltip copy ───────────
+  // A permission added to PERMISSIONS without an entry in prisma/permission-copy.ts fails here.
+  const missingCopy = missingPermissionCopy(PERMISSIONS.map(p => p.slug));
+  if (missingCopy.length > 0) {
+    throw new Error(
+      `Permission tooltip copy missing or blank (when_on / when_off / example) in prisma/permission-copy.ts for: ${missingCopy.join(', ')}`,
+    );
+  }
+
   // ── Step 1: Upsert canonical permissions ──────────────────────────────────
   const createdPermissions: Array<{ id: string; slug: string }> = [];
   for (const perm of PERMISSIONS) {
+    const { when_on, when_off, example } = PERMISSION_COPY[perm.slug];
     const p = await prisma.permission.upsert({
       where: { slug: perm.slug },
-      create: perm,
-      update: { module: perm.module, description: perm.description },
+      create: { ...perm, when_on, when_off, example },
+      update: { module: perm.module, description: perm.description, when_on, when_off, example },
     });
     createdPermissions.push(p);
   }
