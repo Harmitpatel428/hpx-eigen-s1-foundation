@@ -333,8 +333,8 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
 
   // ── Client Portal ───────────────────────────────────────────────────────
   'portal:view': {
-    when_on: 'Can see the client portal settings panel and its session figures.',
-    when_off: 'The client portal settings panel is hidden from them.',
+    when_on: 'Can see the client portal session figures, such as how many clients are signed in right now.',
+    when_off: 'The client portal session figures do not load for them; the rest of the portal settings are unaffected.',
     example: 'An admin checks how many clients are currently signed in to the portal.',
   },
   'portal:publish': {
