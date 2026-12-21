@@ -394,18 +394,18 @@ export class ProcessHandoffService {
   }
 
   /**
-   * Assign a Process case to a Process Executive. Writes ONLY processAssignedTo
-   * (updatedAt is bumped by Prisma); status and handoff state are untouched. The
-   * assignee must be a user in the same tenant who CURRENTLY holds `process:assignable`
-   * (the same pool GET /assignees lists; an assignment grants visibility only while it
-   * holds). Emits a DocCaseEvent + hash-chain audit row in the same transaction.
+   * Assign a Process case to a case owner. Writes ONLY processAssignedTo (updatedAt is
+   * bumped by Prisma); status and handoff state are untouched. The assignee must CURRENTLY
+   * be in the case-owner pool (E-owner: E-component and holds `process:case:view-all`; the
+   * same pool GET /assignees?pool=owner lists). Emits a DocCaseEvent + hash-chain audit row
+   * in the same transaction.
    */
   async assign(ctx: TenantContext, caseId: string, assigneeUserId: string) {
     const assignee = await this.prisma.user.findFirst({
       where: { id: assigneeUserId, ...caseOwnerWhere(ctx.tenantId) },
       select: { id: true },
     });
-    if (!assignee) throw new ValidationError('Assignee is not in the Process assignee pool of this tenant.');
+    if (!assignee) throw new ValidationError('Assignee is not in the Process case-owner pool of this tenant.');
 
     return this.prisma.$transaction(async (tx) => {
       const docCase = await this.load(tx, ctx, caseId);
@@ -475,45 +475,48 @@ export class ProcessHandoffService {
 
   /**
    * Phase 1d — set a Process status on a requirement. Writes ONLY processRequirementStatus (the
-   * Documentation-owned DocDocumentStatus and progress counters are never touched). Visibility-scoped
-   * to the parent case (404 if invisible); null clears the annotation.
+   * Documentation-owned DocDocumentStatus and progress counters are never touched). Scope: view-all
+   * callers may annotate any requirement of a case in their tenant; everyone else must be
+   * E-component, the case must be TRANSFERRED_TO_PROCESS, and the requirement must have a live
+   * source to a live component assigned to them (manual requirements -> 404). Scope misses are 404
+   * before the Frozen 422. The case row is held FOR SHARE for the whole write so a concurrent
+   * complete() cannot commit between the Frozen check and the update. null clears the annotation.
    */
   async annotateRequirement(
     ctx: TenantContext, caseId: string, reqId: string,
     status: ProcessRequirementStatus | null, restrictToUserId?: string,
   ) {
-    // View-all: case in tenant. Otherwise: caller is E-component and the requirement has a live
-    // source to a live component assigned to them (manual requirements -> 404).
-    const c = await this.prisma.docCase.findFirst({
-      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null },
-      select: { processHandoffState: true },
+    return this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "DocCase" WHERE id = ${caseId}::uuid AND "tenantId" = ${ctx.tenantId}::uuid AND "deletedAt" IS NULL FOR SHARE`;
+      if (!locked.length) throw new ResourceNotFoundError();
+      const c = await tx.docCase.findUniqueOrThrow({ where: { id: caseId }, select: { status: true, processHandoffState: true } });
+      if (restrictToUserId) {
+        if (c.status !== DocCaseStatus.TRANSFERRED_TO_PROCESS) throw new ResourceNotFoundError();
+        const eligible = await tx.user.count({ where: { id: restrictToUserId, ...componentAssigneeWhere(ctx.tenantId) } });
+        if (!eligible) throw new ResourceNotFoundError();
+      }
+      const req = await tx.docCaseDocument.findFirst({
+        where: {
+          id: reqId, caseId, tenantId: ctx.tenantId, deletedAt: null,
+          ...(restrictToUserId && {
+            componentSources: { some: { deletedAt: null, policyComponent: { deletedAt: null, assignedTo: restrictToUserId } } },
+          }),
+        },
+        select: { processRequirementStatus: true },
+      });
+      if (!req) throw new ResourceNotFoundError();
+      if (c.processHandoffState === ProcessHandoffState.COMPLETED) {
+        throw new BusinessRuleViolationError('Process complete — requirements are read-only.');
+      }
+      if (req.processRequirementStatus === status) return tx.docCaseDocument.findUniqueOrThrow({ where: { id: reqId } });
+      const updated = await tx.docCaseDocument.update({ where: { id: reqId }, data: { processRequirementStatus: status } });
+      await this.audit.appendInTx(tx, {
+        tenantId: ctx.tenantId, actorUserId: ctx.userId,
+        eventType: 'PROCESS_REQUIREMENT_ANNOTATED', entityType: 'DocCaseDocument', entityId: reqId,
+        operation: 'UPDATE', payload: { caseId, processRequirementStatus: status, from: req.processRequirementStatus, to: status },
+      });
+      return updated;
     });
-    if (!c) throw new ResourceNotFoundError();
-    if (restrictToUserId) {
-      const eligible = await this.prisma.user.count({ where: { id: restrictToUserId, ...componentAssigneeWhere(ctx.tenantId) } });
-      if (!eligible) throw new ResourceNotFoundError();
-    }
-    const req = await this.prisma.docCaseDocument.findFirst({
-      where: {
-        id: reqId, caseId, tenantId: ctx.tenantId, deletedAt: null,
-        ...(restrictToUserId && {
-          componentSources: { some: { deletedAt: null, policyComponent: { deletedAt: null, assignedTo: restrictToUserId } } },
-        }),
-      },
-      select: { processRequirementStatus: true },
-    });
-    if (!req) throw new ResourceNotFoundError();
-    if (c.processHandoffState === ProcessHandoffState.COMPLETED) {
-      throw new BusinessRuleViolationError('Process complete — requirements are read-only.');
-    }
-    if (req.processRequirementStatus === status) return this.prisma.docCaseDocument.findUniqueOrThrow({ where: { id: reqId } });
-    const updated = await this.prisma.docCaseDocument.update({ where: { id: reqId }, data: { processRequirementStatus: status } });
-    await this.audit.log({
-      tenantId: ctx.tenantId, actorUserId: ctx.userId,
-      eventType: 'PROCESS_REQUIREMENT_ANNOTATED', entityType: 'DocCaseDocument', entityId: reqId,
-      operation: 'UPDATE', payload: { caseId, processRequirementStatus: status, from: req.processRequirementStatus, to: status },
-    });
-    return updated;
   }
 
   /**

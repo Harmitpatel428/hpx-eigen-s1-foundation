@@ -229,6 +229,16 @@ describe('Process Phase 0 — queue / detail / assign', () => {
     expect((await get('/assignees?pool=bogus', s.manager.token)).status).toBe(400);
   });
 
+  it('assignees pool=owner excludes a user whose view-all + assignable + view come only via a system role', async () => {
+    const s = await seed();
+    const sys = await mkUser(s.tenantId, ['process:view', 'process:case:view-all', 'process:assignable']);
+    const ur = await prisma.userRole.findFirstOrThrow({ where: { userId: sys.user.id } });
+    await prisma.role.update({ where: { id: ur.roleId }, data: { isSystem: true } });
+    const owner = await get('/assignees?pool=owner', s.manager.token);
+    expect(owner.status).toBe(200);
+    expect(owner.body.data.map((u: any) => u.id)).not.toContain(sys.user.id);
+  });
+
   it('assign rejects a non-tenant assignee (400) and a bad uuid (400)', async () => {
     const s = await seed();
     expect((await post(`/cases/${s.unassigned}/assign`, s.manager.token, { assigneeUserId: uid() })).status).toBe(400);

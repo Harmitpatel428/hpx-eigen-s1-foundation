@@ -352,7 +352,6 @@ describe('POST /process/components/:selectionId/:action', () => {
     await assignTo(w, w.execA.user.id);
     const rs = await Promise.all([post(act(w.selA, 'start'), w.execA.token), post(act(w.selA, 'start'), w.execA.token)]);
     const codes = rs.map(r => r.status).sort();
-    console.log('concurrent start statuses:', codes);
     expect(codes[0]).toBe(200);
     expect([409, 422]).toContain(codes[1]);
     expect(await prisma.docCaseEvent.count({ where: { caseId: w.caseId, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED' } })).toBe(1);
@@ -554,6 +553,56 @@ describe('PATCH /process/cases/:caseId/requirements/:reqId (annotate)', () => {
     expect(r.status).toBe(200);
     expect(r.body.data.processRequirementStatus).toBe('BLOCKED');
     expect(await audits(w)).toBe(1);
+  });
+
+  it('execB cannot annotate reqManual -> 404, no audit', async () => {
+    const w = await setup();
+    expect((await patch(url(w, w.reqManual), w.execB.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(404);
+    expect(await audits(w)).toBe(0);
+  });
+
+  it("execA's annotation on reqShared shows on execB's component detail", async () => {
+    const w = await setup();
+    expect((await patch(url(w, w.reqShared), w.execA.token, { processRequirementStatus: 'RECEIVED_BY_PROCESS' })).status).toBe(200);
+    const r = await get(`/components/${w.selB}`, w.execB.token);
+    expect(r.status).toBe(200);
+    expect(r.body.data.requirements.find((q: any) => q.id === w.reqShared).processRequirementStatus).toBe('RECEIVED_BY_PROCESS');
+  });
+
+  it('non-view-all annotate requires TRANSFERRED_TO_PROCESS (else 404)', async () => {
+    const w = await setup();
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { status: 'RETURNED_TO_DOCUMENTATION', processHandoffState: 'RETURNED' } });
+    expect((await patch(url(w, w.reqShared), w.execA.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(404);
+    expect((await patch(url(w, w.reqManual), w.manager.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(200);
+    expect(await audits(w)).toBe(1);
+  });
+
+  it('annotate racing case complete never lands after the completion', async () => {
+    for (let i = 0; i < 5; i++) {
+      const w = await setup();
+      const completer = await mkUser(w.tenantId, ['process:view', 'process:case:view-all', 'process:case:complete']);
+      const [a, c] = await Promise.all([
+        patch(url(w, w.reqShared), w.execA.token, { processRequirementStatus: 'BLOCKED' }),
+        post(`/cases/${w.caseId}/complete`, completer.token),
+      ]);
+      expect(c.status).toBe(200);
+      expect((await prisma.docCase.findUniqueOrThrow({ where: { id: w.caseId } })).processHandoffState).toBe('COMPLETED');
+      expect([200, 422]).toContain(a.status);
+      const ann = await prisma.auditLog.findMany({ where: { tenantId: w.tenantId, eventType: 'PROCESS_REQUIREMENT_ANNOTATED' } });
+      const req = await prisma.docCaseDocument.findUniqueOrThrow({ where: { id: w.reqShared } });
+      if (a.status === 422) {
+        expect(ann).toHaveLength(0);
+        expect(req.processRequirementStatus).toBeNull();
+      } else {
+        // complete()'s own audit row is appended only after it commits, which the annotate's
+        // FOR SHARE forces to happen after the annotate commits. processCompletedAt is a JS clock
+        // taken before complete() blocks, so it is not a commit-order witness.
+        const done = await prisma.auditLog.findFirstOrThrow({ where: { tenantId: w.tenantId, eventType: 'PROCESS_CASE_COMPLETED' } });
+        expect(ann).toHaveLength(1);
+        expect(ann[0].createdAt.getTime()).toBeLessThanOrEqual(done.createdAt.getTime());
+        expect(req.processRequirementStatus).toBe('BLOCKED');
+      }
+    }
   });
 
   it('annotate on a Frozen case -> 422 (manager and executive); non-visible still 404', async () => {
