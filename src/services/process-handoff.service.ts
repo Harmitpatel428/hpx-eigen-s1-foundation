@@ -482,21 +482,36 @@ export class ProcessHandoffService {
     ctx: TenantContext, caseId: string, reqId: string,
     status: ProcessRequirementStatus | null, restrictToUserId?: string,
   ) {
+    // View-all: case in tenant. Otherwise: caller is E-component and the requirement has a live
+    // source to a live component assigned to them (manual requirements -> 404).
     const c = await this.prisma.docCase.findFirst({
-      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
-      select: { id: true },
+      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null },
+      select: { processHandoffState: true },
     });
     if (!c) throw new ResourceNotFoundError();
+    if (restrictToUserId) {
+      const eligible = await this.prisma.user.count({ where: { id: restrictToUserId, ...componentAssigneeWhere(ctx.tenantId) } });
+      if (!eligible) throw new ResourceNotFoundError();
+    }
     const req = await this.prisma.docCaseDocument.findFirst({
-      where: { id: reqId, caseId, tenantId: ctx.tenantId, deletedAt: null },
-      select: { id: true },
+      where: {
+        id: reqId, caseId, tenantId: ctx.tenantId, deletedAt: null,
+        ...(restrictToUserId && {
+          componentSources: { some: { deletedAt: null, policyComponent: { deletedAt: null, assignedTo: restrictToUserId } } },
+        }),
+      },
+      select: { processRequirementStatus: true },
     });
     if (!req) throw new ResourceNotFoundError();
+    if (c.processHandoffState === ProcessHandoffState.COMPLETED) {
+      throw new BusinessRuleViolationError('Process complete — requirements are read-only.');
+    }
+    if (req.processRequirementStatus === status) return this.prisma.docCaseDocument.findUniqueOrThrow({ where: { id: reqId } });
     const updated = await this.prisma.docCaseDocument.update({ where: { id: reqId }, data: { processRequirementStatus: status } });
     await this.audit.log({
       tenantId: ctx.tenantId, actorUserId: ctx.userId,
       eventType: 'PROCESS_REQUIREMENT_ANNOTATED', entityType: 'DocCaseDocument', entityId: reqId,
-      operation: 'UPDATE', payload: { caseId, processRequirementStatus: status },
+      operation: 'UPDATE', payload: { caseId, processRequirementStatus: status, from: req.processRequirementStatus, to: status },
     });
     return updated;
   }

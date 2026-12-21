@@ -26,11 +26,11 @@ const trackedTenants: string[] = [];
 
 function uid() { return crypto.randomUUID(); }
 
-async function req(method: 'GET' | 'POST', path: string, token?: string, body?: unknown) {
+async function req(method: 'GET' | 'POST' | 'PATCH', path: string, token?: string, body?: unknown) {
   const res = await fetch(`${baseUrl}/api/v1/process${path}`, {
     method,
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+    ...(method !== 'GET' ? { body: JSON.stringify(body ?? {}) } : {}),
   });
   let json: any;
   try { json = await res.json(); } catch { json = null; }
@@ -38,6 +38,7 @@ async function req(method: 'GET' | 'POST', path: string, token?: string, body?: 
 }
 const get = (p: string, t?: string) => req('GET', p, t);
 const post = (p: string, t?: string, b?: unknown) => req('POST', p, t, b);
+const patch = (p: string, t?: string, b?: unknown) => req('PATCH', p, t, b);
 
 async function makeSession(userId: string, tenantId: string): Promise<string> {
   const sessionId = uid();
@@ -500,5 +501,67 @@ describe('component read models', () => {
     });
     expect(comps[1]).toMatchObject({ selectionId: w.selB, assignee: null, processStatus: 'NOT_STARTED' });
     expect(data.documents.find((d: any) => d.id === w.reqShared).componentSources).toHaveLength(2);
+  });
+});
+
+describe('PATCH /process/cases/:caseId/requirements/:reqId (annotate)', () => {
+  const url = (w: Awaited<ReturnType<typeof seedWorld>>, reqId: string) => `/cases/${w.caseId}/requirements/${reqId}`;
+  const audits = (w: Awaited<ReturnType<typeof seedWorld>>) =>
+    prisma.auditLog.count({ where: { tenantId: w.tenantId, eventType: 'PROCESS_REQUIREMENT_ANNOTATED' } });
+  const setup = async () => {
+    const w = await seedWorld();
+    await post(assignUrl(w.selA), w.manager.token, { assigneeUserId: w.execA.user.id });
+    await post(assignUrl(w.selB), w.manager.token, { assigneeUserId: w.execB.user.id });
+    return w;
+  };
+
+  it('execA annotates reqShared; execB sees it and may change it (last write wins, two audit rows)', async () => {
+    const w = await setup();
+    expect((await patch(url(w, w.reqShared), w.execA.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(200);
+    expect((await prisma.docCaseDocument.findUniqueOrThrow({ where: { id: w.reqShared } })).processRequirementStatus).toBe('BLOCKED');
+    const r = await patch(url(w, w.reqShared), w.execB.token, { processRequirementStatus: 'RECEIVED_BY_PROCESS' });
+    expect(r.status).toBe(200);
+    expect(r.body.data.processRequirementStatus).toBe('RECEIVED_BY_PROCESS');
+    expect(await audits(w)).toBe(2);
+    const a = await prisma.auditLog.findMany({ where: { tenantId: w.tenantId, eventType: 'PROCESS_REQUIREMENT_ANNOTATED' }, orderBy: { createdAt: 'desc' } });
+    expect(a[0].payload).toMatchObject({ caseId: w.caseId, from: 'BLOCKED', to: 'RECEIVED_BY_PROCESS' });
+  });
+
+  it('execA cannot annotate reqManual or a requirement linked only to selB -> 404', async () => {
+    const w = await setup();
+    const onlyB = await prisma.docCaseDocument.create({ data: { tenantId: w.tenantId, caseId: w.caseId, name: 'B only' } });
+    await prisma.docCaseDocumentComponentSource.create({
+      data: { tenantId: w.tenantId, caseId: w.caseId, documentId: onlyB.id, policyAssignmentId: w.assignment.id, policyComponentId: w.selB, componentId: w.compB.id },
+    });
+    expect((await patch(url(w, w.reqManual), w.execA.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(404);
+    expect((await patch(url(w, onlyB.id), w.execA.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(404);
+    expect(await audits(w)).toBe(0);
+  });
+
+  it('manager annotates reqManual', async () => {
+    const w = await setup();
+    const r = await patch(url(w, w.reqManual), w.manager.token, { processRequirementStatus: 'PENDING_EXTERNAL' });
+    expect(r.status).toBe(200);
+    expect(r.body.data.processRequirementStatus).toBe('PENDING_EXTERNAL');
+  });
+
+  it('re-submitting the current value writes no audit row (null == null included)', async () => {
+    const w = await setup();
+    expect((await patch(url(w, w.reqAOnly), w.execA.token, { processRequirementStatus: null })).status).toBe(200);
+    expect(await audits(w)).toBe(0);
+    await patch(url(w, w.reqAOnly), w.execA.token, { processRequirementStatus: 'BLOCKED' });
+    const r = await patch(url(w, w.reqAOnly), w.execA.token, { processRequirementStatus: 'BLOCKED' });
+    expect(r.status).toBe(200);
+    expect(r.body.data.processRequirementStatus).toBe('BLOCKED');
+    expect(await audits(w)).toBe(1);
+  });
+
+  it('annotate on a Frozen case -> 422 (manager and executive); non-visible still 404', async () => {
+    const w = await setup();
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { processHandoffState: ProcessHandoffState.COMPLETED } });
+    expect((await patch(url(w, w.reqShared), w.execA.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(422);
+    expect((await patch(url(w, w.reqManual), w.manager.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(422);
+    expect((await patch(url(w, w.reqManual), w.execA.token, { processRequirementStatus: 'BLOCKED' })).status).toBe(404);
+    expect(await audits(w)).toBe(0);
   });
 });
