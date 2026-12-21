@@ -3,6 +3,7 @@ import { PrismaClient, ProcessReturnReason } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
 import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
+import { ProcessComponentService } from '../services/process-component.service';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { ValidationError } from '../types/exceptions';
@@ -24,6 +25,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   const svc = new ProcessHandoffService(prisma);
   const activities = new ProcessActivitiesService(prisma);
   const reports = new ProcessReportsService(prisma);
+  const components = new ProcessComponentService(prisma);
 
   /**
    * GET /api/v1/process/cases — Process case queue (the three Process statuses).
@@ -73,6 +75,18 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const { assigneeUserId } = req.body as { assigneeUserId?: string };
         if (!assigneeUserId || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
         res.json({ success: true, data: await svc.assign({ tenantId, userId }, req.params.id, assigneeUserId) });
+      } catch (err) { next(err); }
+    });
+
+  /** POST /api/v1/process/components/:selectionId/assign — assign/reassign a component to a Process user. */
+  router.post('/components/:selectionId/assign', authMiddleware, permissionMiddleware('process:assign'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.selectionId)) throw new ValidationError('Invalid component id.');
+        const { assigneeUserId } = req.body as { assigneeUserId?: string };
+        if (!assigneeUserId || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
+        res.json({ success: true, data: await components.assign({ tenantId, userId }, req.params.selectionId, assigneeUserId) });
       } catch (err) { next(err); }
     });
 

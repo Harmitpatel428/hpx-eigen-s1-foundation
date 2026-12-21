@@ -159,6 +159,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // able to attach the corrective document — excluding it would dead-end the
 // ratified return workflow. PENDING_PROCESS_REVIEW / TRANSFERRED_TO_PROCESS are
 // excluded: the case is Process-owned and frozen for Documentation edits.
+/** A deselected/revived component selection starts unassigned and NOT_STARTED. */
+const CLEAR_COMPONENT_ASSIGNMENT = {
+  assignedTo: null, assignedAt: null, assignedBy: null, processStatus: 'NOT_STARTED', statusChangedAt: null,
+} as const;
 const ASSIGN_ALLOWED_STATUSES: DocCaseStatus[] = ['INCOMING', 'RETURNED', 'ACTIVE', 'DOCUMENTATION_READY', 'RETURNED_TO_DOCUMENTATION'];
 const DESELECT_SAFE_STATUSES: DocDocumentStatus[] = ['REQUESTED', 'PENDING_COLLECTION'];
 
@@ -1026,14 +1030,14 @@ export class DocumentationService {
             if (row) {
               // Reviving a selection also clears documentsMaterializedAt so the
               // component's CURRENT active presets materialize again.
-              if (row.deletedAt) await tx.docCasePolicyComponent.update({ where: { id: row.id }, data: { deletedAt: null, documentsMaterializedAt: null } });
+              if (row.deletedAt) await tx.docCasePolicyComponent.update({ where: { id: row.id }, data: { deletedAt: null, documentsMaterializedAt: null, ...CLEAR_COMPONENT_ASSIGNMENT } });
             } else {
               await tx.docCasePolicyComponent.create({ data: { tenantId: ctx.tenantId, caseId, policyAssignmentId: assignment.id, componentId: cid, displayOrder: compOrder.get(cid) ?? 0, createdBy: ctx.userId } });
             }
           }
           for (const s of allSel) {
             if (!s.deletedAt && !incoming.includes(s.componentId)) {
-              await tx.docCasePolicyComponent.update({ where: { id: s.id }, data: { deletedAt: new Date() } });
+              await tx.docCasePolicyComponent.update({ where: { id: s.id }, data: { deletedAt: new Date(), ...CLEAR_COMPONENT_ASSIGNMENT } });
             }
           }
         }
@@ -1043,7 +1047,7 @@ export class DocumentationService {
       const keepTypeIds = new Set(policies.map(p => p.caseTypeId));
       for (const a of current) {
         if (!keepTypeIds.has(a.caseTypeId)) {
-          await tx.docCasePolicyComponent.updateMany({ where: { tenantId: ctx.tenantId, policyAssignmentId: a.id, deletedAt: null }, data: { deletedAt: new Date() } });
+          await tx.docCasePolicyComponent.updateMany({ where: { tenantId: ctx.tenantId, policyAssignmentId: a.id, deletedAt: null }, data: { deletedAt: new Date(), ...CLEAR_COMPONENT_ASSIGNMENT } });
           await tx.docCasePolicyAssignment.update({ where: { id: a.id }, data: { deletedAt: new Date() } });
         }
       }
