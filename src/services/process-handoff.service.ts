@@ -1,3 +1,4 @@
+import { caseOwnerWhere, componentAssigneeWhere, holdsPermissionWhere } from '../utils/process-eligibility.helper';
 import {
   PrismaClient,
   DocCaseStatus,
@@ -196,24 +197,13 @@ export class ProcessHandoffService {
     return result;
   }
 
-  /** Active tenant users eligible to be assigned Process cases (hold the `process:assignable` marker). */
-  async listAssignees(ctx: TenantContext) {
+  /**
+   * Active tenant users eligible for assignment. pool 'owner' = E-owner (case-owner picker),
+   * 'component' = E-component (component assignee picker).
+   */
+  async listAssignees(ctx: TenantContext, pool: 'owner' | 'component' = 'owner') {
     return this.prisma.user.findMany({
-      where: {
-        tenantId: ctx.tenantId,
-        deletedAt: null,
-        status: UserStatus.ACTIVE,
-        userRoles: {
-          some: {
-            role: {
-              tenantId: ctx.tenantId,
-              deletedAt: null,
-              isSystem: false,
-              permissions: { some: { permission: { slug: 'process:assignable' } } },
-            },
-          },
-        },
-      },
+      where: pool === 'owner' ? caseOwnerWhere(ctx.tenantId) : componentAssigneeWhere(ctx.tenantId),
       select: { id: true, firstName: true, lastName: true, email: true },
       orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }, { id: 'asc' }],
     });
@@ -381,7 +371,17 @@ export class ProcessHandoffService {
           select: { id: true, firstName: true, lastName: true, email: true },
         })
       : null;
-    return { ...docCase, assignedUser: assigneeShape(assignee) };
+    // Owner invariant (not E-owner): null = no owner; true iff owner is ACTIVE, not deleted, holds view-all.
+    const ownerEligible = docCase.processAssignedTo
+      ? !!(await this.prisma.user.findFirst({
+          where: {
+            id: docCase.processAssignedTo, status: UserStatus.ACTIVE, deletedAt: null,
+            tenantId: ctx.tenantId, ...holdsPermissionWhere(ctx.tenantId, 'process:case:view-all'),
+          },
+          select: { id: true },
+        }))
+      : null;
+    return { ...docCase, assignedUser: assigneeShape(assignee), ownerEligible };
   }
 
   /**
@@ -393,10 +393,7 @@ export class ProcessHandoffService {
    */
   async assign(ctx: TenantContext, caseId: string, assigneeUserId: string) {
     const assignee = await this.prisma.user.findFirst({
-      where: {
-        id: assigneeUserId, tenantId: ctx.tenantId, deletedAt: null,
-        userRoles: { some: { role: { deletedAt: null, permissions: { some: { permission: { slug: 'process:assignable' } } } } } },
-      },
+      where: { id: assigneeUserId, ...caseOwnerWhere(ctx.tenantId) },
       select: { id: true },
     });
     if (!assignee) throw new ValidationError('Assignee is not in the Process assignee pool of this tenant.');

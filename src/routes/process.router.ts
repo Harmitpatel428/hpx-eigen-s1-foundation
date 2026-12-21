@@ -112,7 +112,9 @@ export function createProcessRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
-        res.json({ success: true, data: await svc.listAssignees({ tenantId, userId }) });
+        const pool = (req.query.pool as string | undefined) ?? 'owner';
+        if (pool !== 'owner' && pool !== 'component') throw new ValidationError('Invalid pool.');
+        res.json({ success: true, data: await svc.listAssignees({ tenantId, userId }, pool) });
       } catch (err) { next(err); }
     });
 
@@ -212,7 +214,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
     });
 
   /** POST /api/v1/process/cases/:id/accept — Process takes ownership. */
-  router.post('/cases/:id/accept', authMiddleware, permissionMiddleware('process:accept'),
+  router.post('/cases/:id/accept', authMiddleware, permissionMiddleware('process:accept'), permissionMiddleware('process:case:view-all'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;

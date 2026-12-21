@@ -182,18 +182,51 @@ describe('Process Phase 0 — queue / detail / assign', () => {
 
   it('assign writes ONLY processAssignedTo (status + handoff state untouched), then exec sees it', async () => {
     const s = await seed();
+    const manager2 = await mkUser(s.tenantId, ['process:view', 'process:case:view-all', 'process:assignable']);
     const before = await prisma.docCase.findUnique({ where: { id: s.unassigned } });
-    const r = await post(`/cases/${s.unassigned}/assign`, s.manager.token, { assigneeUserId: s.exec.user.id });
+    const r = await post(`/cases/${s.unassigned}/assign`, s.manager.token, { assigneeUserId: manager2.user.id });
     expect(r.status).toBe(200);
 
     const after = await prisma.docCase.findUnique({ where: { id: s.unassigned } });
-    expect(after?.processAssignedTo).toBe(s.exec.user.id);
+    expect(after?.processAssignedTo).toBe(manager2.user.id);
     expect(after?.status).toBe(before?.status);                         // unchanged
     expect(after?.processHandoffState).toBe(before?.processHandoffState); // unchanged
     expect(after?.processAcceptedAt).toBe(before?.processAcceptedAt ?? null);
 
-    // Exec now sees the freshly-assigned case in their self-scoped queue.
+    // Legacy data: an Executive-owned case is still visible to that exec in their self-scoped queue.
+    await prisma.docCase.update({ where: { id: s.unassigned }, data: { processAssignedTo: s.exec.user.id } });
     expect(idsOf(await get('/cases', s.exec.token))).toContain(s.unassigned);
+  });
+
+  it('assign rejects an Executive (no view-all) as case owner', async () => {
+    const s = await seed();
+    expect((await post(`/cases/${s.unassigned}/assign`, s.manager.token, { assigneeUserId: s.exec.user.id })).status).toBe(400);
+  });
+
+  it('assign rejects a system-role view-all user', async () => {
+    const s = await seed();
+    const sys = await mkUser(s.tenantId, ['process:view', 'process:case:view-all', 'process:assignable']);
+    const ur = await prisma.userRole.findFirstOrThrow({ where: { userId: sys.user.id } });
+    await prisma.role.update({ where: { id: ur.roleId }, data: { isSystem: true } });
+    expect((await post(`/cases/${s.unassigned}/assign`, s.manager.token, { assigneeUserId: sys.user.id })).status).toBe(400);
+  });
+
+  it('assignees pool=owner lists only E-owner; pool=component requires process:view; bad pool 400', async () => {
+    const s = await seed();
+    const manager2 = await mkUser(s.tenantId, ['process:view', 'process:case:view-all', 'process:assignable']);
+    const assignableNoView = await mkUser(s.tenantId, ['process:assignable']);
+    const ids = (r: { body: any }): string[] => r.body.data.map((u: any) => u.id);
+
+    const owner = await get('/assignees?pool=owner', s.manager.token);
+    expect(owner.status).toBe(200);
+    expect(ids(owner)).toEqual([manager2.user.id]);
+
+    const comp = await get('/assignees?pool=component', s.manager.token);
+    expect(comp.status).toBe(200);
+    expect(ids(comp)).toEqual(expect.arrayContaining([manager2.user.id, s.exec.user.id]));
+    expect(ids(comp)).not.toContain(assignableNoView.user.id);
+
+    expect((await get('/assignees?pool=bogus', s.manager.token)).status).toBe(400);
   });
 
   it('assign rejects a non-tenant assignee (400) and a bad uuid (400)', async () => {

@@ -236,6 +236,33 @@ describe('Doc → Process handover', () => {
     expect((await accept(c.id)).status).toBe(422);
   });
 
+  it('accept without process:case:view-all -> 403, case untouched', async () => {
+    const c = await createCase();
+    await transfer(c.id);
+    const role = await prisma.role.create({ data: { tenantId: TENANT_ID, name: `NoVA-${crypto.randomUUID().slice(0, 6)}` } });
+    for (const p of await prisma.permission.findMany({ where: { slug: { in: ['process:view', 'process:accept'] } } })) {
+      await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: p.id } });
+    }
+    const uid = crypto.randomUUID();
+    await prisma.user.create({ data: { id: uid, email: `nova-${uid}@example.com`, password: 'x', tenantId: TENANT_ID } });
+    await prisma.userRole.create({ data: { userId: uid, roleId: role.id, scopeType: ScopeType.ORGANIZATION } });
+    expect((await accept(c.id, await makeSession(uid))).status).toBe(403);
+    const after = await prisma.docCase.findUnique({ where: { id: c.id } });
+    expect(after?.status).toBe(DocCaseStatus.PENDING_PROCESS_REVIEW);
+    expect(after?.processAssignedTo).toBeNull();
+  });
+
+  it('system-role view-all accept makes the actor owner with ownerEligible true', async () => {
+    await prisma.user.update({ where: { id: ADMIN_ID }, data: { status: 'ACTIVE' } });
+    const c = await createCase();
+    await transfer(c.id);
+    expect((await accept(c.id)).status).toBe(200);
+    expect((await prisma.docCase.findUnique({ where: { id: c.id } }))?.processAssignedTo).toBe(ADMIN_ID);
+    const d = await get(`/api/v1/process/cases/${c.id}`, adminToken);
+    expect(d.status).toBe(200);
+    expect(d.body.data.ownerEligible).toBe(true);
+  });
+
   it('enforces permissions (403) for a user with none', async () => {
     const c = await createCase();
     expect((await transfer(c.id, noPermsToken)).status).toBe(403);
