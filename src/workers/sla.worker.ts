@@ -147,7 +147,7 @@ export async function runSlaSweep(prisma: PrismaClient, now: Date = new Date()):
               type: n.state === 'AT_RISK' ? 'CASE_STAGE_AT_RISK' as const : 'CASE_STAGE_OVERDUE' as const,
               title: n.state === 'AT_RISK' ? 'Case stage at risk' : 'Case stage overdue',
               message: `Stage "${n.stageLabel}" on case ${n.caseRef} is ${n.state === 'AT_RISK' ? 'at risk of breaching' : 'past'} its SLA deadline.`,
-              actionUrl: `/documentation/cases/${n.caseId}`,
+              actionUrl: `/documentation?caseId=${n.caseId}`,
             })));
             await prisma.caseStage.update({ where: { id: n.stageId }, data: { slaNotifiedForState: n.state } });
           } catch (err) {

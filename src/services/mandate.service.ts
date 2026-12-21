@@ -323,7 +323,7 @@ export class MandateService {
         type: NotificationType.MANDATE_UPLOAD_RECEIVED,
         title: 'Mandate uploaded',
         message: `A mandate document was uploaded for case ${docCase.caseNumber || request.caseId}.`,
-        actionUrl: `/documentation/cases/${request.caseId}`,
+        actionUrl: `/documentation?caseId=${request.caseId}`,
       });
     }
 
@@ -555,7 +555,7 @@ export class MandateService {
           type: NotificationType.MANDATE_UPLOAD_RECEIVED,
           title: 'Mandate uploaded by firm',
           message: `A mandate document was uploaded for case ${docCase.caseNumber || caseId}.`,
-          actionUrl: `/documentation/cases/${caseId}`,
+          actionUrl: `/documentation?caseId=${caseId}`,
         }).catch(() => {});
       }
 
@@ -636,7 +636,7 @@ export class MandateService {
         type: NotificationType.MANDATE_UPLOAD_RECEIVED,
         title: 'Mandate upload rejected',
         message: `A mandate upload for case ${docCase.caseNumber || request.caseId} was rejected by the security scanner.`,
-        actionUrl: `/documentation/cases/${request.caseId}`,
+        actionUrl: `/documentation?caseId=${request.caseId}`,
       });
     }
   }

@@ -237,7 +237,7 @@ describe('edge-triggered notifications', () => {
     expect(n.type).toBe('CASE_STAGE_AT_RISK');
     expect(n.message).toContain('Stage "S" on case ');
     expect(n.message).toContain('at risk');
-    expect(n.actionUrl).toBe(`/documentation/cases/${s.caseId}`);
+    expect(n.actionUrl).toBe(`/documentation?caseId=${s.caseId}`);
     const row = await readStage(s.stageId);
     expect(row.slaState).toBe('AT_RISK');
     expect(row.slaNotifiedForState).toBe('AT_RISK');
