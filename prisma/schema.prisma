@@ -147,6 +147,7 @@ enum NotificationType {
   PROCESS_CASE_RETURNED
   // Case-level overdue (dueDate passed) on a Process-owned case — Phase 2b escalation.
   CASE_OVERDUE
+  PROCESS_COMPONENT_ASSIGNED
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1194,6 +1195,8 @@ enum DocEventType {
   DOCUMENT_REMOVED
   PROCESS_CASE_ASSIGNED
   PROCESS_CASE_COMPLETED
+  PROCESS_COMPONENT_ASSIGNED
+  PROCESS_COMPONENT_STATUS_CHANGED
 }
 
 // ─── DocPreset — reusable document requirement template ───────────
@@ -1639,6 +1642,12 @@ model DocCasePolicyComponent {
   // Non-null means later preset edits are NOT applied retroactively; a revived
   // selection resets it to null so current presets materialize again.
   documentsMaterializedAt DateTime?
+  // Process component assignment. assignedTo is a bare uuid (no relation), like processAssignedTo.
+  assignedTo         String?   @db.Uuid
+  assignedAt         DateTime?
+  assignedBy         String?   @db.Uuid
+  processStatus      ComponentProcessStatus @default(NOT_STARTED)
+  statusChangedAt    DateTime?
   createdBy          String?   @db.Uuid
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
@@ -1651,6 +1660,13 @@ model DocCasePolicyComponent {
 
   @@unique([tenantId, policyAssignmentId, componentId])
   @@index([tenantId, caseId])
+  @@index([tenantId, assignedTo])
+}
+
+enum ComponentProcessStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
 }
 
 // ─── DocCaseEvent — append-only event timeline ────────────────────
