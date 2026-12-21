@@ -135,6 +135,8 @@ export class ProcessComponentService {
         select: { processStatus: true, assignedTo: true },
       });
       if (!cur) throw new ResourceNotFoundError();
+      // Re-check ownership under the lock: a concurrent reassign may have moved it.
+      if (!canViewAll && cur.assignedTo !== ctx.userId) throw new ResourceNotFoundError();
       const from = cur.processStatus;
       const to = nextComponentStatus(action, from);
       if (!to) throw new BusinessRuleViolationError(`Cannot ${action} a component that is ${from}.`);

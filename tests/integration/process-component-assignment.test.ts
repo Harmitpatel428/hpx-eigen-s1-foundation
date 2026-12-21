@@ -171,6 +171,8 @@ const assignUrl = (id: string) => `/components/${id}/assign`;
 describe('POST /process/components/:selectionId/assign', () => {
   it('assign writes assignee, event and audit; notifies the new assignee only', async () => {
     const w = await seedWorld();
+    const cn = `CN-${uid().slice(0, 8)}`;
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { caseNumber: cn } });
     const r = await post(assignUrl(w.selA), w.manager.token, { assigneeUserId: w.execA.user.id });
     expect(r.status).toBe(200);
     expect(r.body.data).toEqual({ selectionId: w.selA, assignedTo: w.execA.user.id, processStatus: 'NOT_STARTED' });
@@ -194,8 +196,7 @@ describe('POST /process/components/:selectionId/assign', () => {
     expect(notes[0].recipientUserId).toBe(w.execA.user.id);
     expect(notes[0].title).toBe('Component assigned to you');
     expect(notes[0].actionUrl).toBe(`/process?component=${w.selA}`);
-    const cn = (await prisma.docCase.findUniqueOrThrow({ where: { id: w.caseId } })).caseNumber;
-    expect(notes[0].message).toBe(cn ? `Comp A · Policy One · ${cn}` : 'Comp A · Policy One');
+    expect(notes[0].message).toBe(`Comp A · Policy One · ${cn}`);
   });
 
   it('reassign keeps processStatus and notifies only the new assignee', async () => {
@@ -353,8 +354,17 @@ describe('POST /process/components/:selectionId/:action', () => {
     expect(await prisma.docCaseEvent.count({ where: { caseId: w.caseId, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED' } })).toBe(1);
   });
 
+  it('old assignee gets 404 after reassign (sequential; lock-race itself not deterministic)', async () => {
+    const w = await seedWorld();
+    await assignTo(w, w.execA.user.id);
+    await assignTo(w, w.execB.user.id);
+    expect((await post(act(w.selA, 'start'), w.execA.token)).status).toBe(404);
+    expect((await sel(w.selA)).processStatus).toBe('NOT_STARTED');
+  });
+
   it('assign notification omits the separator when caseNumber is null', async () => {
     const w = await seedWorld();
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { caseNumber: `CN-${uid().slice(0, 8)}` } });
     await prisma.$executeRaw`UPDATE "DocCase" SET "caseNumber" = NULL WHERE id = ${w.caseId}::uuid`;
     await assignTo(w, w.execA.user.id);
     const n = await prisma.notification.findFirstOrThrow({ where: { tenantId: w.tenantId } });
