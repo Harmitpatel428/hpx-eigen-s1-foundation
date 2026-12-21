@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
 import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
 import { ProcessComponentService } from '../services/process-component.service';
+import type { ComponentAction } from '../domain/component-status';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { ValidationError } from '../types/exceptions';
@@ -87,6 +88,18 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const { assigneeUserId } = req.body as { assigneeUserId?: string };
         if (!assigneeUserId || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
         res.json({ success: true, data: await components.assign({ tenantId, userId }, req.params.selectionId, assigneeUserId) });
+      } catch (err) { next(err); }
+    });
+
+  /** POST /api/v1/process/components/:selectionId/:action — start | complete | reopen (assignee or view-all). */
+  router.post('/components/:selectionId/:action', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.selectionId)) throw new ValidationError('Invalid component id.');
+        const action = req.params.action as ComponentAction;
+        if (!['start', 'complete', 'reopen'].includes(action)) throw new ValidationError('Invalid action.');
+        res.json({ success: true, data: await components.transition({ tenantId, userId }, req.params.selectionId, action, canViewAll(req)) });
       } catch (err) { next(err); }
     });
 

@@ -159,12 +159,12 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // able to attach the corrective document — excluding it would dead-end the
 // ratified return workflow. PENDING_PROCESS_REVIEW / TRANSFERRED_TO_PROCESS are
 // excluded: the case is Process-owned and frozen for Documentation edits.
+const ASSIGN_ALLOWED_STATUSES: DocCaseStatus[] = ['INCOMING', 'RETURNED', 'ACTIVE', 'DOCUMENTATION_READY', 'RETURNED_TO_DOCUMENTATION'];
+const DESELECT_SAFE_STATUSES: DocDocumentStatus[] = ['REQUESTED', 'PENDING_COLLECTION'];
 /** A deselected/revived component selection starts unassigned and NOT_STARTED. */
 const CLEAR_COMPONENT_ASSIGNMENT = {
   assignedTo: null, assignedAt: null, assignedBy: null, processStatus: 'NOT_STARTED', statusChangedAt: null,
 } as const;
-const ASSIGN_ALLOWED_STATUSES: DocCaseStatus[] = ['INCOMING', 'RETURNED', 'ACTIVE', 'DOCUMENTATION_READY', 'RETURNED_TO_DOCUMENTATION'];
-const DESELECT_SAFE_STATUSES: DocDocumentStatus[] = ['REQUESTED', 'PENDING_COLLECTION'];
 
 export interface PolicyInput {
   caseTypeId: string;

@@ -194,7 +194,8 @@ describe('POST /process/components/:selectionId/assign', () => {
     expect(notes[0].recipientUserId).toBe(w.execA.user.id);
     expect(notes[0].title).toBe('Component assigned to you');
     expect(notes[0].actionUrl).toBe(`/process?component=${w.selA}`);
-    expect(notes[0].message).toBe(`Comp A · Policy One · ${(await prisma.docCase.findUniqueOrThrow({ where: { id: w.caseId } })).caseNumber ?? ''}`);
+    const cn = (await prisma.docCase.findUniqueOrThrow({ where: { id: w.caseId } })).caseNumber;
+    expect(notes[0].message).toBe(cn ? `Comp A · Policy One · ${cn}` : 'Comp A · Policy One');
   });
 
   it('reassign keeps processStatus and notifies only the new assignee', async () => {
@@ -281,5 +282,82 @@ describe('POST /process/components/:selectionId/assign', () => {
     expect(revived.assignedBy).toBeNull();
     expect(revived.processStatus).toBe('NOT_STARTED');
     expect(revived.statusChangedAt).toBeNull();
+  });
+});
+
+describe('POST /process/components/:selectionId/:action', () => {
+  const act = (id: string, a: string) => `/components/${id}/${a}`;
+  const assignTo = async (w: Awaited<ReturnType<typeof seedWorld>>, userId: string) =>
+    post(assignUrl(w.selA), w.manager.token, { assigneeUserId: userId });
+
+  it('assignee walks start→complete→reopen; each writes event + audit', async () => {
+    const w = await seedWorld();
+    await assignTo(w, w.execA.user.id);
+    const steps: Array<[string, string, string]> = [['start', 'NOT_STARTED', 'IN_PROGRESS'], ['complete', 'IN_PROGRESS', 'COMPLETED'], ['reopen', 'COMPLETED', 'IN_PROGRESS']];
+    for (const [a, from, to] of steps) {
+      const r = await post(act(w.selA, a), w.execA.token);
+      expect(r.status).toBe(200);
+      expect(r.body.data).toEqual({ selectionId: w.selA, assignedTo: w.execA.user.id, processStatus: to });
+      const ev = await prisma.docCaseEvent.findMany({ where: { caseId: w.caseId, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED' }, orderBy: { createdAt: 'desc' } });
+      expect(ev[0].payload).toEqual({ selectionId: w.selA, from, to, action: a });
+    }
+    expect((await sel(w.selA)).statusChangedAt).not.toBeNull();
+    expect(await prisma.docCaseEvent.count({ where: { caseId: w.caseId, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED' } })).toBe(3);
+    const audit = await prisma.auditLog.findMany({ where: { tenantId: w.tenantId, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED' } });
+    expect(audit).toHaveLength(3);
+    expect(audit[0].entityId).toBe(w.selA);
+  });
+
+  it('manager (view-all) may transition an unassigned component', async () => {
+    const w = await seedWorld();
+    const r = await post(act(w.selA, 'start'), w.manager.token);
+    expect(r.status).toBe(200);
+    expect(r.body.data.processStatus).toBe('IN_PROGRESS');
+    expect(r.body.data.assignedTo).toBeNull();
+  });
+
+  it('non-assignee executive gets 404', async () => {
+    const w = await seedWorld();
+    await assignTo(w, w.execA.user.id);
+    expect((await post(act(w.selA, 'start'), w.execB.token)).status).toBe(404);
+    expect((await post(act(w.selB, 'start'), w.execB.token)).status).toBe(404); // unassigned
+    expect((await sel(w.selA)).processStatus).toBe('NOT_STARTED');
+  });
+
+  it('illegal transition → 422; bad action/id → 400', async () => {
+    const w = await seedWorld();
+    await assignTo(w, w.execA.user.id);
+    expect((await post(act(w.selA, 'complete'), w.execA.token)).status).toBe(422);
+    expect((await post(act(w.selA, 'bogus'), w.execA.token)).status).toBe(400);
+    expect((await post(act('nope', 'start'), w.execA.token)).status).toBe(400);
+  });
+
+  it('Frozen case → 422 for every action', async () => {
+    const w = await seedWorld();
+    await assignTo(w, w.execA.user.id);
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { processHandoffState: 'COMPLETED' } });
+    for (const a of ['start', 'complete', 'reopen']) {
+      expect((await post(act(w.selA, a), w.execA.token)).status).toBe(422);
+    }
+    expect((await sel(w.selA)).processStatus).toBe('NOT_STARTED');
+  });
+
+  it('concurrent duplicate start → exactly one transition applied', async () => {
+    const w = await seedWorld();
+    await assignTo(w, w.execA.user.id);
+    const rs = await Promise.all([post(act(w.selA, 'start'), w.execA.token), post(act(w.selA, 'start'), w.execA.token)]);
+    const codes = rs.map(r => r.status).sort();
+    console.log('concurrent start statuses:', codes);
+    expect(codes[0]).toBe(200);
+    expect([409, 422]).toContain(codes[1]);
+    expect(await prisma.docCaseEvent.count({ where: { caseId: w.caseId, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED' } })).toBe(1);
+  });
+
+  it('assign notification omits the separator when caseNumber is null', async () => {
+    const w = await seedWorld();
+    await prisma.$executeRaw`UPDATE "DocCase" SET "caseNumber" = NULL WHERE id = ${w.caseId}::uuid`;
+    await assignTo(w, w.execA.user.id);
+    const n = await prisma.notification.findFirstOrThrow({ where: { tenantId: w.tenantId } });
+    expect(n.message).toBe('Comp A · Policy One');
   });
 });
