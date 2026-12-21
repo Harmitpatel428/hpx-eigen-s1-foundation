@@ -1,6 +1,6 @@
 import {
   PrismaClient, DocCaseStatus, DocEventType, ProcessHandoffState, NotificationType,
-  ComponentProcessStatus, Prisma,
+  ComponentProcessStatus, Prisma, ProcessRequirementStatus, DocDocumentStatus,
 } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
@@ -8,12 +8,59 @@ import { ValidationError, ResourceNotFoundError, BusinessRuleViolationError, Con
 import { componentAssigneeWhere } from '../utils/process-eligibility.helper';
 import { nextComponentStatus, ComponentAction } from '../domain/component-status';
 import type { TenantContext } from './documentation.service';
+import { ComponentAssignee, loadComponentAssignees, assigneeDisplayName } from '../utils/policy-assignment-shape';
 
 export type ComponentWriteResult = {
   selectionId: string;
   assignedTo: string | null;
   processStatus: ComponentProcessStatus;
 };
+
+export type MyComponentRow = {
+  selectionId: string;
+  componentName: string;
+  isMandatory: boolean;
+  policyName: string;
+  processStatus: ComponentProcessStatus;
+  case: { id: string; caseNumber: string | null; company: string | null; frozen: boolean };
+  requirementStatuses: (ProcessRequirementStatus | null)[];
+};
+
+export type ComponentDetail = {
+  selectionId: string;
+  componentName: string;
+  isMandatory: boolean;
+  policyName: string;
+  processStatus: ComponentProcessStatus;
+  assignedAt: Date | null;
+  assignee: ComponentAssignee | null;
+  case: { id: string; caseNumber: string | null; company: string | null; windowOpen: boolean; frozen: boolean };
+  requirements: {
+    id: string;
+    name: string;
+    isMandatory: boolean;
+    status: DocDocumentStatus;
+    processRequirementStatus: ProcessRequirementStatus | null;
+    sharedWith: { componentName: string; assigneeName: string | null }[];
+  }[];
+};
+
+const CASE_SELECT = {
+  id: true, caseNumber: true, status: true, processHandoffState: true, lead: { select: { company: true } },
+} satisfies Prisma.DocCaseSelect;
+
+/** Linked (via DocCaseDocumentComponentSource) non-deleted requirements, in requirement order. */
+const linkedSources = <S extends Prisma.DocCaseDocumentSelect>(select: S) => ({
+  where: { deletedAt: null, document: { deletedAt: null } },
+  orderBy: [{ document: { displayOrder: 'asc' } }, { document: { createdAt: 'asc' } }],
+  select: { document: { select } },
+}) satisfies Prisma.DocCasePolicyComponent$documentSourcesArgs;
+
+/** Each requirement once, even if a selection is linked to it twice. */
+function uniqueDocs<D extends { id: string }>(sources: { document: D }[]): D[] {
+  const byId = new Map(sources.map(s => [s.document.id, s.document]));
+  return [...byId.values()];
+}
 
 /** Per-component Process assignment (Process dept). Writes are only allowed in the Window. */
 export class ProcessComponentService {
@@ -162,5 +209,104 @@ export class ProcessComponentService {
       });
       return { selectionId, assignedTo: cur.assignedTo, processStatus: to };
     });
+  }
+
+  /** The caller's assigned components on Window or Frozen cases. Empty unless the caller ∈ E-component. */
+  async listMine(ctx: TenantContext): Promise<MyComponentRow[]> {
+    if (!(await this.isComponentAssignee(ctx))) return [];
+    const rows = await this.prisma.docCasePolicyComponent.findMany({
+      where: {
+        tenantId: ctx.tenantId, deletedAt: null, assignedTo: ctx.userId,
+        policyAssignment: { deletedAt: null, case: { deletedAt: null, status: DocCaseStatus.TRANSFERRED_TO_PROCESS } },
+      },
+      orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
+      select: {
+        id: true, processStatus: true,
+        component: { select: { name: true, isMandatory: true } },
+        policyAssignment: { select: { caseType: { select: { name: true } }, case: { select: CASE_SELECT } } },
+        documentSources: linkedSources({ id: true, processRequirementStatus: true }),
+      },
+    });
+    return rows.map(r => {
+      const c = r.policyAssignment.case;
+      return {
+        selectionId: r.id,
+        componentName: r.component.name,
+        isMandatory: r.component.isMandatory,
+        policyName: r.policyAssignment.caseType.name,
+        processStatus: r.processStatus,
+        case: { id: c.id, caseNumber: c.caseNumber, company: c.lead.company, frozen: c.processHandoffState === ProcessHandoffState.COMPLETED },
+        requirementStatuses: uniqueDocs(r.documentSources).map(d => d.processRequirementStatus),
+      };
+    });
+  }
+
+  /**
+   * One component with its linked requirements. View-all sees any tenant selection; anyone else
+   * only their own, while ∈ E-component, on a Window/Frozen case. Every miss is the same 404.
+   */
+  async getComponent(ctx: TenantContext, selectionId: string, canViewAll: boolean): Promise<ComponentDetail> {
+    const sel = await this.prisma.docCasePolicyComponent.findFirst({
+      where: {
+        id: selectionId, tenantId: ctx.tenantId, deletedAt: null,
+        ...(canViewAll ? {} : { assignedTo: ctx.userId }),
+        policyAssignment: {
+          deletedAt: null,
+          case: { deletedAt: null, ...(canViewAll ? {} : { status: DocCaseStatus.TRANSFERRED_TO_PROCESS }) },
+        },
+      },
+      select: {
+        id: true, processStatus: true, assignedTo: true, assignedAt: true,
+        component: { select: { name: true, isMandatory: true } },
+        policyAssignment: { select: { caseType: { select: { name: true } }, case: { select: CASE_SELECT } } },
+        documentSources: linkedSources({
+          id: true, name: true, isMandatory: true, status: true, processRequirementStatus: true,
+          componentSources: {
+            where: {
+              deletedAt: null, policyComponentId: { not: selectionId },
+              policyComponent: { deletedAt: null, policyAssignment: { deletedAt: null } },
+            },
+            orderBy: [{ displayOrderAtLink: 'asc' }, { createdAt: 'asc' }],
+            select: { policyComponentId: true, policyComponent: { select: { assignedTo: true, component: { select: { name: true } } } } },
+          },
+        }),
+      },
+    });
+    if (!sel) throw new ResourceNotFoundError();
+    if (!canViewAll && !(await this.isComponentAssignee(ctx))) throw new ResourceNotFoundError();
+
+    const docs = uniqueDocs(sel.documentSources);
+    const userIds = [sel.assignedTo, ...docs.flatMap(d => d.componentSources.map(s => s.policyComponent.assignedTo))]
+      .filter((x): x is string => !!x);
+    const assignees = await loadComponentAssignees(this.prisma, ctx.tenantId, userIds);
+    const nameOf = (id: string | null) => {
+      const a = id ? assignees.get(id) : undefined;
+      return a ? assigneeDisplayName(a) : null;
+    };
+    const c = sel.policyAssignment.case;
+    return {
+      selectionId: sel.id,
+      componentName: sel.component.name,
+      isMandatory: sel.component.isMandatory,
+      policyName: sel.policyAssignment.caseType.name,
+      processStatus: sel.processStatus,
+      assignedAt: sel.assignedAt,
+      assignee: (sel.assignedTo && assignees.get(sel.assignedTo)) || null,
+      case: {
+        id: c.id, caseNumber: c.caseNumber, company: c.lead.company,
+        windowOpen: c.status === DocCaseStatus.TRANSFERRED_TO_PROCESS && c.processHandoffState === ProcessHandoffState.ACCEPTED,
+        frozen: c.processHandoffState === ProcessHandoffState.COMPLETED,
+      },
+      requirements: docs.map(d => ({
+        id: d.id, name: d.name, isMandatory: d.isMandatory, status: d.status,
+        processRequirementStatus: d.processRequirementStatus,
+        sharedWith: [...new Map(d.componentSources.map(s => [s.policyComponentId, s.policyComponent])).values()]
+          .map(pc => ({ componentName: pc.component.name, assigneeName: nameOf(pc.assignedTo) })),
+      })),
+    };
+  }
+
+  private async isComponentAssignee(ctx: TenantContext): Promise<boolean> {
+    return !!(await this.prisma.user.findFirst({ where: { id: ctx.userId, ...componentAssigneeWhere(ctx.tenantId) }, select: { id: true } }));
   }
 }

@@ -23,6 +23,7 @@ import {
 } from '../types/exceptions';
 import { canTransition, checkReturnReason, precondition } from '../domain/process-handoff';
 import { processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import { COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments } from '../utils/policy-assignment-shape';
 import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import type { TenantContext } from './documentation.service';
 
@@ -348,8 +349,9 @@ export class ProcessHandoffService {
         documents: {
           where: { deletedAt: null },
           orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
-          include: { storageRefs: { orderBy: { createdAt: 'desc' } } },
+          include: { storageRefs: { orderBy: { createdAt: 'desc' } }, componentSources: COMPONENT_SOURCES_INCLUDE },
         },
+        policyAssignments: POLICY_ASSIGNMENTS_INCLUDE,
         uploadedDocuments: {
           where: { deletedAt: null, isActive: true },
           orderBy: [{ createdAt: 'desc' }],
@@ -381,7 +383,14 @@ export class ProcessHandoffService {
           select: { id: true },
         }))
       : null;
-    return { ...docCase, assignedUser: assigneeShape(assignee), ownerEligible };
+    const { documents, policyAssignments, ...rest } = docCase;
+    return {
+      ...rest,
+      documents: shapeDocuments(documents),
+      policyAssignments: await loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId),
+      assignedUser: assigneeShape(assignee),
+      ownerEligible,
+    };
   }
 
   /**

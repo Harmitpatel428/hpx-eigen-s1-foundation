@@ -79,6 +79,25 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
+  /** GET /api/v1/process/components/mine — the caller's assigned components (Window or Frozen). */
+  router.get('/components/mine', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await components.listMine({ tenantId, userId }) });
+      } catch (err) { next(err); }
+    });
+
+  /** GET /api/v1/process/components/:selectionId — component detail (assignee or view-all; else 404). */
+  router.get('/components/:selectionId', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.selectionId)) throw new ValidationError('Invalid component id.');
+        res.json({ success: true, data: await components.getComponent({ tenantId, userId }, req.params.selectionId, canViewAll(req)) });
+      } catch (err) { next(err); }
+    });
+
   /** POST /api/v1/process/components/:selectionId/assign — assign/reassign a component to a Process user. */
   router.post('/components/:selectionId/assign', authMiddleware, permissionMiddleware('process:assign'),
     async (req: Request, res: Response, next: NextFunction) => {

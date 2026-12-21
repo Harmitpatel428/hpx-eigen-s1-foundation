@@ -12,7 +12,9 @@ import * as jwt from 'jsonwebtoken';
 import express, { Request, Response, NextFunction } from 'express';
 
 import { createProcessRouter } from '../../src/routes/process.router';
+import { createDocumentationRouter } from '../../src/routes/documentation.router';
 import { DocumentationService } from '../../src/services/documentation.service';
+import { ProcessComponentService } from '../../src/services/process-component.service';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
@@ -73,6 +75,7 @@ beforeAll(async () => {
   const app = express();
   app.use(express.json());
   app.use('/api/v1/process', createProcessRouter(prisma));
+  app.use('/api/v1/documentation', createDocumentationRouter(prisma));
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppException) { res.status(err.httpStatus).json({ code: err.code, message: err.message }); return; }
     res.status(500).json({ code: 'INTERNAL_ERROR', message: 'Unexpected error' });
@@ -369,5 +372,133 @@ describe('POST /process/components/:selectionId/:action', () => {
     await assignTo(w, w.execA.user.id);
     const n = await prisma.notification.findFirstOrThrow({ where: { tenantId: w.tenantId } });
     expect(n.message).toBe('Comp A · Policy One');
+  });
+});
+
+describe('component read models', () => {
+  const assign = (w: Awaited<ReturnType<typeof seedWorld>>, selectionId: string, userId: string) =>
+    post(assignUrl(selectionId), w.manager.token, { assigneeUserId: userId });
+  const dropPerm = async (userId: string, slug: string) => {
+    const ur = await prisma.userRole.findFirstOrThrow({ where: { userId } });
+    await prisma.rolePermission.deleteMany({ where: { roleId: ur.roleId, permission: { slug } } });
+  };
+
+  it('mine lists only own, Window or Frozen cases, with requirementStatuses from linked sources only', async () => {
+    const w = await seedWorld();
+    await assign(w, w.selA, w.execA.user.id);
+    await prisma.docCaseDocument.update({ where: { id: w.reqShared }, data: { processRequirementStatus: 'RECEIVED_BY_PROCESS' } });
+
+    const r = await get('/components/mine', w.execA.token);
+    expect(r.status).toBe(200);
+    expect(r.body.data).toHaveLength(1);
+    const row = r.body.data[0];
+    expect(row).toMatchObject({
+      selectionId: w.selA, componentName: 'Comp A', isMandatory: false, policyName: 'Policy One', processStatus: 'NOT_STARTED',
+      case: { id: w.caseId, frozen: false },
+    });
+    expect([...row.requirementStatuses].sort()).toEqual(['RECEIVED_BY_PROCESS', null].sort());
+
+    expect((await get('/components/mine', w.execB.token)).body.data).toEqual([]);
+
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { processHandoffState: 'COMPLETED' } });
+    const frozen = await get('/components/mine', w.execA.token);
+    expect(frozen.body.data.map((x: any) => x.case.frozen)).toEqual([true]);
+
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { status: 'RETURNED_TO_DOCUMENTATION', processHandoffState: 'RETURNED' } });
+    expect((await get('/components/mine', w.execA.token)).body.data).toEqual([]);
+  });
+
+  it('mine is empty once the user leaves E-component', async () => {
+    const w = await seedWorld();
+    await assign(w, w.selA, w.execA.user.id);
+    expect((await get('/components/mine', w.execA.token)).body.data).toHaveLength(1);
+
+    await dropPerm(w.execA.user.id, 'process:assignable');
+    const r = await get('/components/mine', w.execA.token);
+    expect(r.status).toBe(200);
+    expect(r.body.data).toEqual([]);
+
+    await dropPerm(w.execA.user.id, 'process:view');
+    const svc = new ProcessComponentService(prisma);
+    expect(await svc.listMine({ tenantId: w.tenantId, userId: w.execA.user.id })).toEqual([]);
+  });
+
+  it('component detail lists sharedWith naming the other component and its assignee', async () => {
+    const w = await seedWorld();
+    await prisma.user.update({ where: { id: w.execB.user.id }, data: { firstName: 'Bea', lastName: 'Exec' } });
+    await assign(w, w.selA, w.execA.user.id);
+    await assign(w, w.selB, w.execB.user.id);
+
+    const r = await get(`/components/${w.selA}`, w.execA.token);
+    expect(r.status).toBe(200);
+    const d = r.body.data;
+    expect(d).toMatchObject({
+      selectionId: w.selA, componentName: 'Comp A', policyName: 'Policy One', processStatus: 'NOT_STARTED',
+      assignee: { id: w.execA.user.id, eligible: true, emailHandle: w.execA.user.email.split('@')[0] },
+      case: { id: w.caseId, windowOpen: true, frozen: false },
+    });
+    expect(d.assignedAt).not.toBeNull();
+    expect(d.requirements.map((q: any) => q.id)).toEqual([w.reqShared, w.reqAOnly]);
+    expect(d.requirements[0].sharedWith).toEqual([{ componentName: 'Comp B', assigneeName: 'Bea Exec' }]);
+    expect(d.requirements[1].sharedWith).toEqual([]);
+    expect(d.requirements[0]).toMatchObject({ name: 'Shared', isMandatory: true, status: 'PENDING_COLLECTION', processRequirementStatus: null });
+
+    // Unassigned sibling → assigneeName null; nameless assignee → email handle.
+    await assign(w, w.selB, w.execA.user.id);
+    const again = await get(`/components/${w.selA}`, w.manager.token);
+    expect(again.body.data.requirements[0].sharedWith).toEqual([{ componentName: 'Comp B', assigneeName: w.execA.user.email.split('@')[0] }]);
+    const b = await get(`/components/${w.selB}`, w.manager.token);
+    expect(b.body.data.requirements[0].sharedWith).toEqual([{ componentName: 'Comp A', assigneeName: w.execA.user.email.split('@')[0] }]);
+  });
+
+  it('component detail 404 body is identical for a foreign, a reassigned-away and a nonexistent id', async () => {
+    const w = await seedWorld();
+    const other = await seedWorld();
+    await assign(w, w.selA, w.execA.user.id);
+    await assign(w, w.selA, w.execB.user.id);
+
+    const reassigned = await get(`/components/${w.selA}`, w.execA.token);
+    const foreign = await get(`/components/${other.selA}`, w.execA.token);
+    const missing = await get(`/components/${uid()}`, w.execA.token);
+    const foreignViewAll = await get(`/components/${other.selA}`, w.manager.token);
+    for (const r of [reassigned, foreign, missing, foreignViewAll]) {
+      expect(r.status).toBe(404);
+      expect(r.body).toEqual(missing.body);
+    }
+    expect((await get('/components/nope', w.execA.token)).status).toBe(400);
+    expect((await get(`/components/${w.selA}`, w.execB.token)).status).toBe(200);
+  });
+
+  it('Process case detail carries policyAssignments with assignee/processStatus and componentSources on documents', async () => {
+    const w = await seedWorld();
+    await assign(w, w.selA, w.execA.user.id);
+    const r = await get(`/cases/${w.caseId}`, w.manager.token);
+    expect(r.status).toBe(200);
+    expect(r.body.data.ownerEligible).toBe(true);
+    const comps = r.body.data.policyAssignments[0].components;
+    expect(comps.map((c: any) => c.selectionId)).toEqual([w.selA, w.selB]);
+    expect(comps[0].assignee).toMatchObject({ id: w.execA.user.id, eligible: true });
+    expect(comps[0].processStatus).toBe('NOT_STARTED');
+    expect(comps[1].assignee).toBeNull();
+    const shared = r.body.data.documents.find((d: any) => d.id === w.reqShared);
+    expect(shared.componentSources.map((s: any) => s.componentName).sort()).toEqual(['Comp A', 'Comp B']);
+    expect(r.body.data.documents.find((d: any) => d.id === w.reqManual).componentSources).toEqual([]);
+  });
+
+  it('Doc case detail components carry assignee and processStatus', async () => {
+    const w = await seedWorld();
+    await assign(w, w.selA, w.execA.user.id);
+    await dropPerm(w.execA.user.id, 'process:assignable');
+    const doc = await mkUser(w.tenantId, ['doc:view', 'doc:case:view-all']);
+    const res = await fetch(`${baseUrl}/api/v1/documentation/cases/${w.caseId}`, { headers: { Authorization: `Bearer ${doc.token}` } });
+    expect(res.status).toBe(200);
+    const data = (await res.json() as any).data;
+    const comps = data.policyAssignments[0].components;
+    expect(comps[0]).toMatchObject({
+      selectionId: w.selA, processStatus: 'NOT_STARTED',
+      assignee: { id: w.execA.user.id, firstName: null, lastName: null, emailHandle: w.execA.user.email.split('@')[0], eligible: false },
+    });
+    expect(comps[1]).toMatchObject({ selectionId: w.selB, assignee: null, processStatus: 'NOT_STARTED' });
+    expect(data.documents.find((d: any) => d.id === w.reqShared).componentSources).toHaveLength(2);
   });
 });

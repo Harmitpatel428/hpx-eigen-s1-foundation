@@ -22,6 +22,9 @@ import { logger } from '../utils/logger';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
 import {
+  COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments,
+} from '../utils/policy-assignment-shape';
+import {
   ValidationError,
   ResourceNotFoundError,
   BusinessRuleViolationError,
@@ -767,14 +770,7 @@ export class DocumentationService {
           include: {
             storageRefs: { orderBy: { createdAt: 'desc' } },
             // Active provenance only: which components require this requirement.
-            componentSources: {
-              where:   { deletedAt: null },
-              orderBy: [{ displayOrderAtLink: 'asc' }, { createdAt: 'asc' }],
-              include: {
-                component:         { select: { id: true, name: true } },
-                componentDocument: { select: { id: true, name: true, isActive: true, deletedAt: true } },
-              },
-            },
+            componentSources: COMPONENT_SOURCES_INCLUDE,
           },
         },
         // Firm/client uploaded files (unified Document store). R5 payload contract —
@@ -810,75 +806,17 @@ export class DocumentationService {
         overrides: {
           orderBy: { allowedAt: 'desc' },
         },
-        policyAssignments: {
-          where:   { deletedAt: null },
-          orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
-          include: {
-            caseType:   { select: { id: true, name: true, key: true, status: true, deletedAt: true } },
-            components: {
-              where:   { deletedAt: null },
-              orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
-              include: { component: { select: { id: true, name: true, description: true, isMandatory: true, displayOrder: true, isActive: true, deletedAt: true } } },
-            },
-          },
-        },
+        policyAssignments: POLICY_ASSIGNMENTS_INCLUDE,
         _count: { select: { documents: true } },
       },
     });
     if (!docCase) throw new ResourceNotFoundError();
 
-    // Shape policy assignments for the client: flag the effective primary (first by
-    // displayOrder) and reshape component selections. If no active assignment rows
-    // exist but a legacy caseTypeId is set, emit a read-only-only derived entry so the
-    // edit dialog can prefill — this sentinel (id `legacy:…`) is never persisted and the
-    // FE must send the plain caseTypeId on first real save.
+    // Requirements carry flattened component provenance; policy assignments are shaped
+    // (primary flag, selections with assignee/processStatus, legacy derived entry).
     const { policyAssignments, documents, ...rest } = docCase;
-
-    // Flatten each document's component provenance for the client. Every other
-    // document field (including requirementDedupeKey / isComponentMerged) rides
-    // along untouched.
-    const shapedDocuments = documents.map(d => {
-      const { componentSources, ...doc } = d;
-      return {
-        ...doc,
-        componentSources: componentSources.map(s => ({
-          id:                   s.id,
-          componentId:          s.componentId,
-          componentName:        s.component.name,
-          componentDocumentId:  s.componentDocumentId,
-          componentDocumentName: s.componentDocument?.name ?? null,
-          policyAssignmentId:   s.policyAssignmentId,
-          policyComponentId:    s.policyComponentId,
-          isMandatoryAtLink:    s.isMandatoryAtLink,
-          displayOrderAtLink:   s.displayOrderAtLink,
-          componentDocument:    s.componentDocument ? { isActive: s.componentDocument.isActive, deletedAt: s.componentDocument.deletedAt } : null,
-        })),
-      };
-    });
-    let shapedAssignments = policyAssignments.map((pa, i) => ({
-      id:           pa.id,
-      caseTypeId:   pa.caseTypeId,
-      proposalDate: pa.proposalDate,
-      actualDate:   pa.actualDate,
-      displayOrder: pa.displayOrder,
-      isPrimary:    i === 0,
-      derived:      false,
-      caseType:     pa.caseType,
-      components:   pa.components.map(c => ({ selectionId: c.id, componentId: c.componentId, displayOrder: c.displayOrder, component: c.component })),
-    }));
-
-    if (shapedAssignments.length === 0 && docCase.caseTypeId) {
-      const ct = await this.prisma.caseType.findFirst({
-        where:  { id: docCase.caseTypeId, tenantId: ctx.tenantId },
-        select: { id: true, name: true, key: true, status: true, deletedAt: true },
-      });
-      if (ct) {
-        shapedAssignments = [{
-          id: `legacy:${ct.id}`, caseTypeId: ct.id, proposalDate: null, actualDate: null,
-          displayOrder: 0, isPrimary: true, derived: true, caseType: ct, components: [],
-        }];
-      }
-    }
+    const shapedDocuments = shapeDocuments(documents);
+    const shapedAssignments = await loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId);
 
     // Count of files the download-all ZIP would pack (same predicate as listCaseDocumentsForDownload): all non-deleted uploaded Documents, incl. inactive versions. Drives the Download-All button's enabled state so a 409 is never reachable from the UI.
     const downloadableFileCount = await this.prisma.document.count({
