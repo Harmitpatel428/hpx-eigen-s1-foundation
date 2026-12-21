@@ -113,12 +113,15 @@ describe('processAssignedTo grants case visibility only while the assignee holds
     const mgrRole = await role(`Process Manager ${uid().slice(0, 6)}`, ['process:view', 'process:assign', 'process:case:view-all']);
     const mgr = await mkUser([[mgrRole, ScopeType.OWN]]);
     const docOnly = await mkUser([[R.docExec, ScopeType.OWN]]);
-    const inPool = await mkUser([[R.procExec, ScopeType.OWN]]);
+    const ownerRole = await role(`Process Owner ${uid().slice(0, 6)}`, ['process:view', 'process:assignable', 'process:case:view-all']);
+    const inPool = await mkUser([[ownerRole, ScopeType.OWN]]);
+    const execNoViewAll = await mkUser([[R.procExec, ScopeType.OWN]]);
     const c = await processCase(inPool.id);
     await prisma.docCase.update({ where: { id: c.caseId }, data: { processAssignedTo: null, status: DocCaseStatus.PENDING_PROCESS_REVIEW } });
     const rejected = await call('POST', `/process/cases/${c.caseId}/assign`, mgr.token, { assigneeUserId: docOnly.id });
     expect(rejected.status).toBe(400);
     expect((await prisma.docCase.findUniqueOrThrow({ where: { id: c.caseId } })).processAssignedTo).toBeNull();
+    expect((await call('POST', `/process/cases/${c.caseId}/assign`, mgr.token, { assigneeUserId: execNoViewAll.id })).status).toBe(400);
     expect((await call('POST', `/process/cases/${c.caseId}/assign`, mgr.token, { assigneeUserId: inPool.id })).status).toBe(200);
   });
 });
