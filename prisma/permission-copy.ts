@@ -375,7 +375,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'A Process Executive opens their queue to see which cases are due this week.',
   },
   'process:accept': {
-    when_on: 'Can accept a case handed over from Documentation into Process.',
+    when_on: 'Can accept a case handed over from Documentation into Process. Works only for people who can also see the full Process queue.',
     when_off: 'They cannot accept incoming cases into Process.',
     example: 'A new case arrives from Documentation and the Process team accepts it.',
   },
@@ -395,8 +395,8 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'An executive is on leave, so the manager reassigns their urgent case to a colleague.',
   },
   'process:assignable': {
-    when_on: 'They can be picked as the owner of a Process case and keep seeing the cases assigned to them.',
-    when_off: 'They cannot be given Process cases, and cases already assigned to them drop out of their view.',
+    when_on: 'They can be assigned Process components, and, if they can also see the full Process queue, be picked as a case owner. Works only together with Process queue access.',
+    when_off: 'They cannot be given Process components or cases, and work already assigned to them drops out of their view.',
     example: 'A new joiner gets this so the Process Manager can start assigning them cases.',
   },
   'process:activity:write': {

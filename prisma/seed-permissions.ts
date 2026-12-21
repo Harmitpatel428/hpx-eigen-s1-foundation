@@ -175,7 +175,7 @@ const PRESET_ROLES: Record<string, string[]> = {
   // No doc:* / handoff:* here; Process neither documents nor runs the Sales handoff.
   // Kept intact for back-compat; Phase 0 splits it into Manager/Executive below.
   'Process': [
-    'process:view', 'process:accept', 'process:return',
+    'process:view', 'process:return',
   ],
   // Process Phase 0 role split. Executive works only their own assigned cases;
   // Manager sees the full queue (view-all) and can assign cases to Executives.
@@ -194,7 +194,7 @@ const PRESET_ROLES: Record<string, string[]> = {
     'process:case:complete', // Phase 2a — Manager-only completion gate (Executives cannot complete)
   ],
   'Process Executive': [
-    'process:view', 'process:accept', 'process:return',
+    'process:view', 'process:return',
     'process:assignable', // Phase 1a: Executives are the primary assignee pool
     'process:activity:write', // Phase 1b
     // Phase 1c — stage execution only (no manage / unlock / override).
