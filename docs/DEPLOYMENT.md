@@ -91,7 +91,7 @@ created: at signup, or by the seed for an organisation that lacks it.
 - A deleted preset role is recreated, with the current preset, at the next deploy.
 - Seed step 4e lists preset-named roles that differ from their preset. It only
   reports; nothing is changed.
-- Redeploying a version from before this change re-adds preset permissions that
+- Redeploying a version older than commit `81b823f` re-adds preset permissions that
   admins removed.
 - If an organisation has no full admin left, a seed run with `SEED_ADMIN_EMAILS`
   restores Organization Admin.
