@@ -81,6 +81,43 @@ you don't want in a deploy context.
   { "enabled": false }
   ```
 
+### Rolling back past component assignment (to a build older than `3108e44`)
+
+Redeploying old code is **not** enough here. Builds older than `3108e44` do not
+know the event types `PROCESS_COMPONENT_ASSIGNED` and
+`PROCESS_COMPONENT_STATUS_CHANGED`, and answer 500 for every case and every
+notification list that contains one ("Value ... not found in enum"). Park those
+rows. The tables, columns and assignments stay; old code ignores them.
+
+1. Take a backup.
+2. Deploy the old build. As soon as it is live (so the new build cannot add more
+   rows), run the block below. Until then the affected screens fail.
+   ```sql
+   BEGIN;
+   CREATE TABLE "_parked_DocCaseEvent" AS SELECT * FROM "DocCaseEvent" WHERE "eventType" IN ('PROCESS_COMPONENT_ASSIGNED', 'PROCESS_COMPONENT_STATUS_CHANGED');
+   CREATE TABLE "_parked_Notification" AS SELECT * FROM "Notification" WHERE "type" = 'PROCESS_COMPONENT_ASSIGNED';
+   DELETE FROM "DocCaseEvent" WHERE id IN (SELECT id FROM "_parked_DocCaseEvent");
+   DELETE FROM "Notification" WHERE id IN (SELECT id FROM "_parked_Notification");
+   COMMIT;
+   ```
+3. The old build's seed grants `process:accept` back to Process Executive roles.
+   Remove it again when you roll forward: migration `20261222000100` does not
+   run twice.
+
+To roll forward, deploy the new build and put the rows back:
+
+```sql
+BEGIN;
+INSERT INTO "DocCaseEvent" SELECT * FROM "_parked_DocCaseEvent";
+INSERT INTO "Notification" SELECT * FROM "_parked_Notification";
+DROP TABLE "_parked_DocCaseEvent", "_parked_Notification";
+COMMIT;
+```
+
+Checked on a database copy on 2026-12-22: 500s before parking, every request 200
+after it, and all tables identical once the rows were put back. Rolling back to
+`3108e44` or later needs none of this.
+
 ## (g) Preset roles
 
 A preset (`src/domain/preset-roles.ts`) is applied once, when the role is
