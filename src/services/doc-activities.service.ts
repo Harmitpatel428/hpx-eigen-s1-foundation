@@ -22,16 +22,16 @@ export class DocActivitiesService {
     page = 1,
     pageSize = 50,
   ) {
-    // Follow-up dates are stored as UTC midnight — use UTC day boundaries (same as LeadActivity).
-    const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const todayEnd = new Date(todayStart.getTime() + 86_400_000);
-
     const where: Prisma.DocActivityWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
       case: { deletedAt: null, ...docCaseVisibilityWhere(restrictToUserId) },
     };
+
+    // Follow-up dates are stored as UTC midnight — use UTC day boundaries (same as LeadActivity).
+    const now = new Date();
+    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const todayEnd = new Date(todayStart.getTime() + 86_400_000);
 
     if (filter === 'DUE_TODAY') {
       where.scheduledAt = { gte: todayStart, lt: todayEnd };
@@ -174,10 +174,12 @@ export class DocActivitiesService {
 
     const note = opts?.note?.trim();
     return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.docActivity.update({
-        where: { id: activity.id },
+      // Conditional write: a double-click must not complete it twice and add a second note or follow-up.
+      const { count } = await tx.docActivity.updateMany({
+        where: { id: activity.id, state: DocActivityState.PENDING },
         data: { state: DocActivityState.COMPLETED, completedAt: new Date() },
       });
+      if (count === 0) throw new ValidationError('Only pending activities can be completed.');
       // Completion note → a case note (the Doc equivalent of Sales writing the note to
       // lead notes), so it surfaces in the case Notes section.
       if (note) {
@@ -199,7 +201,7 @@ export class DocActivitiesService {
           },
         });
       }
-      return updated;
+      return tx.docActivity.findUniqueOrThrow({ where: { id: activity.id } });
     });
   }
 

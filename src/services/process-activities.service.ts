@@ -1,6 +1,7 @@
 import { PrismaClient, ProcessActivityType, ProcessActivityState, Prisma } from '@prisma/client';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { processCaseVisibilityWhere, handedToProcessWhere } from '../utils/process-case-visibility.helper';
+import { bucketRange } from '../utils/follow-up.helper';
 import type { TenantContext } from './documentation.service';
 
 export type ProcessActivityFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
@@ -71,23 +72,13 @@ export class ProcessActivitiesService {
     page = 1,
     pageSize = 50,
   ) {
-    const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const todayEnd = new Date(todayStart.getTime() + 86_400_000);
-
     const where: Prisma.ProcessActivityWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
       case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId), AND: [handedToProcessWhere] },
     };
-    if (filter === 'DUE_TODAY') {
-      where.scheduledAt = { gte: todayStart, lt: todayEnd };
-      where.state = ProcessActivityState.PENDING;
-    } else if (filter === 'UPCOMING') {
-      where.scheduledAt = { gte: todayEnd };
-      where.state = ProcessActivityState.PENDING;
-    } else if (filter === 'OVERDUE') {
-      where.scheduledAt = { lt: todayStart };
+    if (filter === 'DUE_TODAY' || filter === 'UPCOMING' || filter === 'OVERDUE') {
+      where.scheduledAt = bucketRange(filter); // Indian calendar day, as in Sales
       where.state = ProcessActivityState.PENDING;
     } else if (filter === 'MINE') {
       where.case = { deletedAt: null, ...processCaseVisibilityWhere(ctx.userId), AND: [handedToProcessWhere] };
@@ -158,14 +149,16 @@ export class ProcessActivitiesService {
   async complete(ctx: TenantContext, id: string, restrictToUserId: string | undefined, opts: { nextFollowUp?: string; note?: string }) {
     const a = await this.loadVisible(ctx, id, restrictToUserId);
     return this.prisma.$transaction(async (tx) => {
-      const completed = await tx.processActivity.update({
-        where: { id: a.id },
+      // Conditional write: a double-click must not complete it twice and add a second follow-up.
+      const { count } = await tx.processActivity.updateMany({
+        where: { id: a.id, state: ProcessActivityState.PENDING },
         data: {
           state: ProcessActivityState.COMPLETED,
           completedAt: new Date(),
           ...(opts.note ? { metadata: { ...(a.metadata as Record<string, unknown>), completionNote: opts.note.trim() } as Prisma.InputJsonValue } : {}),
         },
       });
+      if (count === 0) throw new ValidationError('Only pending activities can be completed.');
       if (opts.nextFollowUp) {
         const d = new Date(opts.nextFollowUp);
         if (Number.isNaN(d.getTime())) throw new ValidationError('nextFollowUp is not a valid date.');
@@ -177,7 +170,7 @@ export class ProcessActivitiesService {
           },
         });
       }
-      return completed;
+      return tx.processActivity.findUniqueOrThrow({ where: { id: a.id } });
     });
   }
 }
