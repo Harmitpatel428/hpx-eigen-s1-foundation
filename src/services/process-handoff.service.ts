@@ -22,17 +22,10 @@ import {
   ConflictError,
 } from '../types/exceptions';
 import { canTransition, checkReturnReason, precondition } from '../domain/process-handoff';
-import { processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import { processCaseVisibilityWhere, handedToProcessWhere, PROCESS_QUEUE_STATUSES } from '../utils/process-case-visibility.helper';
 import { COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments } from '../utils/policy-assignment-shape';
 import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import type { TenantContext } from './documentation.service';
-
-/** The three Process-relevant case statuses the Process queue surfaces. */
-const PROCESS_QUEUE_STATUSES: DocCaseStatus[] = [
-  DocCaseStatus.PENDING_PROCESS_REVIEW,
-  DocCaseStatus.TRANSFERRED_TO_PROCESS,
-  DocCaseStatus.RETURNED_TO_DOCUMENTATION,
-];
 
 /** Terminal statuses excluded from the overdue KPI. */
 const TERMINAL_STATUSES: DocCaseStatus[] = [
@@ -152,13 +145,14 @@ export class ProcessHandoffService {
    * a note is required only when the reason is OTHER (ratified 2026-10-19).
    */
   async returnToDocumentation(
-    ctx: TenantContext, caseId: string, reasonCode: ProcessReturnReason, note: string,
+    ctx: TenantContext, caseId: string, reasonCode: ProcessReturnReason, note: string, restrictToUserId?: string,
   ) {
     const reasonCheck = checkReturnReason(reasonCode, note);
     if (!reasonCheck.allowed) throw new ValidationError(reasonCheck.reason!);
 
     const result = await this.prisma.$transaction(async (tx) => {
-      const docCase = await this.load(tx, ctx, caseId);
+      // Ownership only: a wrong-state case stays a 422 for callers who can see it.
+      const docCase = await this.load(tx, ctx, caseId, processCaseVisibilityWhere(restrictToUserId));
 
       const check = canTransition('RETURN', docCase.status, docCase.processHandoffState);
       if (!check.allowed) throw new BusinessRuleViolationError(check.reason);
@@ -341,6 +335,7 @@ export class ProcessHandoffService {
       where: {
         id: caseId, tenantId: ctx.tenantId, deletedAt: null,
         ...processCaseVisibilityWhere(opts.restrictToUserId),
+        AND: [handedToProcessWhere],
       },
       include: {
         lead: { select: { id: true, firstName: true, lastName: true, company: true, email: true, phone: true, status: true } },
@@ -408,7 +403,7 @@ export class ProcessHandoffService {
     if (!assignee) throw new ValidationError('Assignee is not in the Process case-owner pool of this tenant.');
 
     return this.prisma.$transaction(async (tx) => {
-      const docCase = await this.load(tx, ctx, caseId);
+      const docCase = await this.load(tx, ctx, caseId, handedToProcessWhere);
       const previous = docCase.processAssignedTo;
 
       await tx.docCase.update({
@@ -489,7 +484,8 @@ export class ProcessHandoffService {
     return this.prisma.$transaction(async (tx) => {
       const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "DocCase" WHERE id = ${caseId}::uuid AND "tenantId" = ${ctx.tenantId}::uuid AND "deletedAt" IS NULL FOR SHARE`;
       if (!locked.length) throw new ResourceNotFoundError();
-      const c = await tx.docCase.findUniqueOrThrow({ where: { id: caseId }, select: { status: true, processHandoffState: true } });
+      const c = await tx.docCase.findFirst({ where: { id: caseId, AND: [handedToProcessWhere] }, select: { status: true, processHandoffState: true } });
+      if (!c) throw new ResourceNotFoundError();
       if (restrictToUserId) {
         if (c.status !== DocCaseStatus.TRANSFERRED_TO_PROCESS) throw new ResourceNotFoundError();
         const eligible = await tx.user.count({ where: { id: restrictToUserId, ...componentAssigneeWhere(ctx.tenantId) } });
@@ -544,9 +540,9 @@ export class ProcessHandoffService {
     } catch { /* notifications are best-effort */ }
   }
 
-  private async load(tx: Prisma.TransactionClient, ctx: TenantContext, caseId: string) {
+  private async load(tx: Prisma.TransactionClient, ctx: TenantContext, caseId: string, scope: Prisma.DocCaseWhereInput = {}) {
     const docCase = await tx.docCase.findFirst({
-      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null },
+      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null, AND: [scope] },
     });
     if (!docCase) throw new ResourceNotFoundError();
     return docCase;

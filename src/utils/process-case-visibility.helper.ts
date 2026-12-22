@@ -1,4 +1,25 @@
-import { Prisma } from '@prisma/client';
+import { DocCaseStatus, Prisma, ProcessHandoffState } from '@prisma/client';
+
+/** The three Process-relevant case statuses the Process queue surfaces. */
+export const PROCESS_QUEUE_STATUSES: DocCaseStatus[] = [
+  DocCaseStatus.PENDING_PROCESS_REVIEW,
+  DocCaseStatus.TRANSFERRED_TO_PROCESS,
+  DocCaseStatus.RETURNED_TO_DOCUMENTATION,
+];
+
+/**
+ * "This case was at some point handed to Process" — the other half of Process visibility
+ * (processCaseVisibilityWhere is the ownership half). `transferredAt` is set by every transfer and
+ * never cleared, so it keeps cases closed before handoff states existed. Add it as an `AND: [...]`
+ * entry — spreading its `OR` can overwrite another scope rule.
+ */
+export const handedToProcessWhere: Prisma.DocCaseWhereInput = {
+  OR: [
+    { status: { in: PROCESS_QUEUE_STATUSES } },
+    { processHandoffState: { not: ProcessHandoffState.NONE } },
+    { transferredAt: { not: null } },
+  ],
+};
 
 /**
  * Process-queue visibility: a caller WITHOUT `process:case:view-all` sees only

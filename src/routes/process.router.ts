@@ -305,7 +305,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const { reasonCode, note } = req.body as { reasonCode?: string; note?: string };
         // The service validates reason-required + note-iff-OTHER via checkReturnReason.
         const data = await svc.returnToDocumentation(
-          { tenantId, userId }, req.params.id, reasonCode as ProcessReturnReason, note ?? '',
+          { tenantId, userId }, req.params.id, reasonCode as ProcessReturnReason, note ?? '', restrictTo(req),
         );
         res.json({ success: true, data });
       } catch (err) { next(err); }

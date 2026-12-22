@@ -78,7 +78,7 @@ async function mkUser(tenantId: string, slugs: string[]) {
 
 async function mkCase(
   tenantId: string, createdBy: string,
-  o: { status?: DocCaseStatus; processAssignedTo?: string; handoffState?: ProcessHandoffState } = {},
+  o: { status?: DocCaseStatus; processAssignedTo?: string; handoffState?: ProcessHandoffState; transferredAt?: Date } = {},
 ) {
   const lead = await prisma.lead.create({ data: { tenantId, firstName: 'L', lastName: uid().slice(0, 6) } });
   const c = await prisma.docCase.create({
@@ -87,6 +87,7 @@ async function mkCase(
       status: o.status ?? DocCaseStatus.PENDING_PROCESS_REVIEW,
       processHandoffState: o.handoffState ?? ProcessHandoffState.PENDING_REVIEW,
       processAssignedTo: o.processAssignedTo ?? null,
+      transferredAt: o.transferredAt ?? null,
     },
     select: { id: true },
   });
@@ -112,6 +113,7 @@ afterAll(async () => {
     await prisma.docCaseEvent.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.session.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.docCase.deleteMany({ where: { tenantId } }).catch(() => {});
+    await prisma.caseType.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.lead.deleteMany({ where: { tenantId } }).catch(() => {});
     await prisma.userRole.deleteMany({ where: { user: { tenantId } } }).catch(() => {});
     await prisma.rolePermission.deleteMany({ where: { role: { tenantId } } }).catch(() => {});
@@ -262,5 +264,77 @@ describe('Process Phase 0 — queue / detail / assign', () => {
     const ex = (await get('/dashboard', s.exec.token)).body.data;
     expect(ex.incoming).toBe(1);   // only `mine` (PENDING, assigned to exec)
     expect(ex.processing).toBe(0); // exec is assigned no TRANSFERRED case
+  });
+});
+
+describe('Process sees only cases handed to Process; return follows ownership', () => {
+  const NEVER = { status: DocCaseStatus.ACTIVE, handoffState: ProcessHandoffState.NONE };
+
+  async function world() {
+    const s = await seed();
+    const manager = await mkUser(s.tenantId, [
+      'process:view', 'process:case:view-all', 'process:assign', 'process:return',
+      'process:requirement:annotate', 'process:activity:write', 'process:assignable',
+    ]);
+    return { ...s, manager, mk: (o: Parameters<typeof mkCase>[2]) => mkCase(s.tenantId, manager.user.id, o) };
+  }
+
+  it('view-all: a never-transferred case is 404 for detail, activities, assign, annotate and component; nothing written', async () => {
+    const w = await world();
+    const caseId = await w.mk(NEVER);
+    const tenantId = w.tenantId;
+    const reqRow = await prisma.docCaseDocument.create({ data: { tenantId, caseId, name: 'R' } });
+    const caseType = await prisma.caseType.create({ data: { tenantId, key: `ct-${uid().slice(0, 8)}`, name: 'P', status: 'ACTIVE' } });
+    const comp = await prisma.caseTypeComponent.create({ data: { tenantId, caseTypeId: caseType.id, name: 'C' } });
+    const pa = await prisma.docCasePolicyAssignment.create({ data: { tenantId, caseId, caseTypeId: caseType.id } });
+    const sel = await prisma.docCasePolicyComponent.create({ data: { tenantId, caseId, policyAssignmentId: pa.id, componentId: comp.id } });
+
+    expect((await get(`/cases/${caseId}`, w.manager.token)).status).toBe(404);
+    expect((await get(`/cases/${caseId}/activities`, w.manager.token)).status).toBe(404);
+    expect((await post(`/cases/${caseId}/activities`, w.manager.token, { type: 'NOTE', subject: 'x' })).status).toBe(404);
+    expect((await post(`/cases/${caseId}/assign`, w.manager.token, { assigneeUserId: w.manager.user.id })).status).toBe(404);
+    const patched = await fetch(`${baseUrl}/api/v1/process/cases/${caseId}/requirements/${reqRow.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${w.manager.token}` },
+      body: JSON.stringify({ processRequirementStatus: 'BLOCKED' }),
+    });
+    expect(patched.status).toBe(404);
+    expect((await get(`/components/${sel.id}`, w.manager.token)).status).toBe(404);
+
+    expect((await prisma.docCase.findUniqueOrThrow({ where: { id: caseId } })).processAssignedTo).toBeNull();
+    expect((await prisma.docCaseDocument.findUniqueOrThrow({ where: { id: reqRow.id } })).processRequirementStatus).toBeNull();
+    expect(await prisma.processActivity.count({ where: { caseId } })).toBe(0);
+    expect(await prisma.docCaseEvent.count({ where: { caseId } })).toBe(0);
+  });
+
+  it('view-all: every case that was handed to Process stays readable', async () => {
+    const w = await world();
+    const T = DocCaseStatus.TRANSFERRED_TO_PROCESS;
+    const ids = [
+      await w.mk({}), // pending
+      await w.mk({ status: T, handoffState: ProcessHandoffState.ACCEPTED }),
+      await w.mk({ status: DocCaseStatus.RETURNED_TO_DOCUMENTATION, handoffState: ProcessHandoffState.RETURNED }),
+      await w.mk({ status: T, handoffState: ProcessHandoffState.NONE }), // pre-handoff-state transfer
+      await w.mk({ status: DocCaseStatus.CLOSED, handoffState: ProcessHandoffState.COMPLETED }),
+      await w.mk({ status: DocCaseStatus.CLOSED, handoffState: ProcessHandoffState.NONE, transferredAt: new Date() }),
+    ];
+    for (const id of ids) expect((await get(`/cases/${id}`, w.manager.token)).status).toBe(200);
+    const closedNever = await w.mk({ status: DocCaseStatus.CLOSED, handoffState: ProcessHandoffState.NONE });
+    expect((await get(`/cases/${closedNever}`, w.manager.token)).status).toBe(404);
+  });
+
+  it('return: Executive gets 404 on an unowned case (unchanged) and 200 on their own', async () => {
+    const w = await world();
+    const before = await prisma.docCase.findUniqueOrThrow({ where: { id: w.unassigned } });
+    expect((await post(`/cases/${w.unassigned}/return`, w.exec.token, { reasonCode: 'MISSING_DOCUMENT' })).status).toBe(404);
+    expect(await prisma.docCase.findUniqueOrThrow({ where: { id: w.unassigned } })).toEqual(before);
+    expect((await post(`/cases/${w.mine}/return`, w.exec.token, { reasonCode: 'MISSING_DOCUMENT' })).status).toBe(200);
+  });
+
+  it('return: view-all keeps 422 on a wrong state, including a never-transferred case', async () => {
+    const w = await world();
+    const caseId = await w.mk(NEVER);
+    expect((await post(`/cases/${caseId}/return`, w.manager.token, { reasonCode: 'MISSING_DOCUMENT' })).status).toBe(422);
+    expect((await post(`/cases/${w.unassigned}/return`, w.manager.token, { reasonCode: 'MISSING_DOCUMENT' })).status).toBe(200);
   });
 });

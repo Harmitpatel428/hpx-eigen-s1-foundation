@@ -1,6 +1,6 @@
 import { PrismaClient, ProcessActivityType, ProcessActivityState, Prisma } from '@prisma/client';
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
-import { processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import { processCaseVisibilityWhere, handedToProcessWhere } from '../utils/process-case-visibility.helper';
 import type { TenantContext } from './documentation.service';
 
 export type ProcessActivityFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
@@ -17,7 +17,7 @@ export class ProcessActivitiesService {
   /** The parent case, restricted to the caller's Process visibility. Throws 404 if invisible. */
   private async assertCaseVisible(ctx: TenantContext, caseId: string, restrictToUserId?: string) {
     const c = await this.prisma.docCase.findFirst({
-      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
+      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId), AND: [handedToProcessWhere] },
       select: { id: true },
     });
     if (!c) throw new ResourceNotFoundError();

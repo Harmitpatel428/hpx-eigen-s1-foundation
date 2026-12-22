@@ -10,6 +10,7 @@ import { nextComponentStatus, ComponentAction } from '../domain/component-status
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
 import { ComponentAssignee, loadComponentAssignees, assigneeDisplayName } from '../utils/policy-assignment-shape';
+import { handedToProcessWhere } from '../utils/process-case-visibility.helper';
 
 export type ComponentWriteResult = {
   selectionId: string;
@@ -324,7 +325,7 @@ export class ProcessComponentService {
         ...(canViewAll ? {} : { assignedTo: ctx.userId }),
         policyAssignment: {
           deletedAt: null,
-          case: { deletedAt: null, ...(canViewAll ? {} : { status: DocCaseStatus.TRANSFERRED_TO_PROCESS }) },
+          case: { deletedAt: null, ...(canViewAll ? { AND: [handedToProcessWhere] } : { status: DocCaseStatus.TRANSFERRED_TO_PROCESS }) },
         },
       },
       select: {
