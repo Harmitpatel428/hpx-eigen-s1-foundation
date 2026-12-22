@@ -41,6 +41,13 @@ export class AuthorizationError extends AppException {
   }
 }
 
+/** Correct credentials, but the account is suspended or terminated. */
+export class AccountDisabledError extends AppException {
+  constructor() {
+    super('ACCOUNT_DISABLED', 'This account is disabled. Contact your administrator.', RetryTag.USER_ACTION_REQUIRED, 403);
+  }
+}
+
 export class SessionExpiredError extends AppException {
   constructor() {
     super('SESSION_EXPIRED', 'Your session expired. Please sign in again.', RetryTag.USER_ACTION_REQUIRED, 401);

@@ -11,6 +11,22 @@ import { ValidationError } from '../types/exceptions';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BULK_COMPONENTS = 200;
+const BUCKETS: readonly ProcessBucket[] = ['incoming', 'processing', 'completed', 'returned', 'overdue'];
+
+/** A uuid from the request, in the lowercase form Postgres returns (ids are compared as strings). */
+function uuid(v: unknown, message: string): string {
+  if (typeof v !== 'string' || !UUID_RE.test(v)) throw new ValidationError(message);
+  return v.toLowerCase();
+}
+/** An optional text field; anything but a string is the caller's mistake. */
+function text(v: unknown, field: string): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string') throw new ValidationError(`${field} must be text.`);
+  return v;
+}
+/** app.ts refuses unusable values; these only default and cap. */
+const pageOf = (v: unknown) => Math.max(1, Math.trunc(Number(v)) || 1);
+const pageSizeOf = (v: unknown) => Math.min(100, Math.max(1, Math.trunc(Number(v)) || 50));
 
 /** True iff the caller may see the full Process queue (else restricted to self). */
 function canViewAll(req: Request): boolean {
@@ -38,18 +54,16 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const q = req.query as Record<string, string | undefined>;
-        const BUCKETS: ProcessBucket[] = ['incoming', 'processing', 'returned', 'overdue'];
         if (q.status && !BUCKETS.includes(q.status as ProcessBucket)) {
           throw new ValidationError('Invalid status filter.');
         }
-        const toInt = (v: string | undefined) => (v !== undefined ? Number.parseInt(v, 10) : undefined);
         const data = await svc.listCasesForProcess(
           { tenantId, userId },
           {
             bucket: q.status as ProcessBucket | undefined,
             search: q.search?.trim() || undefined,
-            page: toInt(q.page),
-            pageSize: toInt(q.pageSize),
+            page: pageOf(q.page),
+            pageSize: pageSizeOf(q.pageSize),
             restrictToUserId: restrictTo(req),
           },
         );
@@ -73,10 +87,9 @@ export function createProcessRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
-        if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid case id.');
-        const { assigneeUserId } = req.body as { assigneeUserId?: string };
-        if (!assigneeUserId || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
-        res.json({ success: true, data: await svc.assign({ tenantId, userId }, req.params.id, assigneeUserId) });
+        const caseId = uuid(req.params.id, 'Invalid case id.');
+        const assignee = uuid(req.body.assigneeUserId, 'assigneeUserId must be a valid uuid.');
+        res.json({ success: true, data: await svc.assign({ tenantId, userId }, caseId, assignee) });
       } catch (err) { next(err); }
     });
 
@@ -104,10 +117,9 @@ export function createProcessRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
-        if (!UUID_RE.test(req.params.selectionId)) throw new ValidationError('Invalid component id.');
-        const { assigneeUserId } = req.body as { assigneeUserId?: string };
-        if (!assigneeUserId || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
-        res.json({ success: true, data: await components.assign({ tenantId, userId }, req.params.selectionId, assigneeUserId) });
+        const selectionId = uuid(req.params.selectionId, 'Invalid component id.');
+        const assignee = uuid(req.body.assigneeUserId, 'assigneeUserId must be a valid uuid.');
+        res.json({ success: true, data: await components.assign({ tenantId, userId }, selectionId, assignee) });
       } catch (err) { next(err); }
     });
 
@@ -116,14 +128,13 @@ export function createProcessRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
-        if (!UUID_RE.test(req.params.caseId)) throw new ValidationError('Invalid case id.');
-        const { selectionIds, assigneeUserId } = (req.body ?? {}) as { selectionIds?: unknown; assigneeUserId?: unknown };
+        const caseId = uuid(req.params.caseId, 'Invalid case id.');
+        const { selectionIds, assigneeUserId } = req.body as { selectionIds?: unknown; assigneeUserId?: unknown };
         if (!Array.isArray(selectionIds) || selectionIds.length === 0) throw new ValidationError('Select at least one component.');
         if (selectionIds.length > MAX_BULK_COMPONENTS) throw new ValidationError(`Select at most ${MAX_BULK_COMPONENTS} components.`);
-        if (!selectionIds.every((id): id is string => typeof id === 'string' && UUID_RE.test(id))) throw new ValidationError('Invalid component id.');
-        if (typeof assigneeUserId !== 'string' || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
-        res.json({ success: true, data: await components.bulkAssign({ tenantId, userId }, req.params.caseId,
-          selectionIds.map(id => id.toLowerCase()), assigneeUserId.toLowerCase()) }); // Postgres returns uuids lowercase
+        const ids = selectionIds.map(id => uuid(id, 'Invalid component id.'));
+        const assignee = uuid(assigneeUserId, 'assigneeUserId must be a valid uuid.');
+        res.json({ success: true, data: await components.bulkAssign({ tenantId, userId }, caseId, ids, assignee) });
       } catch (err) { next(err); }
     });
 
@@ -192,9 +203,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const q = req.query as { filter?: string; page?: string; pageSize?: string };
         const ALLOWED = ['ALL', 'DUE_TODAY', 'UPCOMING', 'OVERDUE', 'MINE'] as const;
         const filter = (ALLOWED as readonly string[]).includes(q.filter ?? '') ? (q.filter as ProcessActivityFilter) : 'ALL';
-        const page = Math.max(1, Number(q.page) || 1);
-        const pageSize = Math.min(100, Math.max(1, Number(q.pageSize) || 50));
-        res.json({ success: true, data: await activities.listGlobal({ tenantId, userId }, restrictTo(req), filter, page, pageSize) });
+        res.json({ success: true, data: await activities.listGlobal({ tenantId, userId }, restrictTo(req), filter, pageOf(q.page), pageSizeOf(q.pageSize)) });
       } catch (err) { next(err); }
     });
 
@@ -215,8 +224,10 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         if (!UUID_RE.test(req.params.caseId)) throw new ValidationError('Invalid case id.');
-        const { type, subject, scheduledAt, metadata } = req.body as { type?: string; subject?: string; scheduledAt?: string; metadata?: Record<string, unknown> };
-        const created = await activities.create({ tenantId, userId }, req.params.caseId, restrictTo(req), { type: type ?? '', subject: subject ?? '', scheduledAt, metadata });
+        const { type, subject, scheduledAt, metadata } = req.body as { type?: unknown; subject?: unknown; scheduledAt?: unknown; metadata?: Record<string, unknown> };
+        const created = await activities.create({ tenantId, userId }, req.params.caseId, restrictTo(req), {
+          type: text(type, 'type') ?? '', subject: text(subject, 'subject') ?? '', scheduledAt: text(scheduledAt, 'scheduledAt'), metadata,
+        });
         res.status(201).json({ success: true, data: created });
       } catch (err) { next(err); }
     });
@@ -227,8 +238,8 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid activity id.');
-        const { scheduledAt, notes } = req.body as { scheduledAt?: string; notes?: string };
-        res.json({ success: true, data: await activities.update({ tenantId, userId }, req.params.id, restrictTo(req), { scheduledAt, notes }) });
+        const { scheduledAt, notes } = req.body as { scheduledAt?: unknown; notes?: unknown };
+        res.json({ success: true, data: await activities.update({ tenantId, userId }, req.params.id, restrictTo(req), { scheduledAt: text(scheduledAt, 'scheduledAt'), notes: text(notes, 'notes') }) });
       } catch (err) { next(err); }
     });
 
@@ -238,8 +249,8 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid activity id.');
-        const { nextFollowUp, note } = req.body as { nextFollowUp?: string; note?: string };
-        res.json({ success: true, data: await activities.complete({ tenantId, userId }, req.params.id, restrictTo(req), { nextFollowUp, note }) });
+        const { nextFollowUp, note } = req.body as { nextFollowUp?: unknown; note?: unknown };
+        res.json({ success: true, data: await activities.complete({ tenantId, userId }, req.params.id, restrictTo(req), { nextFollowUp: text(nextFollowUp, 'nextFollowUp'), note: text(note, 'note') }) });
       } catch (err) { next(err); }
     });
 
@@ -255,8 +266,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid case id.');
-        const { caseTypeId } = req.body as { caseTypeId?: string };
-        if (!caseTypeId || !UUID_RE.test(caseTypeId)) throw new ValidationError('caseTypeId must be a valid uuid.');
+        const caseTypeId = uuid(req.body.caseTypeId, 'caseTypeId must be a valid uuid.');
         res.status(201).json({ success: true, data: await svc.initializeTimeline({ tenantId, userId }, req.params.id, caseTypeId, restrictTo(req)) });
       } catch (err) { next(err); }
     });
@@ -302,10 +312,10 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid case id.');
-        const { reasonCode, note } = req.body as { reasonCode?: string; note?: string };
+        const { reasonCode, note } = req.body as { reasonCode?: string; note?: unknown };
         // The service validates reason-required + note-iff-OTHER via checkReturnReason.
         const data = await svc.returnToDocumentation(
-          { tenantId, userId }, req.params.id, reasonCode as ProcessReturnReason, note ?? '', restrictTo(req),
+          { tenantId, userId }, req.params.id, reasonCode as ProcessReturnReason, text(note, 'note') ?? '', restrictTo(req),
         );
         res.json({ success: true, data });
       } catch (err) { next(err); }

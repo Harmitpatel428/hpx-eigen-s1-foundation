@@ -5,6 +5,7 @@ import * as crypto from 'crypto';
 import { prisma } from '../db';
 import { requestContextStorage, RequestContext } from '../context/request-context';
 import { PermissionService, PermissionManifest } from '../services/permission.service';
+import { DISABLED_USER_STATUSES } from '../services/auth.service';
 import {
   SessionExpiredError,
   SessionRevokedError,
@@ -140,12 +141,14 @@ export async function authMiddleware(
     const [userRecord, permissions] = await Promise.all([
       prisma.user.findFirst({
         where: { id: userId, tenantId, deletedAt: { equals: null } },
-        select: { teamId: true, departmentId: true },
+        select: { status: true, teamId: true, departmentId: true },
       }),
       permissionService.getPermissionManifest(userId, tenantId),
       promote,
       touch,
     ]);
+    // Suspension also revokes sessions; this covers one created while the suspension was being written.
+    if (userRecord && DISABLED_USER_STATUSES.includes(userRecord.status)) throw new SessionRevokedError();
 
     (req as AuthenticatedRequest).user = {
       userId,

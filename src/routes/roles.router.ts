@@ -41,9 +41,9 @@ export function createRolesRouter(prisma: PrismaClient): Router {
   router.post('/', permissionMiddleware('role:manage'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { tenantId, userId: actorUserId } = (req as AuthenticatedRequest).user;
-      const { name } = req.body as { name: string };
+      const { name } = req.body as { name: unknown };
 
-      if (!name || name.trim().length === 0) {
+      if (typeof name !== 'string' || name.trim().length === 0) {
         throw new ValidationError('name is required.');
       }
 
@@ -169,7 +169,7 @@ export function createRolesRouter(prisma: PrismaClient): Router {
       const { tenantId, userId: actorUserId } = (req as AuthenticatedRequest).user;
       const { permissionId } = req.body as { permissionId: string };
 
-      if (!permissionId) throw new ValidationError('permissionId is required.');
+      if (!permissionId || typeof permissionId !== 'string') throw new ValidationError('permissionId is required.');
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(permissionId)) {
         throw new ValidationError('permissionId must be a valid UUID.');
       }
@@ -329,7 +329,7 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         scopeType?: ScopeType;
       };
 
-      if (!userId) throw new ValidationError('userId is required.');
+      if (!userId || typeof userId !== 'string') throw new ValidationError('userId is required.');
 
       const validScopes = Object.values(ScopeType);
       if (scopeType && !validScopes.includes(scopeType)) {

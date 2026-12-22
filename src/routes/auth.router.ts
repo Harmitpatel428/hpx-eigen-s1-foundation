@@ -128,7 +128,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       const { email, password } = req.body;
       
       // Validation
-      if (!email || !password) {
+      if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
         return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'Email and password required' });
       }
 

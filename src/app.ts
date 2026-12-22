@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { prisma } from './db';
-import { AppException } from './types/exceptions';
+import { AppException, ValidationError } from './types/exceptions';
 import { correlationMiddleware } from './middleware/correlation.middleware';
 import { authMiddleware } from './middleware/auth.middleware';
 import { logger } from './utils/logger';
@@ -142,6 +142,13 @@ app.use(express.json({
     (req as Request & { rawBody?: Buffer }).rawBody = buf;
   },
 }));
+// Express 5 leaves req.body undefined without a JSON body; routes destructure it and then validate.
+app.use((req: Request, _res: Response, next: NextFunction) => { req.body ??= {}; next(); });
+// Every list pages with ?page and ?pageSize; anything but a positive whole number crashed the query.
+app.use((req: Request, _res: Response, next: NextFunction) => {
+  const bad = ['page', 'pageSize'].find((k) => req.query[k] !== undefined && !/^([1-9]\d{0,6})?$/.test(String(req.query[k])));
+  next(bad && new ValidationError(`${bad} must be a positive integer.`));
+});
 
 // ─── Health Check ─────────────────────────────────────────────────────────────
 app.get('/health', (_req: Request, res: Response) => {
@@ -250,6 +257,20 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
       retryTag: err.retryTag,
       correlationId,
       ...(err.details ? { details: err.details } : {}),
+    });
+    return;
+  }
+
+  // The request itself is bad: an unreadable body (body-parser sets a 4xx status), or a value the
+  // database cannot take as an id or as text (22021 = null character).
+  const { status, expose, message = '' } = err as { status?: number; expose?: boolean; message?: string };
+  const badValue = /Error creating UUID|invalid input syntax for type uuid|code: "22021"/.test(message);
+  if (badValue || (expose && status && status >= 400 && status < 500)) {
+    logger.warn({ err, correlationId, path: _req.path }, 'Malformed request');
+    res.status(badValue ? 400 : status!).json({
+      code: 'INVALID_REQUEST',
+      message: status === 413 ? 'The request is too large.' : 'The request contains invalid data.',
+      correlationId,
     });
     return;
   }

@@ -1,8 +1,9 @@
-import { Prisma, PrismaClient, SessionStatus } from '@prisma/client';
+import { Prisma, PrismaClient, SessionStatus, UserStatus } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import {
+  AccountDisabledError,
   AuthenticationFailedError,
   ResourceNotFoundError,
 } from '../types/exceptions';
@@ -34,6 +35,9 @@ const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 // the auth path would still honour (CREATED was the one that mattered).
 const NON_TERMINAL_SESSION_STATUSES = [SessionStatus.CREATED, SessionStatus.ACTIVE];
 
+/** Accounts that may not get a session or use one (createSession and authMiddleware). */
+export const DISABLED_USER_STATUSES: readonly UserStatus[] = [UserStatus.SUSPENDED, UserStatus.TERMINATED];
+
 // Fixed 32-byte buffer for constant-time dummy comparisons on the no-session / malformed-token
 // path, so timing does not reveal which failure mode occurred.
 const DUMMY_DIGEST = crypto.createHash('sha256').update('refresh-timing-dummy').digest();
@@ -57,11 +61,15 @@ export class AuthService {
    * Used by login AND signup/accept-invite. Generates an opaque refresh token
    * "<sessionId>.<secret>" and persists ONLY sha256hex(secret) as refreshTokenHash
    * (never the secret itself, never bcrypt). The caller writes its own audit event.
+   * Refuses disabled accounts here, so no sign-in path can forget the check.
    */
   async createSession(
     userId: string,
     tenantId: string
   ): Promise<{ sessionId: string; refreshToken: string }> {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { status: true } });
+    if (user && DISABLED_USER_STATUSES.includes(user.status)) throw new AccountDisabledError();
+
     const secret = crypto.randomBytes(64).toString('hex');
     const refreshTokenHash = crypto.createHash('sha256').update(secret).digest('hex');
 

@@ -257,9 +257,11 @@ describe('POST /process/components/:selectionId/assign', () => {
   it('assigning the current assignee is a no-op', async () => {
     const w = await seedWorld();
     await post(assignUrl(w.selA), w.manager.token, { assigneeUserId: w.execA.user.id });
-    const r = await post(assignUrl(w.selA), w.manager.token, { assigneeUserId: w.execA.user.id });
-    expect(r.status).toBe(200);
-    expect(r.body.data.assignedTo).toBe(w.execA.user.id);
+    for (const [sel, user] of [[w.selA, w.execA.user.id], [w.selA.toUpperCase(), w.execA.user.id.toUpperCase()]]) {
+      const r = await post(assignUrl(sel), w.manager.token, { assigneeUserId: user });
+      expect(r.status).toBe(200);
+      expect(r.body.data.assignedTo).toBe(w.execA.user.id);
+    }
     expect(await prisma.docCaseEvent.count({ where: { caseId: w.caseId, eventType: 'PROCESS_COMPONENT_ASSIGNED' } })).toBe(1);
     expect(await prisma.notification.count({ where: { tenantId: w.tenantId } })).toBe(1);
     expect(await prisma.auditLog.count({ where: { tenantId: w.tenantId, eventType: 'PROCESS_COMPONENT_ASSIGNED' } })).toBe(1);
