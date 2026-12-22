@@ -34,6 +34,15 @@ import type { TenantContext } from './documentation.service';
  */
 export type ProcessBucket = 'incoming' | 'processing' | 'completed' | 'returned' | 'overdue';
 
+/** What each bucket means, inside PROCESS_QUEUE_STATUSES. The list and the dashboard both use it. */
+const bucketWhere = (bucket: ProcessBucket): Prisma.DocCaseWhereInput => ({
+  incoming:   { status: DocCaseStatus.PENDING_PROCESS_REVIEW },
+  processing: { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } },
+  completed:  { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.COMPLETED },
+  returned:   { status: DocCaseStatus.RETURNED_TO_DOCUMENTATION },
+  overdue:    { dueDate: { lt: new Date() } },
+}[bucket]);
+
 /** FE-facing assignee shape (matches the frontend DocCase.assignedUser; never leaks full email). */
 type AssigneeUser = { id: string; firstName: string | null; lastName: string | null; emailHandle: string | null };
 function assigneeShape(
@@ -232,22 +241,14 @@ export class ProcessHandoffService {
         ],
       });
     }
-    // Pills speak the 4-token bucket vocabulary (see ProcessBucket); each maps to a
-    // predicate ANDed with the Process status set. `overdue` filters by due date across
-    // the (non-terminal) queue rather than a single status.
-    const bucketWhere: Prisma.DocCaseWhereInput =
-      opts.bucket === 'incoming'   ? { status: DocCaseStatus.PENDING_PROCESS_REVIEW } :
-      opts.bucket === 'processing' ? { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } } :
-      opts.bucket === 'completed'  ? { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.COMPLETED } :
-      opts.bucket === 'returned'   ? { status: DocCaseStatus.RETURNED_TO_DOCUMENTATION } :
-      opts.bucket === 'overdue'    ? { dueDate: { lt: new Date() } } :
-      {};
+    // Each pill is a ProcessBucket predicate ANDed with the Process status set.
+    const bucket = opts.bucket ? bucketWhere(opts.bucket) : {};
     const statusSet: Prisma.DocCaseWhereInput = { status: { in: PROCESS_QUEUE_STATUSES } };
 
     const where: Prisma.DocCaseWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
-      AND: [...conjuncts, statusSet, bucketWhere],
+      AND: [...conjuncts, statusSet, bucket],
     };
     // Counts use the SAME tenant+scope over the full Process status set (independent of
     // the bucket filter) so the header totals never collapse to the active pill.
@@ -337,7 +338,7 @@ export class ProcessHandoffService {
         documents: {
           where: { deletedAt: null },
           orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
-          include: { storageRefs: { orderBy: { createdAt: 'desc' } }, componentSources: COMPONENT_SOURCES_INCLUDE },
+          include: { componentSources: COMPONENT_SOURCES_INCLUDE }, // no storageRefs: Process lists documents, it does not open them
         },
         policyAssignments: POLICY_ASSIGNMENTS_INCLUDE,
         uploadedDocuments: {
@@ -418,25 +419,16 @@ export class ProcessHandoffService {
   }
 
   /**
-   * Process dashboard KPI counts, scoped by the same view-all/self rule.
-   *   incoming   = PENDING_PROCESS_REVIEW
-   *   processing = TRANSFERRED_TO_PROCESS, not yet completed
-   *   completed  = processHandoffState COMPLETED (Process done; case still open)
-   *   returned   = processHandoffState RETURNED
-   *   overdue    = dueDate < now AND a Process queue status (same set as the Overdue list)
+   * Process dashboard KPI counts: how many rows each queue pill lists (same buckets, same scope).
    */
   async dashboard(ctx: TenantContext, opts: { restrictToUserId?: string } = {}) {
     const scope = processCaseVisibilityWhere(opts.restrictToUserId);
-    const base: Prisma.DocCaseWhereInput = { tenantId: ctx.tenantId, deletedAt: null, ...scope };
+    const count = (bucket: ProcessBucket) => this.prisma.docCase.count({
+      where: { tenantId: ctx.tenantId, deletedAt: null, AND: [scope, { status: { in: PROCESS_QUEUE_STATUSES } }, bucketWhere(bucket)] },
+    });
 
     const [incoming, processing, completed, returned, overdue] = await Promise.all([
-      this.prisma.docCase.count({ where: { ...base, status: DocCaseStatus.PENDING_PROCESS_REVIEW } }),
-      this.prisma.docCase.count({ where: { ...base, status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } } }),
-      this.prisma.docCase.count({ where: { ...base, processHandoffState: ProcessHandoffState.COMPLETED } }),
-      this.prisma.docCase.count({ where: { ...base, processHandoffState: ProcessHandoffState.RETURNED } }),
-      this.prisma.docCase.count({
-        where: { ...base, dueDate: { lt: new Date() }, status: { in: PROCESS_QUEUE_STATUSES } },
-      }),
+      count('incoming'), count('processing'), count('completed'), count('returned'), count('overdue'),
     ]);
     return { incoming, processing, completed, returned, overdue };
   }

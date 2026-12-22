@@ -267,6 +267,35 @@ describe('Process Phase 0 — queue / detail / assign', () => {
   });
 });
 
+describe('queue pills, dashboard and list agree; detail holds no file locations', () => {
+  it('every bucket the screen offers answers, and its rows match both totals', async () => {
+    const s = await seed();
+    const T = DocCaseStatus.TRANSFERRED_TO_PROCESS, C = ProcessHandoffState.COMPLETED, R = ProcessHandoffState.RETURNED;
+    const done = await mkCase(s.tenantId, s.manager.user.id, { status: T, handoffState: C });
+    await mkCase(s.tenantId, s.manager.user.id, { status: DocCaseStatus.CLOSED, handoffState: C });          // closed after Process finished
+    const back = await mkCase(s.tenantId, s.manager.user.id, { status: DocCaseStatus.RETURNED_TO_DOCUMENTATION, handoffState: R });
+    await mkCase(s.tenantId, s.manager.user.id, { status: DocCaseStatus.CLOSED, handoffState: R });          // returned, then closed
+    const dash = (await get('/dashboard', s.manager.token)).body.data;
+    for (const bucket of ['incoming', 'processing', 'completed', 'returned', 'overdue']) {
+      const r = await get(`/cases?status=${bucket}`, s.manager.token);
+      expect([bucket, r.status]).toEqual([bucket, 200]);
+      expect([bucket, r.body.data.cases.length, r.body.data.counts[bucket]]).toEqual([bucket, dash[bucket], dash[bucket]]);
+    }
+    expect(idsOf(await get('/cases?status=completed', s.manager.token))).toEqual([done]);
+    expect(idsOf(await get('/cases?status=returned', s.manager.token))).toEqual([back]);
+    expect((await get('/cases?status=nope', s.manager.token)).status).toBe(400);
+  });
+
+  it('case detail lists documents without their storage location', async () => {
+    const s = await seed();
+    const doc = await prisma.docCaseDocument.create({ data: { tenantId: s.tenantId, caseId: s.unassigned, name: 'RC' } });
+    await prisma.docStorageRef.create({ data: { tenantId: s.tenantId, documentId: doc.id, storageType: 'GOOGLE_DRIVE', reference: 'https://drive.example/SECRET', addedBy: s.manager.user.id } });
+    const r = await get(`/cases/${s.unassigned}`, s.manager.token);
+    expect(r.body.data.documents.map((d: any) => d.name)).toEqual(['RC']);
+    expect(JSON.stringify(r.body)).not.toMatch(/SECRET|storageRefs/);
+  });
+});
+
 describe('Process sees only cases handed to Process; return follows ownership', () => {
   const NEVER = { status: DocCaseStatus.ACTIVE, handoffState: ProcessHandoffState.NONE };
 
