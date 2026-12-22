@@ -18,6 +18,7 @@ import express, { Request, Response, NextFunction } from 'express';
 
 import { createAuthRouter } from '../../src/routes/auth.router';
 import { AppException } from '../../src/types/exceptions';
+import { PRESET_ROLES } from '../../src/domain/preset-roles';
 
 const prisma = new PrismaClient();
 
@@ -158,6 +159,22 @@ describe('POST /api/v1/auth/signup', () => {
     });
     expect(roleAssigned).not.toBeNull();
     expect(roleAssigned!.previousHash).not.toBeNull();
+
+    // Every preset exists from day one with its exact grants; the new user gets none of them.
+    const presets = await prisma.role.findMany({
+      where: { tenantId: tenant!.id, isSystem: false },
+      select: { name: true, permissions: { select: { permission: { select: { slug: true } } } } },
+    });
+    expect(Object.fromEntries(presets.map(r => [r.name, r.permissions.map(p => p.permission.slug).sort()])))
+      .toEqual(Object.fromEntries(Object.entries(PRESET_ROLES).map(([n, slugs]) => [n, [...slugs].sort()])));
+    expect(await prisma.userRole.count({ where: { userId: user!.id } })).toBe(1);
+
+    const initialized = await prisma.auditLog.findMany({
+      where: { tenantId: tenant!.id, eventType: 'permissions_initialized' },
+    });
+    expect(initialized).toHaveLength(1);
+    expect([...(initialized[0].payload as { presetRoles: string[] }).presetRoles].sort())
+      .toEqual(Object.keys(PRESET_ROLES).sort());
   });
 
   it('returns 409 and creates nothing when the email already exists', async () => {
@@ -195,11 +212,11 @@ describe('POST /api/v1/auth/signup', () => {
     expect(adminRoles.length).toBe(1);
   });
 
-  it('rolls back the entire transaction on a mid-flow failure', async () => {
-    // Proxy that poisons department.create inside every transaction started
+  it.each(['department', 'userRole'])('rolls back the entire transaction when %s.create fails', async (model) => {
+    // Proxy that poisons one model's create inside every transaction started
     // by the wrapped client — simulating an RBAC-init DB failure after the
-    // User row has already been written.
-    function poisonDepartmentCreate<T extends object>(client: T): T {
+    // User row (and, for userRole, the preset roles) has already been written.
+    function poisonCreate<T extends object>(client: T): T {
       return new Proxy(client, {
         get(target, prop, receiver) {
           if (prop === '$transaction') {
@@ -209,9 +226,9 @@ describe('POST /api/v1/auth/signup', () => {
                 (tx: any) =>
                   fn(new Proxy(tx, {
                     get(txTarget, txProp) {
-                      if (txProp === 'department') {
+                      if (txProp === model) {
                         return {
-                          create: async () => { throw new Error('INJECTED_DEPARTMENT_FAILURE'); },
+                          create: async () => { throw new Error('INJECTED_FAILURE'); },
                         };
                       }
                       return Reflect.get(txTarget, txProp);
@@ -225,7 +242,7 @@ describe('POST /api/v1/auth/signup', () => {
       }) as T;
     }
 
-    const poisonedPrisma = poisonDepartmentCreate(prisma);
+    const poisonedPrisma = poisonCreate(prisma);
     const poisonedApp = makeTestApp(poisonedPrisma);
     const poisonedServer = await new Promise<http.Server>((resolve) => {
       const s = poisonedApp.listen(0, () => resolve(s));

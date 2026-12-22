@@ -7,7 +7,7 @@
  *   1. Upserts all canonical Permission slugs
  *   2. For each tenant: upserts Organization Admin role with all permissions
  *   3. Assigns Organization Admin to users listed in SEED_ADMIN_EMAILS (comma-separated)
- *   4. Upserts preset roles (Sales Manager, Sales Executive) per tenant
+ *   4. Creates the preset roles a tenant lacks (existing roles are never changed)
  *   5. Invalidates Redis permission cache
  *
  * What this does NOT do:
@@ -27,6 +27,7 @@ import { PrismaClient, ScopeType } from '@prisma/client';
 import { PermissionService } from '../src/services/permission.service';
 import { redisClose } from '../src/redis';
 import { PERMISSION_COPY, missingPermissionCopy, permissionsOutsideCatalog } from './permission-copy';
+import { PRESET_ROLES, createPresetRoles } from '../src/domain/preset-roles';
 
 const prisma = new PrismaClient();
 const permissionService = new PermissionService(prisma);
@@ -156,63 +157,6 @@ const PERMISSIONS = [
   { slug: 'sla:unlock',              module: 'Case Engine', description: 'Unlock an SLA-locked case action' },
 ] as const;
 
-const PRESET_ROLES: Record<string, string[]> = {
-  'Sales Manager': [
-    'lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign',
-    'lead:view:assigned-by-me', // assigner visibility: see the leads you assigned to your team
-    'contact:view', 'contact:create', 'contact:edit', 'contact:delete',
-    'opportunity:view', 'opportunity:create', 'opportunity:edit', 'opportunity:delete',
-    'activity:view', 'activity:create', 'activity:edit', 'activity:delete',
-    'user:view', 'team:view', 'department:view',
-  ],
-  'Sales Executive': [
-    'lead:view', 'lead:create', 'lead:edit',
-    'contact:view', 'contact:create', 'contact:edit',
-    'opportunity:view', 'opportunity:create', 'opportunity:edit',
-    'activity:view', 'activity:create', 'activity:edit',
-  ],
-  // Process department — exactly the three Doc→Process queue permissions (ratified 2026-10-19).
-  // No doc:* / handoff:* here; Process neither documents nor runs the Sales handoff.
-  // Kept intact for back-compat; Phase 0 splits it into Manager/Executive below.
-  'Process': [
-    'process:view', 'process:return',
-  ],
-  // Process Phase 0 role split. Executive works only their own assigned cases;
-  // Manager sees the full queue (view-all) and can assign cases to Executives.
-  'Process Manager': [
-    'process:view', 'process:accept', 'process:return',
-    'process:case:view-all', 'process:assign',
-    'user:view', // read the tenant user list to populate the assignee picker (mirrors Sales Manager)
-    'process:assignable', // Phase 1a: a Manager is itself an assignable Process-case owner
-    'process:activity:write', // Phase 1b
-    // Phase 1c — Case Ops Engine stage execution (perms already in the catalog). Manager also
-    // configures timelines + unlocks/overrides; engine endpoints stay gated by caseOperationsEngineEnabled.
-    'case-timeline:view', 'case-timeline:manage', 'case-type:view',
-    'case-stage:start', 'case-stage:complete', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume',
-    'case-stage:override', 'sla:unlock',
-    'process:requirement:annotate', // Phase 1d
-    'process:case:complete', // Phase 2a — Manager-only completion gate (Executives cannot complete)
-  ],
-  'Process Executive': [
-    'process:view', 'process:return',
-    'process:assignable', // Phase 1a: Executives are the primary assignee pool
-    'process:activity:write', // Phase 1b
-    // Phase 1c — stage execution only (no manage / unlock / override).
-    'case-timeline:view', 'case-type:view',
-    'case-stage:start', 'case-stage:complete', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume',
-    'process:requirement:annotate', // Phase 1d
-  ],
-  // Documentation department — the role that can assign Documentation-department leads
-  // (mirrors Sales Manager's assign capability, scoped to Documentation). Least privilege.
-  // NOTE: lead:assign is tenant-wide — POST /bulk-assign is not department-scoped, so this role
-  // (like Sales Manager) can reassign ANY tenant lead via the API; the Documentation scoping is
-  // UI-level. Tighten only by introducing a department-scoped assign permission (not in scope here).
-  'Documentation Manager': [
-    'lead:view', 'lead:assign', 'doc:view',
-    'lead:receive:documentation', 'doc:case:view-all',
-  ],
-};
-
 async function main(): Promise<void> {
   // ── Step 0: Every catalog permission must carry its tooltip copy ───────────
   // A permission added to PERMISSIONS without an entry in prisma/permission-copy.ts fails here.
@@ -269,19 +213,11 @@ async function main(): Promise<void> {
       });
     }, { maxWait: 5000, timeout: 15000 });
 
-    // ── Step 4: Upsert preset roles — additive only (no existing perms deleted) ─
-    for (const [roleName, slugs] of Object.entries(PRESET_ROLES)) {
-      const role = await prisma.role.upsert({
-        where: { tenantId_name: { tenantId: tenant.id, name: roleName } },
-        create: { tenantId: tenant.id, name: roleName },
-        update: {},
-      });
-      const permIds = slugs.map(s => permBySlug[s]?.id).filter(Boolean) as string[];
-      await prisma.rolePermission.createMany({
-        data: permIds.map(pid => ({ roleId: role.id, permissionId: pid })),
-        skipDuplicates: true,
-      });
-    }
+    // ── Step 4: Create missing preset roles — existing roles are never changed ─
+    await prisma.$transaction(
+      (tx) => createPresetRoles(tx, tenant.id, createdPermissions),
+      { maxWait: 5000, timeout: 15000 },
+    );
 
     // ── Step 4b: Documentation Executive marker (tenant-defined role; grant only if present) ─
     // Role NAME is seed config (allowed). Documentation Executive is in the assignee pool but
@@ -305,9 +241,9 @@ async function main(): Promise<void> {
   console.info(`✓ Organization Admin role configured for ${tenants.length} tenant(s)`);
 
   // ── Step 4c: Report roles that assign leads without assigner visibility ────
-  // Roles carry no preset key, so lead:view:assigned-by-me reaches only roles named exactly
-  // "Sales Manager" (Step 4). Never granted here to anything else (Documentation presets
-  // included): list them so an admin can grant it explicitly where it is wanted.
+  // lead:view:assigned-by-me arrives only with a newly created "Sales Manager" preset (Step 4).
+  // Never granted here to an existing role: list them so an admin can grant it explicitly
+  // where it is wanted.
   const missingAssignerVisibility = await prisma.role.findMany({
     where: {
       deletedAt: null, isSystem: false, tenant: { deletedAt: null },
@@ -351,6 +287,27 @@ async function main(): Promise<void> {
         `missing copy: ${missing.length ? missing.join(', ') : 'none'}`,
       );
     }
+  }
+
+  // ── Step 4e: Report preset-named roles that differ from their preset (read-only) ─
+  // A difference is an admin's edit or a preset changed after the role was created.
+  const presetNamed = await prisma.role.findMany({
+    where: { deletedAt: null, isSystem: false, tenant: { deletedAt: null }, name: { in: Object.keys(PRESET_ROLES) } },
+    select: { name: true, tenant: { select: { name: true } }, permissions: { select: { permission: { select: { slug: true } } } } },
+    orderBy: [{ tenantId: 'asc' }, { name: 'asc' }],
+  });
+  const drift = presetNamed.flatMap((r) => {
+    const held = r.permissions.map(p => p.permission.slug);
+    const added = held.filter(s => !PRESET_ROLES[r.name].includes(s)).sort();
+    const missing = PRESET_ROLES[r.name].filter(s => !held.includes(s)).sort();
+    if (added.length === 0 && missing.length === 0) return [];
+    return [`   - tenant "${r.tenant.name}" / role "${r.name}": +added [${added.join(', ')}] -missing [${missing.join(', ')}]`];
+  });
+  if (drift.length === 0) {
+    console.info('✓ Step 4e: no preset-named role differs from its preset.');
+  } else {
+    console.warn(`⚠️  Step 4e: ${drift.length} preset-named role(s) differ from their preset (not changed by this seed):`);
+    for (const line of drift) console.warn(line);
   }
 
   // ── Step 5: Assign Organization Admin to explicitly named users ───────────

@@ -81,6 +81,17 @@ you don't want in a deploy context.
   { "enabled": false }
   ```
 
+## (g) Preset roles
+
+A preset (`src/domain/preset-roles.ts`) is applied once, when the role is
+created: at signup, or by the seed for an organisation that lacks it.
+
+- Changing a preset does **not** change existing roles. To roll a change out to
+  them, write a reviewed migration (then run the seed, per (c)).
+- A deleted preset role is recreated, with the current preset, at the next deploy.
+- Seed step 4e lists preset-named roles that differ from their preset. It only
+  reports; nothing is changed.
+
 ## RESOLVED — production deploy path now runs the seed automatically
 
 `render-deploy.sh`, `render.yaml` (`startCommand`), and `Dockerfile` (`CMD`)

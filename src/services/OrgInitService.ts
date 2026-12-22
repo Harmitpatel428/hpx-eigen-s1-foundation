@@ -1,5 +1,6 @@
 import { PrismaClient, ScopeType, Prisma } from '@prisma/client';
 import { AuditService } from './audit.service';
+import { createPresetRoles } from '../domain/preset-roles';
 
 /**
  * The administrative role every new organization must have exactly one of.
@@ -89,6 +90,9 @@ export class OrgInitService {
       });
     }
 
+    // Preset roles exist from day one; the new user is assigned none of them.
+    const presetRoles = await createPresetRoles(tx, tenantId, allPermissions);
+
     // 5. Assign the role to the user with ORGANIZATION scope
     await tx.userRole.create({
       data: {
@@ -142,7 +146,7 @@ export class OrgInitService {
       tenantId, eventType: 'permissions_initialized', entityType: 'Permission',
       entityId: role.id, actorUserId: userId,
       actorIp: '0.0.0.0', actorUserAgent: 'hpx-eigen-api',
-      operation: 'CREATE', payload: { roleId: role.id, permissionCount: allPermissions.length },
+      operation: 'CREATE', payload: { roleId: role.id, permissionCount: allPermissions.length, presetRoles },
     });
 
     return {
