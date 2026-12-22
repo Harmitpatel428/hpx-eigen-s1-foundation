@@ -12,6 +12,7 @@
 import { PrismaClient } from '@prisma/client';
 import { redisGet, redisSet, redisIncr, redisKeys } from '../redis';
 import { AuthorizationDecision } from '../types/authorization';
+import { AuthorizationError } from '../types/exceptions';
 
 /** Compiled permission manifest: { [slug]: ScopeType } */
 export type PermissionManifest = Record<string, string | AuthorizationDecision>;
@@ -86,6 +87,12 @@ export class PermissionService {
     if (result === null) {
       process.stderr.write(`[PermissionService] Cache invalidation skipped for key ${key} — Redis unavailable.\n`);
     }
+  }
+
+  /** No privilege escalation: nobody hands out a permission they don't hold. Reads the DB, not the cache. */
+  async assertCanGrant(actorUserId: string, tenantId: string, slugs: string[]): Promise<void> {
+    const held = await this.buildManifestFromDB(actorUserId, tenantId);
+    if (slugs.some(slug => !(slug in held))) throw new AuthorizationError();
   }
 
   /**

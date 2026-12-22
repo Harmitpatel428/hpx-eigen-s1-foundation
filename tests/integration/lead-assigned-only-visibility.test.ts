@@ -65,7 +65,7 @@ async function mkWorld() {
   };
   // Mirrors the seed presets (prisma/seed-permissions.ts); Organization Admin is the system role.
   const R = {
-    orgAdmin: await mkRole('Organization Admin', ['role:manage', 'lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'doc:view', 'doc:create', 'doc:case:view-all', 'handoff:accept'], true),
+    orgAdmin: await mkRole('Organization Admin', ['role:manage', 'lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'doc:view', 'doc:create', 'doc:case:view-all', 'handoff:accept', 'lead:view:assigned-by-me', 'user:view', 'lead:receive:documentation', 'handoff:submit', 'opportunity:create'], true),
     salesMgr: await mkRole('Sales Manager', ['lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'lead:view:assigned-by-me', 'user:view']),
     salesExec: await mkRole('Sales Executive', ['lead:view', 'lead:create', 'lead:edit', 'lead:delete']),
     docMgr: await mkRole('Documentation Manager', ['lead:view', 'lead:assign', 'doc:view', 'doc:create', 'lead:receive:documentation', 'doc:case:view-all', 'handoff:accept']),

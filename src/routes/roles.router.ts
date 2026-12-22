@@ -96,14 +96,15 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         });
         if (existing) throw new DuplicateResourceError();
 
+        const sourcePerms = await tx.rolePermission.findMany({
+          where: { roleId: req.params.id },
+          select: { permissionId: true, permission: { select: { slug: true } } },
+        });
+        await permissionService.assertCanGrant(actorUserId, tenantId, sourcePerms.map(sp => sp.permission.slug));
+
         const newRole = await tx.role.create({
           data: { tenantId, name: cloneName },
           select: { id: true, name: true, isSystem: true, createdAt: true },
-        });
-
-        const sourcePerms = await tx.rolePermission.findMany({
-          where: { roleId: req.params.id },
-          select: { permissionId: true },
         });
 
         if (sourcePerms.length > 0) {
@@ -184,6 +185,7 @@ export function createRolesRouter(prisma: PrismaClient): Router {
 
       const permission = await prisma.permission.findUnique({ where: { id: permissionId } });
       if (!permission) throw new ValidationError('permissionId references a non-existent permission.');
+      await permissionService.assertCanGrant(actorUserId, tenantId, [permission.slug]);
 
       const beforeState = await prisma.role.findUnique({ where: { id: req.params.id }, include: { permissions: true } });
 
@@ -342,6 +344,12 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         where: { id: userId, tenantId, deletedAt: { equals: null } },
       });
       if (!user) throw new ValidationError('userId references a non-existent user.');
+
+      const roleGrants = await prisma.rolePermission.findMany({
+        where: { roleId: req.params.id },
+        select: { permission: { select: { slug: true } } },
+      });
+      await permissionService.assertCanGrant(actorUserId, tenantId, roleGrants.map(g => g.permission.slug));
 
       await prisma.userRole.upsert({
         where: { userId_roleId: { userId, roleId: req.params.id } },

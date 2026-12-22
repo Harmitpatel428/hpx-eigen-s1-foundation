@@ -899,3 +899,87 @@ describe('Phase 21 — Permission Cache Invalidation', () => {
     await prisma.user.delete({ where: { id: u.id } });
   });
 });
+
+// ─── Grant guard: nobody hands out permissions they don't hold ─────────────────
+describe('Grant guard — hand out only permissions you hold', () => {
+  let tenantG: string;
+  let weak: { id: string; token: string };      // role:manage + role:view only
+  let orgAdmin: { id: string; token: string };  // system role holding every permission
+  let bystander: string;
+  let leadDeleteId: string;
+
+  async function mkRole(permissionIds: string[], isSystem = false) {
+    const r = await prisma.role.create({ data: { tenantId: tenantG, name: `G-${uid()}`, isSystem } });
+    await prisma.rolePermission.createMany({ data: permissionIds.map(permissionId => ({ roleId: r.id, permissionId })) });
+    return r;
+  }
+  async function mkActor(roleId: string) {
+    const u = await makeUser(tenantG);
+    await prisma.userRole.create({ data: { userId: u.id, roleId, scopeType: ScopeType.ORGANIZATION } });
+    return { id: u.id, token: await makeSession(u.id, tenantG) };
+  }
+  const grant = (token: string, roleId: string, permissionId: string) =>
+    api('POST', `/api/v1/roles/${roleId}/permissions`, { token, body: { permissionId } });
+  const assign = (token: string, roleId: string, userId: string, scopeType = 'OWN') =>
+    api('POST', `/api/v1/roles/${roleId}/users`, { token, body: { userId, scopeType } });
+  const clone = (token: string, roleId: string) => api('POST', `/api/v1/roles/${roleId}/clone`, { token });
+
+  beforeAll(async () => {
+    tenantG = uid();
+    trackedTenants.push(tenantG);
+    await prisma.tenant.create({ data: { id: tenantG, name: `Grant-${tenantG.slice(0, 8)}` } });
+    leadDeleteId = await getPermId('lead:delete');
+    const all = await prisma.permission.findMany({ select: { id: true } });
+    weak = await mkActor((await mkRole([managePermId, viewPermId])).id);
+    orgAdmin = await mkActor((await mkRole(all.map(p => p.id), true)).id);
+    bystander = (await makeUser(tenantG)).id;
+  }, 30_000);
+
+  it('403 granting a permission the actor lacks; no row written', async () => {
+    const target = await mkRole([]);
+    expect((await grant(weak.token, target.id, leadDeleteId)).status).toBe(403);
+    expect(await prisma.rolePermission.count({ where: { roleId: target.id } })).toBe(0);
+  });
+
+  it('403 assigning such a role to self or another user; no row written', async () => {
+    const bearing = await mkRole([viewPermId, leadDeleteId]);
+    expect((await assign(weak.token, bearing.id, weak.id)).status).toBe(403);
+    expect((await assign(weak.token, bearing.id, bystander)).status).toBe(403);
+    expect(await prisma.userRole.count({ where: { roleId: bearing.id } })).toBe(0);
+  });
+
+  it('403 assigning a system role carrying more than the actor holds', async () => {
+    const sys = await mkRole([leadDeleteId], true);
+    expect((await assign(weak.token, sys.id, weak.id)).status).toBe(403);
+    expect(await prisma.userRole.count({ where: { roleId: sys.id } })).toBe(0);
+  });
+
+  it('403 re-scoping an existing holder of such a role; scope unchanged', async () => {
+    const bearing = await mkRole([leadDeleteId]);
+    await prisma.userRole.create({ data: { userId: bystander, roleId: bearing.id, scopeType: ScopeType.OWN } });
+    expect((await assign(weak.token, bearing.id, bystander, 'ORGANIZATION')).status).toBe(403);
+    const row = await prisma.userRole.findFirstOrThrow({ where: { roleId: bearing.id, userId: bystander } });
+    expect(row.scopeType).toBe(ScopeType.OWN);
+  });
+
+  it('403 cloning such a role; no role written', async () => {
+    const bearing = await mkRole([leadDeleteId]);
+    expect((await clone(weak.token, bearing.id)).status).toBe(403);
+    expect(await prisma.role.count({ where: { tenantId: tenantG, name: `${bearing.name} (Copy)` } })).toBe(0);
+  });
+
+  it('Organization Admin can grant, assign and clone', async () => {
+    const target = await mkRole([]);
+    expect((await grant(orgAdmin.token, target.id, leadDeleteId)).status).toBe(201);
+    expect((await assign(orgAdmin.token, target.id, bystander)).status).toBe(201);
+    expect((await clone(orgAdmin.token, target.id)).status).toBe(201);
+  });
+
+  it('actor can still grant, assign and clone what they hold, and assign an empty role', async () => {
+    const target = await mkRole([]);
+    expect((await assign(weak.token, target.id, bystander)).status).toBe(201);
+    expect((await grant(weak.token, target.id, viewPermId)).status).toBe(201);
+    expect((await assign(weak.token, target.id, weak.id)).status).toBe(201);
+    expect((await clone(weak.token, target.id)).status).toBe(201);
+  });
+});

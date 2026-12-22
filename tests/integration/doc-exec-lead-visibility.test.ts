@@ -190,7 +190,7 @@ beforeAll(async () => {
   // Role permissions mirror the seed presets (prisma/seed-permissions.ts); the Documentation
   // Executive is tenant-defined, so it mirrors a real tenant's (lead:view + lead:assign + doc + handoff).
   R = {
-    admin: await mkRole('Org Admin (test)', ['role:manage', 'lead:view', 'lead:assign']),
+    admin: await mkRole('Org Admin (test)', ['role:manage', 'lead:view', 'lead:assign', 'lead:create', 'lead:edit', 'lead:delete', 'lead:view:assigned-by-me', 'user:view', 'doc:view', 'lead:receive:documentation', 'doc:case:view-all', 'handoff:accept']),
     salesMgr: await mkRole('Sales Manager', ['lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'lead:view:assigned-by-me', 'user:view']),
     salesExec: await mkRole('Sales Executive', ['lead:view', 'lead:create', 'lead:edit']),
     docMgr: await mkRole('Documentation Manager', ['lead:view', 'lead:assign', 'doc:view', 'lead:receive:documentation', 'doc:case:view-all', 'handoff:accept']),

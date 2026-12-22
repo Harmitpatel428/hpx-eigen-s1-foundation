@@ -66,7 +66,7 @@ beforeAll(async () => {
   await prisma.tenant.create({ data: { id: T, name: `assign-role-${T.slice(0, 8)}` } });
   R.procExec = await role('Process Executive', ['process:view', 'process:assignable']);
   R.docExec = await role('Documentation Executive', ['lead:view', 'doc:view']);
-  R.admin = await role('Admin', ['role:manage', 'role:view', 'user:view', 'lead:view']);
+  R.admin = await role('Admin', ['role:manage', 'role:view', 'user:view', 'lead:view', 'process:view', 'process:assignable']);
   admin = await mkUser([[R.admin, ScopeType.ORGANIZATION]]);
   server = http.createServer(app);
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
