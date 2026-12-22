@@ -7,7 +7,7 @@
  */
 import 'dotenv/config';
 import { describe, it, afterAll, expect } from '@jest/globals';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import * as crypto from 'crypto';
 import { AuditService } from '../../src/services/audit.service';
 
@@ -73,6 +73,26 @@ describe('audit chain integrity', () => {
     expect(records[0].previousHash).toBeNull();
     expect(records[1].previousHash).toBe(records[0].currentHash);
     expect(records[2].previousHash).toBe(records[1].currentHash);
+  });
+
+  it('2b. a row holding dates, decimals and undefined keys verifies, and still shows tampering', async () => {
+    const tid = tenantId();
+    tenants.push(tid);
+    await seedTenant(tid);
+
+    const audit = new AuditService(prisma);
+    // What callers really pass: whole database rows (role grants, new leads) and optional fields.
+    await audit.log({
+      tenantId: tid, eventType: 'TEST', entityType: 'Test', entityId: '1', operation: 'UPDATE',
+      payload: { note: undefined, amount: new Prisma.Decimal('12.50'), list: [null, new Date(0)] },
+      beforeState: { createdAt: new Date(), role: { updatedAt: new Date(), description: undefined } },
+      afterState: { 10: 'b', 9: 'a', deletedAt: null },
+    });
+    expect(await audit.verifyChain(tid)).toEqual({ valid: true, errors: [] });
+
+    const row = await prisma.auditLog.findFirstOrThrow({ where: { tenantId: tid } });
+    await prisma.auditLog.update({ where: { id: row.id }, data: { beforeState: { ...(row.beforeState as object), createdAt: new Date(1).toISOString() } } });
+    expect((await audit.verifyChain(tid)).valid).toBe(false);
   });
 
   it('3. concurrent writes — 10 parallel, verifyChain valid after', async () => {

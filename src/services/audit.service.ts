@@ -98,11 +98,16 @@ export class AuditService {
     const timestamp = now.toISOString();
     const hashVersion = 1;
 
+    // Hash exactly what is stored, or the row can never verify: callers pass whole database rows,
+    // and in JSON dates and decimals become strings and undefined keys disappear.
+    const [payload, beforeState, afterState] = [input.payload, input.beforeState, input.afterState]
+      .map(v => JSON.parse(JSON.stringify(v ?? null)) as Prisma.InputJsonValue);
+
     const hashInput = String(hashVersion) +
       (previousHash || '') +
-      this.canonicalJson(input.payload) +
-      this.canonicalJson(input.beforeState ?? null) +
-      this.canonicalJson(input.afterState ?? null) +
+      this.canonicalJson(payload) +
+      this.canonicalJson(beforeState) +
+      this.canonicalJson(afterState) +
       timestamp;
 
     const currentHash = crypto
@@ -120,9 +125,9 @@ export class AuditService {
         actorIp: input.actorIp,
         actorUserAgent: input.actorUserAgent,
         operation: input.operation,
-        payload: input.payload as Prisma.InputJsonValue,
-        beforeState: (input.beforeState ?? null) as Prisma.InputJsonValue,
-        afterState: (input.afterState ?? null) as Prisma.InputJsonValue,
+        payload,
+        beforeState,
+        afterState,
         correlationId,
         previousHash,
         currentHash,
