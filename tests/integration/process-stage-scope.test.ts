@@ -16,6 +16,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import { PrismaClient, ScopeType, UserStatus, CaseTypeStatus, DocCaseStatus, ProcessHandoffState } from '@prisma/client';
 
 import { createCaseTimelineRouter, createCaseStageActionsRouter } from '../../src/routes/case-timeline.router';
+import { createProcessRouter } from '../../src/routes/process.router';
 import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 
@@ -76,6 +77,7 @@ beforeAll(async () => {
 
   const app = express();
   app.use(express.json());
+  app.use('/api/v1/process', createProcessRouter(prisma));
   app.use('/api/v1/cases/:caseId/timeline', createCaseTimelineRouter(prisma));
   app.use('/api/v1/cases/:caseId/stages', createCaseStageActionsRouter(prisma));
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -126,5 +128,20 @@ describe('Phase 1e — Process visibility scoping on engine routes', () => {
   });
   it('manager (view-all) is unaffected — reads any case timeline -> 200', async () => {
     expect((await req('GET', TL(caseB), manager.token)).status).toBe(200);
+  });
+  it('timeline initialize: only on a case handed to Process and inside the caller\'s scope', async () => {
+    const { caseTypeId } = await prisma.docCase.findUniqueOrThrow({ where: { id: caseA } });
+    const lead = await prisma.lead.create({ data: { tenantId, firstName: 'T', lastName: 'N' } });
+    const never = (await prisma.docCase.create({ data: { tenantId, leadId: lead.id, createdBy: manager.id, status: DocCaseStatus.ACTIVE, processHandoffState: ProcessHandoffState.NONE } })).id;
+    const lead2 = await prisma.lead.create({ data: { tenantId, firstName: 'T', lastName: 'H' } });
+    const handed = (await prisma.docCase.create({ data: { tenantId, leadId: lead2.id, createdBy: manager.id, processAssignedTo: execB.id, status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.ACCEPTED } })).id;
+    const selfOnly = await grant(['case-timeline:manage']); // no process:case:view-all
+    const init = (c: string, token: string) => req('POST', `/api/v1/process/cases/${c}/timeline/initialize`, token, { caseTypeId });
+
+    expect((await init(never, manager.token)).status).toBe(404);
+    expect((await init(handed, selfOnly.token)).status).toBe(404);
+    expect(await prisma.caseTimeline.count({ where: { caseId: { in: [never, handed] } } })).toBe(0);
+    for (const id of [never, handed]) expect((await prisma.docCase.findUniqueOrThrow({ where: { id } })).caseTypeId).toBeNull();
+    expect((await init(handed, manager.token)).status).toBe(201);
   });
 });

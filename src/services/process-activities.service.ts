@@ -28,7 +28,7 @@ export class ProcessActivitiesService {
     const a = await this.prisma.processActivity.findFirst({
       where: {
         id, tenantId: ctx.tenantId, deletedAt: null,
-        case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
+        case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId), AND: [handedToProcessWhere] },
       },
     });
     if (!a) throw new ResourceNotFoundError();
@@ -78,7 +78,7 @@ export class ProcessActivitiesService {
     const where: Prisma.ProcessActivityWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
-      case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId) },
+      case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId), AND: [handedToProcessWhere] },
     };
     if (filter === 'DUE_TODAY') {
       where.scheduledAt = { gte: todayStart, lt: todayEnd };
@@ -90,7 +90,7 @@ export class ProcessActivitiesService {
       where.scheduledAt = { lt: todayStart };
       where.state = ProcessActivityState.PENDING;
     } else if (filter === 'MINE') {
-      where.case = { deletedAt: null, ...processCaseVisibilityWhere(ctx.userId) };
+      where.case = { deletedAt: null, ...processCaseVisibilityWhere(ctx.userId), AND: [handedToProcessWhere] };
       where.state = ProcessActivityState.PENDING;
     }
 

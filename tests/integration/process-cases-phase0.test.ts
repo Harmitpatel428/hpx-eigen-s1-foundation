@@ -307,6 +307,42 @@ describe('Process sees only cases handed to Process; return follows ownership', 
     expect(await prisma.docCaseEvent.count({ where: { caseId } })).toBe(0);
   });
 
+  it('view-all: a leftover activity on a never-transferred case is not listed, completable or editable', async () => {
+    const w = await world();
+    const caseId = await w.mk({ ...NEVER, processAssignedTo: w.manager.user.id });
+    const handed = await w.mk({ processAssignedTo: w.manager.user.id });
+    const mkRow = (id: string, subject: string) => prisma.processActivity.create({
+      data: { tenantId: w.tenantId, caseId: id, actorUserId: w.manager.user.id, type: 'FOLLOW_UP', subject, state: 'PENDING', scheduledAt: new Date() },
+    });
+    const stale = await mkRow(caseId, 'stale');
+    await mkRow(handed, 'live');
+
+    for (const filter of ['ALL', 'MINE']) {
+      const r = await get(`/activities?filter=${filter}`, w.manager.token);
+      expect(r.status).toBe(200);
+      expect(r.body.data.data.map((a: any) => a.subject)).toEqual(['live']);
+      expect(r.body.data.total).toBe(1);
+    }
+    for (const path of [`/activities/${stale.id}/complete`, `/activities/${stale.id}`]) {
+      const r = await fetch(`${baseUrl}/api/v1/process${path}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${w.manager.token}` },
+        body: JSON.stringify({ notes: 'x' }),
+      });
+      expect(r.status).toBe(404);
+    }
+    expect(await prisma.processActivity.findUniqueOrThrow({ where: { id: stale.id } })).toEqual(stale);
+  });
+
+  it('dashboard: an overdue never-transferred case is not counted', async () => {
+    const w = await world();
+    const overdue = async () => (await get('/dashboard', w.manager.token)).body.data.overdue;
+    const before = await overdue();
+    const caseId = await w.mk(NEVER);
+    await prisma.docCase.update({ where: { id: caseId }, data: { dueDate: new Date(Date.now() - 86_400_000) } });
+    expect(await overdue()).toBe(before);
+  });
+
   it('view-all: every case that was handed to Process stays readable', async () => {
     const w = await world();
     const T = DocCaseStatus.TRANSFERRED_TO_PROCESS;

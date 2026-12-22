@@ -315,7 +315,7 @@ export class ProcessComponentService {
   }
 
   /**
-   * One component with its linked requirements. View-all sees any tenant selection; anyone else
+   * One component with its linked requirements. View-all sees any selection on a case handed to Process; anyone else
    * only their own, while ∈ E-component, on a Window/Frozen case. Every miss is the same 404.
    */
   async getComponent(ctx: TenantContext, selectionId: string, canViewAll: boolean): Promise<ComponentDetail> {

@@ -27,13 +27,6 @@ import { COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, 
 import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import type { TenantContext } from './documentation.service';
 
-/** Terminal statuses excluded from the overdue KPI. */
-const TERMINAL_STATUSES: DocCaseStatus[] = [
-  DocCaseStatus.CLOSED,
-  DocCaseStatus.CANCELLED,
-  DocCaseStatus.CLOSED_NO_DOCS,
-];
-
 /**
  * Process queue filter vocabulary shared with the frontend pills. These map 1:1 to the
  * KPI counts — NOT raw DocCaseStatus values. `overdue` is a cross-cutting predicate over
@@ -430,7 +423,7 @@ export class ProcessHandoffService {
    *   processing = TRANSFERRED_TO_PROCESS, not yet completed
    *   completed  = processHandoffState COMPLETED (Process done; case still open)
    *   returned   = processHandoffState RETURNED
-   *   overdue    = dueDate < now AND status not terminal
+   *   overdue    = dueDate < now AND a Process queue status (same set as the Overdue list)
    */
   async dashboard(ctx: TenantContext, opts: { restrictToUserId?: string } = {}) {
     const scope = processCaseVisibilityWhere(opts.restrictToUserId);
@@ -442,7 +435,7 @@ export class ProcessHandoffService {
       this.prisma.docCase.count({ where: { ...base, processHandoffState: ProcessHandoffState.COMPLETED } }),
       this.prisma.docCase.count({ where: { ...base, processHandoffState: ProcessHandoffState.RETURNED } }),
       this.prisma.docCase.count({
-        where: { ...base, dueDate: { lt: new Date() }, status: { notIn: TERMINAL_STATUSES } },
+        where: { ...base, dueDate: { lt: new Date() }, status: { in: PROCESS_QUEUE_STATUSES } },
       }),
     ]);
     return { incoming, processing, completed, returned, overdue };
@@ -456,8 +449,14 @@ export class ProcessHandoffService {
    * set-case-type endpoint is doc:edit-gated. 409 if a timeline already exists (no duplicate
    * stages — the check runs before any write). Reuses the engine's createTimeline.
    */
-  async initializeTimeline(ctx: TenantContext, caseId: string, caseTypeId: string) {
-    const docCase = await this.prisma.docCase.findFirst({ where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null }, select: { id: true } });
+  async initializeTimeline(ctx: TenantContext, caseId: string, caseTypeId: string, restrictToUserId?: string) {
+    const docCase = await this.prisma.docCase.findFirst({
+      where: {
+        id: caseId, tenantId: ctx.tenantId, deletedAt: null,
+        ...processCaseVisibilityWhere(restrictToUserId), AND: [handedToProcessWhere],
+      },
+      select: { id: true },
+    });
     if (!docCase) throw new ResourceNotFoundError();
     const existing = await this.prisma.caseTimeline.findUnique({ where: { caseId } });
     if (existing) throw new DuplicateResourceError('This case already has a timeline.');
@@ -471,7 +470,7 @@ export class ProcessHandoffService {
   /**
    * Phase 1d — set a Process status on a requirement. Writes ONLY processRequirementStatus (the
    * Documentation-owned DocDocumentStatus and progress counters are never touched). Scope: view-all
-   * callers may annotate any requirement of a case in their tenant; everyone else must be
+   * callers may annotate any requirement of a case handed to Process; everyone else must be
    * E-component, the case must be TRANSFERRED_TO_PROCESS, and the requirement must have a live
    * source to a live component assigned to them (manual requirements -> 404). Scope misses are 404
    * before the Frozen 422. The case row is held FOR SHARE for the whole write so a concurrent

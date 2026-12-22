@@ -257,7 +257,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         if (!UUID_RE.test(req.params.id)) throw new ValidationError('Invalid case id.');
         const { caseTypeId } = req.body as { caseTypeId?: string };
         if (!caseTypeId || !UUID_RE.test(caseTypeId)) throw new ValidationError('caseTypeId must be a valid uuid.');
-        res.status(201).json({ success: true, data: await svc.initializeTimeline({ tenantId, userId }, req.params.id, caseTypeId) });
+        res.status(201).json({ success: true, data: await svc.initializeTimeline({ tenantId, userId }, req.params.id, caseTypeId, restrictTo(req)) });
       } catch (err) { next(err); }
     });
 
