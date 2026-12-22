@@ -100,7 +100,8 @@ export function createRolesRouter(prisma: PrismaClient): Router {
           where: { roleId: req.params.id },
           select: { permissionId: true, permission: { select: { slug: true } } },
         });
-        await permissionService.assertCanGrant(actorUserId, tenantId, sourcePerms.map(sp => sp.permission.slug));
+        // Read on the transaction's connection, not a second one from the pool.
+        await new PermissionService(tx as unknown as PrismaClient).assertCanGrant(actorUserId, tenantId, sourcePerms.map(sp => sp.permission.slug));
 
         const newRole = await tx.role.create({
           data: { tenantId, name: cloneName },

@@ -187,7 +187,7 @@ beforeAll(async () => {
   // One department for everyone: users with none are auto-placed in the tenant's first one
   // (auth.router.ts), so in practice "the department" is shared.
   deptId = (await prisma.department.create({ data: { tenantId, name: 'Administration' } })).id;
-  // Role permissions mirror the seed presets (prisma/seed-permissions.ts); the Documentation
+  // Role permissions mirror the presets (src/domain/preset-roles.ts); the Documentation
   // Executive is tenant-defined, so it mirrors a real tenant's (lead:view + lead:assign + doc + handoff).
   R = {
     admin: await mkRole('Org Admin (test)', ['role:manage', 'lead:view', 'lead:assign', 'lead:create', 'lead:edit', 'lead:delete', 'lead:view:assigned-by-me', 'user:view', 'doc:view', 'lead:receive:documentation', 'doc:case:view-all', 'handoff:accept']),

@@ -968,6 +968,17 @@ describe('Grant guard — hand out only permissions you hold', () => {
     expect(await prisma.role.count({ where: { tenantId: tenantG, name: `${bearing.name} (Copy)` } })).toBe(0);
   });
 
+  it('keeps the system-role and duplicate-name errors ahead of the grant guard', async () => {
+    const sys = await mkRole([], true);
+    const refused = await grant(weak.token, sys.id, leadDeleteId);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toBe('SYSTEM_ROLE_PROTECTED');
+
+    const bearing = await mkRole([leadDeleteId]);
+    await prisma.role.create({ data: { tenantId: tenantG, name: `${bearing.name} (Copy)` } });
+    expect((await clone(weak.token, bearing.id)).status).toBe(409);
+  });
+
   it('Organization Admin can grant, assign and clone', async () => {
     const target = await mkRole([]);
     expect((await grant(orgAdmin.token, target.id, leadDeleteId)).status).toBe(201);

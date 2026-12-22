@@ -110,7 +110,7 @@ describe('preset lock', () => {
 });
 
 describe('createPresetRoles', () => {
-  it('creates all 7 presets with their exact grants, then leaves admin edits alone', async () => {
+  it('creates all 6 presets with their exact grants, then leaves admin edits alone', async () => {
     const tenantId = await makeTenant();
     expect((await run(tenantId)).sort()).toEqual(NAMES);
     expect(await grants(tenantId)).toEqual(EXPECTED);

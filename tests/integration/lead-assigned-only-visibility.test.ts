@@ -63,7 +63,7 @@ async function mkWorld() {
     await prisma.rolePermission.createMany({ data: perms.map(p => ({ roleId: r.id, permissionId: p.id })) });
     return r.id;
   };
-  // Mirrors the seed presets (prisma/seed-permissions.ts); Organization Admin is the system role.
+  // Mirrors the presets (src/domain/preset-roles.ts); Organization Admin is the system role.
   const R = {
     orgAdmin: await mkRole('Organization Admin', ['role:manage', 'lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'doc:view', 'doc:create', 'doc:case:view-all', 'handoff:accept', 'lead:view:assigned-by-me', 'user:view', 'lead:receive:documentation', 'handoff:submit', 'opportunity:create'], true),
     salesMgr: await mkRole('Sales Manager', ['lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign', 'lead:view:assigned-by-me', 'user:view']),
