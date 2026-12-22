@@ -983,3 +983,49 @@ describe('Grant guard — hand out only permissions you hold', () => {
     expect((await clone(weak.token, target.id)).status).toBe(201);
   });
 });
+
+// ─── Admin lockout: the last Organization Admin ────────────────────────────────
+describe('Admin Lockout — the last Organization Admin stays while a limited role manager remains', () => {
+  let tenantL: string;
+  let sysRole: string;
+  let admin: { id: string; token: string };   // only holder of the system role
+  let limited: { id: string; token: string }; // role:manage + user:manage, not a system role
+
+  beforeAll(async () => {
+    tenantL = uid();
+    trackedTenants.push(tenantL);
+    await prisma.tenant.create({ data: { id: tenantL, name: `LastAdmin-${tenantL.slice(0, 8)}` } });
+    const mk = async (isSystem: boolean) => {
+      const role = await prisma.role.create({ data: { tenantId: tenantL, name: `L-${uid()}`, isSystem } });
+      await prisma.rolePermission.createMany({ data: [managePermId, userManagePermId].map(permissionId => ({ roleId: role.id, permissionId })) });
+      const u = await makeUser(tenantL);
+      await prisma.userRole.create({ data: { userId: u.id, roleId: role.id, scopeType: ScopeType.ORGANIZATION } });
+      return { roleId: role.id, actor: { id: u.id, token: await makeSession(u.id, tenantL) } };
+    };
+    ({ roleId: sysRole, actor: admin } = await mk(true));
+    ({ actor: limited } = await mk(false));
+  }, 30_000);
+
+  const unassign = () => api('DELETE', `/api/v1/roles/${sysRole}/users/${admin.id}`, { token: limited.token });
+  const suspend = () => api('PUT', `/api/v1/users/${admin.id}/suspend`, { token: limited.token, body: { reason: 'lockout test' } });
+  const holds = () => prisma.userRole.count({ where: { userId: admin.id, roleId: sysRole } });
+
+  it('refuses to unassign the role from its only holder; the row stays', async () => {
+    expect((await unassign()).status).toBe(422);
+    expect(await holds()).toBe(1);
+  });
+
+  it('refuses to suspend its only holder', async () => {
+    expect((await suspend()).status).toBe(422);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: admin.id } })).status).toBe(UserStatus.ACTIVE);
+  });
+
+  it('allows both once a second active Organization Admin exists', async () => {
+    const second = await makeUser(tenantL);
+    await prisma.userRole.create({ data: { userId: second.id, roleId: sysRole, scopeType: ScopeType.ORGANIZATION } });
+    expect((await unassign()).status).toBe(204);
+    expect(await holds()).toBe(0);
+    await prisma.userRole.create({ data: { userId: admin.id, roleId: sysRole, scopeType: ScopeType.ORGANIZATION } });
+    expect((await suspend()).status).toBe(200);
+  });
+});

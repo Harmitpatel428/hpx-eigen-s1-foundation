@@ -36,7 +36,7 @@ export class AdminLockoutService {
           roleId: { in: roleIds },
           user: { tenantId, deletedAt: { equals: null }, status: 'ACTIVE' },
         },
-        select: { userId: true, roleId: true },
+        select: { userId: true, roleId: true, role: { select: { isSystem: true } } },
       });
 
       let remaining = assignments;
@@ -50,6 +50,11 @@ export class AdminLockoutService {
       }
 
       if (new Set(remaining.map(a => a.userId)).size === 0) {
+        throw new BusinessRuleViolationError();
+      }
+
+      // A limited role manager can't hand out Organization Admin again, so losing the last one is permanent.
+      if (assignments.some(a => a.role.isSystem) && !remaining.some(a => a.role.isSystem)) {
         throw new BusinessRuleViolationError();
       }
 
