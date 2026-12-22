@@ -66,8 +66,9 @@ async function makeCase(tenantId: string, createdBy: string, caseTypeId: string)
   return prisma.docCase.create({ data: { tenantId, leadId: lead.id, createdBy, caseTypeId }, select: { id: true } });
 }
 
-// process:case:view-all exempts these engine operators from the Phase-1e Process visibility guard.
-const ALL = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume', 'case-stage:override', 'case-exception:approve', 'sla:unlock', 'process:case:view-all'];
+// Cases here were never handed to Process: the case guard opens them only to callers who hold
+// process:case:view-all AND can open the case in Documentation (doc:view + doc:case:view-all).
+const ALL = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume', 'case-stage:override', 'case-exception:approve', 'sla:unlock', 'process:case:view-all', 'doc:view', 'doc:case:view-all'];
 
 let tenantId: string, otherTenantId: string, disabledTenantId: string;
 let admin: { id: string; token: string }, noUnlock: { token: string }, otherAdmin: { token: string }, disabledAdmin: { token: string };

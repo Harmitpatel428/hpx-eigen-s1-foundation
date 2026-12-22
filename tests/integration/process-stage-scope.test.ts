@@ -4,7 +4,8 @@
  *
  * Regression coverage for the requireProcessCaseVisible guard: a caller WITHOUT
  * process:case:view-all may only read/act on a case assigned to them (processAssignedTo = self);
- * any other case reads as 404. Holders of process:case:view-all (Manager / Admin) are unaffected.
+ * any other case reads as 404. Holders of process:case:view-all (Manager) reach every case handed to
+ * Process; a case never handed over also needs the caller's own Documentation access to it.
  */
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
@@ -126,7 +127,7 @@ describe('Phase 1e — Process visibility scoping on engine routes', () => {
   it('exec (no view-all) stage action on their OWN case -> 200', async () => {
     expect((await req('POST', SG(caseA, stageA) + '/start', execA.token)).status).toBe(200);
   });
-  it('manager (view-all) is unaffected — reads any case timeline -> 200', async () => {
+  it('manager (view-all) reads any handed-over case timeline -> 200', async () => {
     expect((await req('GET', TL(caseB), manager.token)).status).toBe(200);
   });
   it('timeline initialize: only on a case handed to Process and inside the caller\'s scope', async () => {
@@ -143,5 +144,49 @@ describe('Phase 1e — Process visibility scoping on engine routes', () => {
     expect(await prisma.caseTimeline.count({ where: { caseId: { in: [never, handed] } } })).toBe(0);
     for (const id of [never, handed]) expect((await prisma.docCase.findUniqueOrThrow({ where: { id } })).caseTypeId).toBeNull();
     expect((await init(handed, manager.token)).status).toBe(201);
+  });
+});
+
+describe('Cases never handed to Process — reachable only through the caller\'s own Documentation access', () => {
+  let never: string, neverStage: string, neverOwn: string, neverAssigned: string;
+  let orgAdmin: { token: string }, managerAndDocExec: { id: string; token: string };
+
+  const mkNever = async (over: { ownerId?: string; processAssignedTo?: string } = {}) => {
+    const { caseTypeId } = await prisma.docCase.findUniqueOrThrow({ where: { id: caseA } });
+    const lead = await prisma.lead.create({ data: { tenantId, firstName: 'T', lastName: 'N', ownerId: over.ownerId } });
+    const c = await prisma.docCase.create({ data: { tenantId, leadId: lead.id, createdBy: manager.id, caseTypeId, processAssignedTo: over.processAssignedTo, status: DocCaseStatus.ACTIVE, processHandoffState: ProcessHandoffState.NONE } });
+    const t = await req('POST', TL(c.id), orgAdmin.token); expect(t.status).toBe(201);
+    return { id: c.id, stageId: t.body.data.stages[0].id as string };
+  };
+
+  beforeAll(async () => {
+    orgAdmin = await grant([...MGR, 'doc:view', 'doc:case:view-all']);
+    managerAndDocExec = await grant([...MGR, 'doc:view']); // sees only their own Documentation cases
+    ({ id: never, stageId: neverStage } = await mkNever());
+    neverOwn = (await mkNever({ ownerId: managerAndDocExec.id })).id;
+    neverAssigned = (await mkNever({ processAssignedTo: execA.id })).id;
+  });
+
+  it('Process Manager gets 404 reading the timeline, and 200 on a handed-over case', async () => {
+    expect((await req('GET', TL(never), manager.token)).status).toBe(404);
+    expect((await req('GET', TL(never) + '/forecast', manager.token)).status).toBe(404);
+    expect((await req('GET', TL(caseA), manager.token)).status).toBe(200);
+  });
+  it('Process Manager gets 404 on a stage action, and the stage does not change', async () => {
+    const before = await prisma.caseStage.findUniqueOrThrow({ where: { id: neverStage } });
+    expect((await req('POST', SG(never, neverStage) + '/start', manager.token)).status).toBe(404);
+    expect(await prisma.caseStage.findUniqueOrThrow({ where: { id: neverStage } })).toEqual(before);
+  });
+  it('Process Executive gets 404 even when the case carries their Process assignment', async () => {
+    expect((await req('GET', TL(neverAssigned), execA.token)).status).toBe(404);
+  });
+  it('Process Manager with own-cases Documentation access reaches only their own case', async () => {
+    expect((await req('GET', TL(never), managerAndDocExec.token)).status).toBe(404);
+    expect((await req('GET', TL(neverOwn), managerAndDocExec.token)).status).toBe(200);
+    expect((await req('GET', TL(caseB), managerAndDocExec.token)).status).toBe(200);
+  });
+  it('Organization Admin (all Documentation cases) is unchanged: reads and acts on any case', async () => {
+    expect((await req('GET', TL(never), orgAdmin.token)).status).toBe(200);
+    expect((await req('POST', SG(never, neverStage) + '/start', orgAdmin.token)).status).toBe(200);
   });
 });

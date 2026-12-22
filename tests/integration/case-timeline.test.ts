@@ -76,9 +76,9 @@ async function makeCase(tenantId: string, createdBy: string, caseTypeId?: string
   return prisma.docCase.create({ data: { tenantId, leadId: lead.id, createdBy, caseTypeId: caseTypeId ?? null }, select: { id: true, status: true, completionPercent: true, isReady: true } });
 }
 
-// process:case:view-all exempts these engine operators from the Phase-1e Process visibility guard
-// (in production the engine is driven by Managers/Admins who hold it; only Process Executives are scoped).
-const ALL_STAGE_PERMS = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume', 'case-stage:override', 'doc:view', 'doc:edit', 'process:case:view-all'];
+// These suites run on cases never handed to Process, which the case guard opens only to callers who hold
+// process:case:view-all AND can open the case in Documentation (doc:view + doc:case:view-all).
+const ALL_STAGE_PERMS = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume', 'case-stage:override', 'doc:view', 'doc:case:view-all', 'doc:edit', 'process:case:view-all'];
 
 let tenantId: string, otherTenantId: string, disabledTenantId: string;
 let admin: { id: string; token: string }, viewer: { token: string }, limited: { token: string }, otherAdmin: { token: string }, disabledAdmin: { token: string };
@@ -108,7 +108,7 @@ beforeAll(async () => {
   ]});
   admin = await grant(tenantId, ALL_STAGE_PERMS);
   viewer = await grant(tenantId, ['case-timeline:view', 'process:case:view-all']);
-  limited = await grant(tenantId, ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'process:case:view-all']); // no pause/resume/override
+  limited = await grant(tenantId, ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'process:case:view-all', 'doc:view', 'doc:case:view-all']); // no pause/resume/override
   otherAdmin = await grant(otherTenantId, ALL_STAGE_PERMS);
   disabledAdmin = await grant(disabledTenantId, ALL_STAGE_PERMS);
 
