@@ -248,7 +248,8 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
       code: err.code,
       message: err.message,
       retryTag: err.retryTag,
-      correlationId
+      correlationId,
+      ...(err.details ? { details: err.details } : {}),
     });
     return;
   }

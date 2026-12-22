@@ -1,3 +1,8 @@
+import type { BulkAssignRejection } from '../domain/bulk-assign';
+
+/** Optional structured part of an error response. Sent only when an exception sets it. */
+export type ErrorDetails = { items: BulkAssignRejection[] };
+
 export enum RetryTag {
   RETRYABLE = 'RETRYABLE',
   NON_RETRYABLE = 'NON_RETRYABLE',
@@ -5,6 +10,8 @@ export enum RetryTag {
 }
 
 export class AppException extends Error {
+  details?: ErrorDetails;
+
   constructor(
     public code: string,
     message: string,
@@ -127,6 +134,21 @@ export class ConflictError extends AppException {
 export class BusinessRuleViolationError extends AppException {
   constructor(message = 'Operation is not allowed.') {
     super('BUSINESS_RULE_VIOLATION', message, RetryTag.NON_RETRYABLE, 422);
+  }
+}
+
+const BULK_ASSIGN_MESSAGES = {
+  CASE_FROZEN: 'This case is complete, so its components are read-only. Nothing was assigned.',
+  OUT_OF_WINDOW: 'Components can only be changed while the case is being processed. Nothing was assigned.',
+  NOT_ON_CASE: 'Some selected components are no longer on this case. Nothing was assigned.',
+};
+
+/** A bulk assign is all-or-nothing; `details.items` says why each offending component was refused. */
+export class BulkAssignRejectedError extends AppException {
+  constructor(items: BulkAssignRejection[]) {
+    const caseWide = items.find(i => i.reason !== 'NOT_ON_CASE');
+    super('BULK_ASSIGN_REJECTED', BULK_ASSIGN_MESSAGES[(caseWide ?? items[0]).reason], RetryTag.USER_ACTION_REQUIRED, 422);
+    this.details = { items };
   }
 }
 

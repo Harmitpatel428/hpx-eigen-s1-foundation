@@ -4,9 +4,10 @@ import {
 } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
-import { ValidationError, ResourceNotFoundError, BusinessRuleViolationError, ConflictError } from '../types/exceptions';
+import { ValidationError, ResourceNotFoundError, BusinessRuleViolationError, ConflictError, BulkAssignRejectedError } from '../types/exceptions';
 import { componentAssigneeWhere } from '../utils/process-eligibility.helper';
 import { nextComponentStatus, ComponentAction } from '../domain/component-status';
+import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
 import { ComponentAssignee, loadComponentAssignees, assigneeDisplayName } from '../utils/policy-assignment-shape';
 
@@ -15,6 +16,8 @@ export type ComponentWriteResult = {
   assignedTo: string | null;
   processStatus: ComponentProcessStatus;
 };
+
+export type BulkAssignResult = { caseId: string; assignedTo: string; changed: number; unchanged: number };
 
 export type MyComponentRow = {
   selectionId: string;
@@ -78,11 +81,7 @@ export class ProcessComponentService {
       const sel = await this.findSelection(tx, ctx, selectionId);
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
 
-      const eligible = await tx.user.findFirst({
-        where: { id: assigneeUserId, ...componentAssigneeWhere(ctx.tenantId) },
-        select: { id: true },
-      });
-      if (!eligible) throw new ValidationError('Assignee is not eligible for Process components.');
+      await this.requireComponentAssignee(tx, ctx, assigneeUserId);
 
       const previous = sel.assignedTo;
       if (previous === assigneeUserId) {
@@ -134,6 +133,76 @@ export class ProcessComponentService {
     return out.result;
   }
 
+  /**
+   * Assign many components of one case to one user, all or nothing. Status and requirement
+   * annotations are kept; components already theirs are left alone (no event, no audit).
+   * Concurrent writers queue on the case lock, so the last one wins with a correct `previous`;
+   * the single assign keeps its own optimistic guard.
+   */
+  async bulkAssign(ctx: TenantContext, caseId: string, selectionIds: string[], assigneeUserId: string): Promise<BulkAssignResult> {
+    const out = await this.prisma.$transaction(async (tx) => {
+      const docCase = await this.lockCase(tx, ctx, caseId);
+      const ids = Prisma.join(selectionIds.map(id => Prisma.sql`${id}::uuid`));
+      const rows = await tx.$queryRaw<Array<{ id: string; assignedTo: string | null }>>`
+        SELECT pc.id, pc."assignedTo" FROM "DocCasePolicyComponent" pc
+        JOIN "DocCasePolicyAssignment" pa ON pa.id = pc."policyAssignmentId" AND pa."deletedAt" IS NULL
+        WHERE pc.id IN (${ids}) AND pc."caseId" = ${caseId}::uuid AND pc."tenantId" = ${ctx.tenantId}::uuid AND pc."deletedAt" IS NULL
+        ORDER BY pc.id FOR UPDATE OF pc`;
+
+      const plan = planBulkAssign(selectionIds, rows, caseAssignBlock(docCase.status, docCase.processHandoffState), assigneeUserId);
+      if (plan.rejected.length) throw new BulkAssignRejectedError(plan.rejected);
+      await this.requireComponentAssignee(tx, ctx, assigneeUserId);
+
+      const changed = plan.changed.length;
+      if (changed > 0) {
+        await tx.docCasePolicyComponent.updateMany({
+          where: { id: { in: plan.changed.map(r => r.id) }, tenantId: ctx.tenantId },
+          data: { assignedTo: assigneeUserId, assignedAt: new Date(), assignedBy: ctx.userId },
+        });
+        await tx.docCaseEvent.createMany({
+          data: plan.changed.map(r => ({
+            tenantId: ctx.tenantId, caseId, eventType: DocEventType.PROCESS_COMPONENT_ASSIGNED, actorUserId: ctx.userId,
+            payload: { selectionId: r.id, assignedTo: assigneeUserId, previous: r.assignedTo } as Prisma.InputJsonValue,
+          })),
+        });
+        await this.audit.appendInTx(tx, {
+          tenantId: ctx.tenantId, actorUserId: ctx.userId,
+          eventType: 'PROCESS_COMPONENTS_BULK_ASSIGNED', entityType: 'DocCase', entityId: caseId,
+          operation: 'UPDATE',
+          payload: {
+            caseNumber: docCase.caseNumber, assignedTo: assigneeUserId,
+            components: plan.changed.map(r => ({ selectionId: r.id, previous: r.assignedTo })),
+          },
+        });
+      }
+      return { caseNumber: docCase.caseNumber, changed, unchanged: plan.unchanged.length };
+    });
+
+    // Post-commit, best-effort: one summary for the whole operation (never for the actor).
+    if (out.changed > 0 && assigneeUserId !== ctx.userId) {
+      try {
+        await this.notifications.createMany([{
+          tenantId: ctx.tenantId,
+          recipientUserId: assigneeUserId,
+          type: NotificationType.PROCESS_COMPONENT_ASSIGNED,
+          title: `${out.changed} component${out.changed === 1 ? '' : 's'} assigned to you`,
+          message: out.caseNumber ?? 'Open the case to see them.',
+          actionUrl: `/process?caseId=${caseId}`,
+        }]);
+      } catch { /* notifications are best-effort */ }
+    }
+    return { caseId, assignedTo: assigneeUserId, changed: out.changed, unchanged: out.unchanged };
+  }
+
+  /** Same rule as the picker (GET /process/assignees?pool=component). */
+  private async requireComponentAssignee(tx: Prisma.TransactionClient, ctx: TenantContext, userId: string) {
+    const eligible = await tx.user.findFirst({
+      where: { id: userId, ...componentAssigneeWhere(ctx.tenantId) },
+      select: { id: true },
+    });
+    if (!eligible) throw new ValidationError('Assignee is not eligible for Process components.');
+  }
+
   /** Tenant-scoped, non-deleted selection (+ names for notifications); 404 otherwise. */
   private async findSelection(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string) {
     const sel = await tx.docCasePolicyComponent.findFirst({
@@ -147,11 +216,8 @@ export class ProcessComponentService {
     return sel;
   }
 
-  /**
-   * Lock the case row, then require the Window (TRANSFERRED_TO_PROCESS + ACCEPTED).
-   * The lock serializes against the case COMPLETE write so a Frozen case can't be mutated.
-   */
-  private async lockCaseInWindow(tx: Prisma.TransactionClient, ctx: TenantContext, caseId: string) {
+  /** Lock the case row, which serializes against the case COMPLETE write. 404 when absent/foreign. */
+  private async lockCase(tx: Prisma.TransactionClient, ctx: TenantContext, caseId: string) {
     const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "DocCase" WHERE id = ${caseId}::uuid AND "tenantId" = ${ctx.tenantId}::uuid AND "deletedAt" IS NULL FOR UPDATE`;
     if (locked.length === 0) throw new ResourceNotFoundError();
     const docCase = await tx.docCase.findFirst({
@@ -159,7 +225,13 @@ export class ProcessComponentService {
       select: { id: true, caseNumber: true, status: true, processHandoffState: true },
     });
     if (!docCase) throw new ResourceNotFoundError();
-    if (docCase.status !== DocCaseStatus.TRANSFERRED_TO_PROCESS || docCase.processHandoffState !== ProcessHandoffState.ACCEPTED) {
+    return docCase;
+  }
+
+  /** Lock the case row, then require the Window (TRANSFERRED_TO_PROCESS + ACCEPTED). */
+  private async lockCaseInWindow(tx: Prisma.TransactionClient, ctx: TenantContext, caseId: string) {
+    const docCase = await this.lockCase(tx, ctx, caseId);
+    if (caseAssignBlock(docCase.status, docCase.processHandoffState)) {
       throw new BusinessRuleViolationError('Components can only be changed while the case is being processed.');
     }
     return docCase;

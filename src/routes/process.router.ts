@@ -10,6 +10,7 @@ import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { ValidationError } from '../types/exceptions';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_BULK_COMPONENTS = 200;
 
 /** True iff the caller may see the full Process queue (else restricted to self). */
 function canViewAll(req: Request): boolean {
@@ -107,6 +108,22 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const { assigneeUserId } = req.body as { assigneeUserId?: string };
         if (!assigneeUserId || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
         res.json({ success: true, data: await components.assign({ tenantId, userId }, req.params.selectionId, assigneeUserId) });
+      } catch (err) { next(err); }
+    });
+
+  /** POST /api/v1/process/cases/:caseId/components/bulk-assign — many components of one case, one user, all or nothing. */
+  router.post('/cases/:caseId/components/bulk-assign', authMiddleware, permissionMiddleware('process:assign'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        if (!UUID_RE.test(req.params.caseId)) throw new ValidationError('Invalid case id.');
+        const { selectionIds, assigneeUserId } = (req.body ?? {}) as { selectionIds?: unknown; assigneeUserId?: unknown };
+        if (!Array.isArray(selectionIds) || selectionIds.length === 0) throw new ValidationError('Select at least one component.');
+        if (selectionIds.length > MAX_BULK_COMPONENTS) throw new ValidationError(`Select at most ${MAX_BULK_COMPONENTS} components.`);
+        if (!selectionIds.every((id): id is string => typeof id === 'string' && UUID_RE.test(id))) throw new ValidationError('Invalid component id.');
+        if (typeof assigneeUserId !== 'string' || !UUID_RE.test(assigneeUserId)) throw new ValidationError('assigneeUserId must be a valid uuid.');
+        res.json({ success: true, data: await components.bulkAssign({ tenantId, userId }, req.params.caseId,
+          selectionIds.map(id => id.toLowerCase()), assigneeUserId.toLowerCase()) }); // Postgres returns uuids lowercase
       } catch (err) { next(err); }
     });
 
