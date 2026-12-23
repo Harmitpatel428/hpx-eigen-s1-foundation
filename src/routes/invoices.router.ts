@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { InvoiceService } from '../services/invoice.service';
 import { ValidationError } from '../types/exceptions';
 import { parentLeadScope } from '../utils/lead-scope.helper';
+import { parseUuid } from '../domain/billing';
 
 export function createInvoicesRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -21,7 +22,7 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
       }
       const { userId, tenantId } = user;
       const status = req.query.status as InvoiceStatus | undefined;
-      const opportunityId = req.query.opportunityId as string | undefined;
+      const opportunityId = req.query.opportunityId ? parseUuid(req.query.opportunityId, 'opportunityId') : undefined;
 
       if (status && !Object.values(InvoiceStatus).includes(status)) {
         throw new ValidationError(`status must be one of: ${Object.values(InvoiceStatus).join(', ')}`);
@@ -60,48 +61,9 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
         return;
       }
       const { userId, tenantId } = user;
-      const {
-        opportunityId, invoiceNumber, invoiceDate, amount, taxPercentage, discount, otherCharges,
-        paymentTerms, internalNotes, invoiceNotes, termsConditions, attachments, status, dueDate
-      } = req.body;
-
-      if (!opportunityId || amount === undefined) {
-        throw new ValidationError('opportunityId and amount are required.');
-      }
-
-      const isUUID = (str: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
-      if (!isUUID(opportunityId)) {
-        throw new ValidationError('opportunityId must be a valid UUID.');
-      }
-
-      const numericAmount = typeof amount === 'string' ? parseFloat(amount.replace(/,/g, '')) : amount;
-      if (isNaN(numericAmount)) {
-        throw new ValidationError('Amount must be a valid number.');
-      }
-      
-      const parsedDueDate = dueDate ? new Date(dueDate) : undefined;
-      if (parsedDueDate && isNaN(parsedDueDate.getTime())) {
-        throw new ValidationError('Invalid dueDate format.');
-      }
-
       const invoice = await invoiceService.createInvoice(
         { tenantId, userId },
-        {
-          opportunityId,
-          invoiceNumber,
-          invoiceDate: invoiceDate ? new Date(invoiceDate) : undefined,
-          amount: numericAmount,
-          taxPercentage,
-          discount,
-          otherCharges,
-          paymentTerms,
-          internalNotes,
-          invoiceNotes,
-          termsConditions,
-          attachments,
-          status,
-          dueDate: parsedDueDate
-        },
+        req.body ?? {},
         await parentLeadScope(user, prisma)
       );
 
@@ -116,33 +78,10 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
     try {
       const user = (req as AuthenticatedRequest).user;
       const { userId, tenantId } = user;
-      const {
-        invoiceNumber, invoiceDate, amount, taxPercentage, discount, otherCharges,
-        paymentTerms, internalNotes, invoiceNotes, termsConditions, attachments, status, dueDate
-      } = req.body;
-
-      if (status && !Object.values(InvoiceStatus).includes(status)) {
-        throw new ValidationError(`status must be one of: ${Object.values(InvoiceStatus).join(', ')}`);
-      }
-
       const invoice = await invoiceService.updateInvoice(
         { tenantId, userId },
         req.params.id,
-        {
-          invoiceNumber,
-          invoiceDate: invoiceDate ? new Date(invoiceDate) : undefined,
-          amount,
-          taxPercentage,
-          discount,
-          otherCharges,
-          paymentTerms,
-          internalNotes,
-          invoiceNotes,
-          termsConditions,
-          attachments,
-          status,
-          dueDate: dueDate ? new Date(dueDate) : undefined
-        },
+        req.body ?? {},
         await parentLeadScope(user, prisma)
       );
 

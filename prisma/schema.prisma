@@ -929,6 +929,8 @@ model Invoice {
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
   deletedAt       DateTime?
+  billingName     String?
+  idempotencyKey  String?
 
   opportunity Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
   payments    Payment[]
@@ -937,6 +939,7 @@ model Invoice {
   @@index([tenantId, opportunityId])
   @@index([tenantId, status])
   @@index([deletedAt])
+  @@unique([tenantId, idempotencyKey])
 }
 
 // ─── Payment ──────────────────────────────────────────────────────
@@ -957,12 +960,14 @@ model Payment {
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
   deletedAt       DateTime?
+  idempotencyKey  String?
 
   invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
 
   @@index([tenantId])
   @@index([tenantId, invoiceId])
   @@index([deletedAt])
+  @@unique([tenantId, idempotencyKey])
 }
 
 model VerificationToken {

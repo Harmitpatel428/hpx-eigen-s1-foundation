@@ -1,0 +1,42 @@
+-- Billing check: lists invoices and payments whose money does not add up. It changes nothing
+-- (SELECT only); each proposed correction is for a person to decide.
+-- Run:  psql "$DATABASE_URL" -f scripts/billing-check.sql
+-- No rows means no problem found.
+WITH money AS (
+  SELECT i.*,
+    COALESCE((SELECT SUM(p.amount) FROM "Payment" p
+      WHERE p."invoiceId" = i.id AND p."deletedAt" IS NULL AND p.status = 'RECEIVED'), 0) AS received
+  FROM "Invoice" i
+),
+problems AS (
+  SELECT id, 'Stored as PAID but money is still owed' AS problem,
+    'Record the missing payment if it was received; otherwise nothing: the app shows the balance as owed' AS correction
+  FROM money WHERE "deletedAt" IS NULL AND status = 'PAID' AND "totalAmount" > received
+  UNION ALL
+  SELECT id, 'Received more than the total', 'Refund the extra payment to the client'
+  FROM money WHERE "deletedAt" IS NULL AND received > "totalAmount"
+  UNION ALL
+  SELECT id, 'Cancelled but still holding money', 'Refund the payments'
+  FROM money WHERE "deletedAt" IS NULL AND status = 'CANCELLED' AND received > 0
+  UNION ALL
+  SELECT "invoiceId", 'Payment ' || id || ' has an amount of ' || amount, 'Remove that payment'
+  FROM "Payment" WHERE "deletedAt" IS NULL AND amount <= 0
+  UNION ALL
+  -- Deleted invoices are counted: they keep their numbers.
+  SELECT id, 'Invoice number used more than once',
+    'Give all but one of them a new number'
+  FROM (SELECT id, "invoiceNumber", count(*) OVER (PARTITION BY "tenantId", lower("invoiceNumber")) AS uses
+        FROM "Invoice") d
+  WHERE "invoiceNumber" IS NOT NULL AND uses > 1
+  UNION ALL
+  SELECT id, 'Total differs from amount - discount + tax + charges', 'Cancel and reissue the invoice'
+  FROM money WHERE "deletedAt" IS NULL AND "totalAmount" <>
+    amount - COALESCE(discount, 0) + COALESCE("taxAmount", 0) + COALESCE("otherCharges", 0)
+)
+SELECT t.name AS tenant, m.id AS invoice_id, m."invoiceNumber" AS invoice_number, m.status AS stored_status,
+  m."totalAmount" AS total, m.received, m."totalAmount" - m.received AS balance,
+  p.problem, p.correction AS proposed_correction
+FROM problems p
+JOIN money m ON m.id = p.id
+JOIN "Tenant" t ON t.id = m."tenantId"
+ORDER BY t.name, m."invoiceNumber", p.problem;

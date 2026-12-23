@@ -1,39 +1,69 @@
-import { PrismaClient, Payment, PaymentMethod, Prisma, PaymentStatus, InvoiceStatus } from '@prisma/client';
+import { PrismaClient, PaymentMethod, Prisma, PaymentStatus, InvoiceStatus } from '@prisma/client';
 import { AuditService } from './audit.service';
-import { ResourceNotFoundError } from '../types/exceptions';
-import { UserContext } from './invoice.service';
-import { ValidationError } from '../types/exceptions';
+import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
+import { BILLING_TX, lockInvoice, UserContext } from './invoice.service';
 import { orNotFound } from '../utils/atomic-scope';
+import {
+  formatInr, isFutureDay, parseDay, parseMoney, parseText, parseUuid, settle, today, utcDay,
+} from '../domain/billing';
 
 /** Payment → invoice → opportunity filter; `leadScope` from parentLeadScope ({} = Organization Admin, unchanged). */
 const viaInvoice = (leadScope: Prisma.OpportunityWhereInput) =>
   ({ invoice: { is: { opportunity: { is: leadScope } } } });
 
-export interface CreatePaymentInput {
-  invoiceId: string;
-  amount: number | string;
-  method?: PaymentMethod;
-  referenceNumber?: string;
-  bankName?: string;
-  chequeNumber?: string;
-  status?: PaymentStatus;
-  receivedBy?: string;
-  notes?: string;
-  attachmentUrl?: string;
-  paidAt?: Date;
+const INCLUDE = {
+  invoice: { select: { id: true, invoiceNumber: true, billingName: true } },
+} satisfies Prisma.PaymentInclude;
+
+/** Request body: nothing in it is trusted until parsed. */
+export type PaymentInput = Record<string, unknown>;
+
+/** Statuses that claim part of the balance. */
+const CLAIMING: PaymentStatus[] = ['PENDING', 'RECEIVED'];
+
+const NEXT_STATUS: Partial<Record<PaymentStatus, PaymentStatus[]>> = {
+  PENDING: ['RECEIVED', 'FAILED', 'CANCELLED'],
+  RECEIVED: ['REFUNDED'],
+};
+
+function parseEnum<T extends string>(values: Record<string, T>, value: unknown, label: string): T | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (!Object.values(values).includes(value as T)) {
+    throw new ValidationError(`${label} must be one of: ${Object.values(values).join(', ')}`);
+  }
+  return value as T;
 }
 
-export interface UpdatePaymentInput {
-  amount?: number | string;
-  method?: PaymentMethod;
-  referenceNumber?: string;
-  bankName?: string;
-  chequeNumber?: string;
-  status?: PaymentStatus;
-  receivedBy?: string;
-  notes?: string;
-  attachmentUrl?: string;
-  paidAt?: Date;
+function parsePaidAt(value: unknown): Date | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const paidAt = parseDay(value, 'Payment date');
+  if (isFutureDay(paidAt)) throw new ValidationError('Payment date cannot be in the future.');
+  return paidAt;
+}
+
+/** Text fields: absent leaves the value alone, empty clears it. */
+function parseDetails(data: PaymentInput) {
+  const text = (key: string, label: string, max = 200) =>
+    data[key] === undefined ? undefined : parseText(data[key], label, max) ?? null;
+  return {
+    referenceNumber: text('referenceNumber', 'Reference number'),
+    bankName: text('bankName', 'Bank name'),
+    chequeNumber: text('chequeNumber', 'Cheque number'),
+    receivedBy: text('receivedBy', 'Received by'),
+    notes: text('notes', 'Notes', 5000),
+    attachmentUrl: text('attachmentUrl', 'Attachment'),
+  };
+}
+
+function assertWithinBalance(amount: Prisma.Decimal, balance: Prisma.Decimal) {
+  if (amount.gt(balance)) {
+    throw new ValidationError(`Amount cannot be more than the remaining balance of ${formatInr(balance)}.`);
+  }
+}
+
+/** A malformed id names nothing. */
+function paymentId(id: string): string {
+  try { return parseUuid(id, 'id'); } catch { throw new ResourceNotFoundError(); }
 }
 
 export class PaymentService {
@@ -45,136 +75,110 @@ export class PaymentService {
 
   async createPayment(
     ctx: UserContext,
-    data: CreatePaymentInput,
-    leadScope: Prisma.OpportunityWhereInput = {} // parentLeadScope: invoice's opportunity lead in the caller's view
-  ): Promise<Payment> {
+    data: PaymentInput,
+    leadScope: Prisma.OpportunityWhereInput = {}, // parentLeadScope: invoice's opportunity lead in the caller's view
+  ) {
     const { tenantId, userId } = ctx;
 
-    // Verify invoice belongs to tenant (and, for non-admins, its lead is in view) and get payments
-    const invoice = await this.prisma.invoice.findFirst({
-      where: { id: data.invoiceId, tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } },
-      include: { payments: { where: { deletedAt: { equals: null }, status: { not: PaymentStatus.CANCELLED } } } }
-    });
+    if (!data.invoiceId || data.amount === undefined) {
+      throw new ValidationError('invoiceId and amount are required.');
+    }
+    const invoiceId = parseUuid(data.invoiceId, 'invoiceId');
+    const amount = parseMoney(data.amount, 'Amount');
+    const method = parseEnum(PaymentMethod, data.method, 'method') ?? PaymentMethod.CASH;
+    const status = parseEnum(PaymentStatus, data.status, 'status') ?? PaymentStatus.PENDING;
+    const paidAt = parsePaidAt(data.paidAt) ?? today();
+    const details = parseDetails(data);
+    const idempotencyKey = parseText(data.idempotencyKey, 'Request key', 100);
 
-    if (!invoice) {
+    const inScope = { id: invoiceId, tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } };
+    // So a caller who cannot see the invoice never locks it; it is read again under the lock.
+    if (!await this.prisma.invoice.findFirst({ where: inScope, select: { id: true } })) {
       throw new ResourceNotFoundError();
     }
 
-    if (data.paidAt && data.paidAt > new Date()) {
-      throw new ValidationError('Payment date cannot be in the future.');
-    }
-
-    const currentTotalPaid = invoice.payments.reduce((acc, p) => acc + p.amount.toNumber(), 0);
-    const remainingBalance = invoice.totalAmount.toNumber() - currentTotalPaid;
-    const paymentAmount = Number(data.amount);
-
-    if (paymentAmount > remainingBalance + 0.01) { // 0.01 tolerance for floating point
-      throw new ValidationError(`Amount received cannot exceed the remaining balance of ${remainingBalance}`);
-    }
-
-    // Determine new invoice status
-    const newTotalPaid = currentTotalPaid + paymentAmount;
-    let newInvoiceStatus = invoice.status;
-    
-    if (newTotalPaid >= invoice.totalAmount.toNumber() - 0.01) {
-      newInvoiceStatus = InvoiceStatus.PAID;
-    } else if (newTotalPaid > 0) {
-      newInvoiceStatus = InvoiceStatus.PARTIALLY_PAID;
-    }
-
-    const payment = await this.prisma.$transaction(async (tx) => {
-      const p = await tx.payment.create({
-        data: {
-          tenantId,
-          invoiceId: data.invoiceId,
-          amount: data.amount,
-          method: data.method || PaymentMethod.CASH,
-          referenceNumber: data.referenceNumber,
-          bankName: data.bankName,
-          chequeNumber: data.chequeNumber,
-          status: data.status || PaymentStatus.PENDING,
-          receivedBy: data.receivedBy,
-          notes: data.notes,
-          attachmentUrl: data.attachmentUrl,
-          paidAt: data.paidAt || new Date()
-        }
+    return this.prisma.$transaction(async (tx) => {
+      await lockInvoice(tx, tenantId, invoiceId);
+      const invoice = await tx.invoice.findFirst({
+        where: inScope,
+        include: { payments: { where: { deletedAt: { equals: null } } } },
       });
+      if (!invoice) throw new ResourceNotFoundError();
 
-      if (invoice.status !== newInvoiceStatus) {
-        await orNotFound(tx.invoice.update({
-          where: { id: invoice.id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
-          data: { status: newInvoiceStatus }
-        }));
+      if (idempotencyKey) {
+        // Raw SQL so a deleted payment still holds its key.
+        const [same] = await tx.$queryRaw<Array<{ id: string; invoiceId: string; amount: string; deletedAt: Date | null }>>`
+          SELECT id, "invoiceId", amount::text AS amount, "deletedAt" FROM "Payment"
+          WHERE "tenantId" = ${tenantId}::uuid AND "idempotencyKey" = ${idempotencyKey}`;
+        if (same) {
+          if (same.invoiceId !== invoiceId || !amount.equals(same.amount) || same.deletedAt) {
+            throw new DuplicateResourceError('This request was already used for a different payment.');
+          }
+          return (await tx.payment.findFirst({ where: { id: same.id, tenantId }, include: INCLUDE }))!;
+        }
       }
 
-      return p;
-    });
+      const reference = details.referenceNumber?.toLowerCase();
+      if (reference && invoice.payments.some(p =>
+        CLAIMING.includes(p.status) && p.referenceNumber?.trim().toLowerCase() === reference)) {
+        throw new DuplicateResourceError('A payment with this reference number is already recorded on this invoice.');
+      }
 
-    await this.auditService.log({
-      tenantId,
-      eventType: 'PAYMENT_CREATED',
-      entityType: 'PAYMENT',
-      entityId: payment.id,
-      actorUserId: userId,
-      operation: 'CREATE',
-      payload: { amount: data.amount, method: payment.method }
-    });
+      const current = settle(invoice);
+      if (current.status === InvoiceStatus.CANCELLED) throw new ValidationError('This invoice is cancelled.');
+      if (current.status === InvoiceStatus.DRAFT) throw new ValidationError('Mark the invoice as sent first.');
+      if (!CLAIMING.includes(status) && status !== PaymentStatus.FAILED) {
+        throw new ValidationError('A new payment can only be pending, received or failed.');
+      }
+      if (CLAIMING.includes(status)) assertWithinBalance(amount, current.balance);
 
-    return payment;
+      const payment = await tx.payment.create({
+        data: { tenantId, invoiceId, amount, method, status, paidAt, ...details, idempotencyKey },
+        include: INCLUDE,
+      });
+
+      await this.auditService.appendInTx(tx, {
+        tenantId,
+        eventType: 'PAYMENT_CREATED',
+        entityType: 'PAYMENT',
+        entityId: payment.id,
+        actorUserId: userId,
+        operation: 'CREATE',
+        payload: { invoiceId, amount, method, status },
+      });
+
+      return payment;
+    }, BILLING_TX).catch((err) => {
+      // The same key sent for two invoices at once: each holds its own row lock, the index decides.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new DuplicateResourceError('This request was already used for a different payment.');
+      }
+      throw err;
+    });
   }
 
   async listPayments(
     ctx: UserContext,
     filters?: { invoiceId?: string; method?: PaymentMethod },
-    leadScope: Prisma.OpportunityWhereInput = {}
-  ): Promise<Payment[]> {
-    const { tenantId } = ctx;
-
-    const where: Prisma.PaymentWhereInput = {
-      tenantId,
-      deletedAt: { equals: null },
-      ...viaInvoice(leadScope)
-    };
-
-    if (filters?.invoiceId) where.invoiceId = filters.invoiceId;
-    if (filters?.method) where.method = filters.method;
-
+    leadScope: Prisma.OpportunityWhereInput = {},
+  ) {
     return this.prisma.payment.findMany({
-      where,
-      orderBy: { createdAt: 'desc' }
+      where: {
+        tenantId: ctx.tenantId,
+        deletedAt: { equals: null },
+        ...viaInvoice(leadScope),
+        invoiceId: filters?.invoiceId,
+        method: filters?.method,
+      },
+      orderBy: { createdAt: 'desc' },
+      include: INCLUDE,
     });
   }
 
-  async updatePayment(
-    ctx: UserContext,
-    id: string,
-    data: UpdatePaymentInput,
-    leadScope: Prisma.OpportunityWhereInput = {}
-  ): Promise<Payment> {
-    const { tenantId } = ctx;
-
-    const updated = await orNotFound(this.prisma.payment.update({
-      where: { id, tenantId, deletedAt: null, ...viaInvoice(leadScope) },
-      data: {
-        amount: data.amount !== undefined ? data.amount : undefined,
-        method: data.method !== undefined ? data.method : undefined,
-        referenceNumber: data.referenceNumber !== undefined ? data.referenceNumber : undefined,
-        bankName: data.bankName !== undefined ? data.bankName : undefined,
-        chequeNumber: data.chequeNumber !== undefined ? data.chequeNumber : undefined,
-        status: data.status !== undefined ? data.status : undefined,
-        receivedBy: data.receivedBy !== undefined ? data.receivedBy : undefined,
-        notes: data.notes !== undefined ? data.notes : undefined,
-        attachmentUrl: data.attachmentUrl !== undefined ? data.attachmentUrl : undefined,
-        paidAt: data.paidAt !== undefined ? data.paidAt : undefined
-      }
-    }));
-
-    return updated;
-  }
-
-  async getPaymentById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<Payment> {
+  async getPaymentById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}) {
     const payment = await this.prisma.payment.findFirst({
-      where: { id, tenantId: ctx.tenantId, deletedAt: { equals: null }, ...viaInvoice(leadScope) }
+      where: { id: paymentId(id), tenantId: ctx.tenantId, deletedAt: { equals: null }, ...viaInvoice(leadScope) },
+      include: INCLUDE,
     });
 
     if (!payment) {
@@ -183,22 +187,111 @@ export class PaymentService {
     return payment;
   }
 
-  async deletePayment(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<void> {
+  /** Lock the payment's invoice row, then read the payment again. */
+  private async lockPayment(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    id: string,
+    invoiceId: string,
+    leadScope: Prisma.OpportunityWhereInput,
+  ) {
+    await lockInvoice(tx, tenantId, invoiceId);
+    const payment = await tx.payment.findFirst({
+      where: { id, tenantId, deletedAt: { equals: null }, ...viaInvoice(leadScope) },
+    });
+    if (!payment) throw new ResourceNotFoundError();
+    return payment;
+  }
+
+  async updatePayment(
+    ctx: UserContext,
+    rawId: string,
+    data: PaymentInput,
+    leadScope: Prisma.OpportunityWhereInput = {},
+  ) {
     const { tenantId, userId } = ctx;
 
-    await orNotFound(this.prisma.payment.update({
-      where: { id, tenantId, deletedAt: null, ...viaInvoice(leadScope) },
-      data: { deletedAt: new Date() }
-    }));
+    const amount = data.amount === undefined ? undefined : parseMoney(data.amount, 'Amount');
+    const method = parseEnum(PaymentMethod, data.method, 'method');
+    const requested = parseEnum(PaymentStatus, data.status, 'status');
+    const paidAt = parsePaidAt(data.paidAt);
+    const details = parseDetails(data);
 
-    await this.auditService.log({
-      tenantId,
-      eventType: 'PAYMENT_DELETED',
-      entityType: 'PAYMENT',
-      entityId: id,
-      actorUserId: userId,
-      operation: 'DELETE',
-      payload: {}
-    });
+    const { id, invoiceId } = await this.getPaymentById(ctx, rawId, leadScope);
+
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await this.lockPayment(tx, tenantId, id, invoiceId, leadScope);
+
+      const status = requested ?? existing.status;
+      const statusChanged = status !== existing.status;
+      if (statusChanged && !NEXT_STATUS[existing.status]?.includes(status)) {
+        throw new ValidationError(`A payment that is ${existing.status} cannot be changed to ${status}.`);
+      }
+
+      const amountChanged = !!amount && !amount.equals(existing.amount);
+      const methodChanged = !!method && method !== existing.method;
+      const dateChanged = !!paidAt && (!existing.paidAt || utcDay(paidAt) !== utcDay(existing.paidAt));
+      if ((amountChanged || methodChanged || dateChanged)
+        && !(CLAIMING.includes(existing.status) && CLAIMING.includes(status))) {
+        throw new ValidationError('The amount, method and date can only be changed on a pending or received payment.');
+      }
+
+      if (CLAIMING.includes(status) && (amountChanged || statusChanged)) {
+        const invoice = await tx.invoice.findFirst({
+          where: { id: invoiceId, tenantId, deletedAt: { equals: null } },
+          include: { payments: { where: { deletedAt: { equals: null }, id: { not: id } } } },
+        });
+        if (!invoice) throw new ResourceNotFoundError();
+        if (invoice.status === InvoiceStatus.CANCELLED) throw new ValidationError('This invoice is cancelled.');
+        assertWithinBalance(amount ?? existing.amount, settle(invoice).balance);
+      }
+
+      const updated = await orNotFound(tx.payment.update({
+        where: { id, tenantId, deletedAt: null, ...viaInvoice(leadScope) },
+        data: { amount, method, status: requested, paidAt, ...details },
+        include: INCLUDE,
+      }));
+
+      const snapshot = (p: typeof existing) =>
+        ({ amount: p.amount, status: p.status, method: p.method, paidAt: p.paidAt });
+      await this.auditService.appendInTx(tx, {
+        tenantId,
+        eventType: 'PAYMENT_UPDATED',
+        entityType: 'PAYMENT',
+        entityId: id,
+        actorUserId: userId,
+        operation: 'UPDATE',
+        payload: { previous: snapshot(existing), new: snapshot(updated) },
+      });
+
+      return updated;
+    }, BILLING_TX);
+  }
+
+  async deletePayment(ctx: UserContext, rawId: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<void> {
+    const { tenantId, userId } = ctx;
+    const { id, invoiceId } = await this.getPaymentById(ctx, rawId, leadScope);
+
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await this.lockPayment(tx, tenantId, id, invoiceId, leadScope);
+      if (existing.status === PaymentStatus.REFUNDED) {
+        throw new ValidationError('A refunded payment is part of the money record and cannot be deleted.');
+      }
+
+      await orNotFound(tx.payment.update({
+        where: { id, tenantId, deletedAt: null, ...viaInvoice(leadScope) },
+        data: { deletedAt: new Date() },
+      }));
+
+      await this.auditService.appendInTx(tx, {
+        tenantId,
+        eventType: 'PAYMENT_DELETED',
+        entityType: 'PAYMENT',
+        entityId: id,
+        actorUserId: userId,
+        operation: 'DELETE',
+        payload: { invoiceId, amount: existing.amount, status: existing.status },
+      });
+    }, BILLING_TX);
   }
 }

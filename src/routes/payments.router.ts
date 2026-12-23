@@ -1,9 +1,10 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, PaymentMethod, PaymentStatus } from '@prisma/client';
+import { PrismaClient, PaymentMethod } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { PaymentService } from '../services/payment.service';
 import { ValidationError } from '../types/exceptions';
 import { parentLeadScope } from '../utils/lead-scope.helper';
+import { parseUuid } from '../domain/billing';
 
 export function createPaymentsRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -21,7 +22,7 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
       }
       const { userId, tenantId } = user;
       const method = req.query.method as PaymentMethod | undefined;
-      const invoiceId = req.query.invoiceId as string | undefined;
+      const invoiceId = req.query.invoiceId ? parseUuid(req.query.invoiceId, 'invoiceId') : undefined;
 
       if (method && !Object.values(PaymentMethod).includes(method)) {
         throw new ValidationError(`method must be one of: ${Object.values(PaymentMethod).join(', ')}`);
@@ -60,45 +61,9 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
         return;
       }
       const { userId, tenantId } = user;
-      const {
-        invoiceId, amount, method, referenceNumber, bankName,
-        chequeNumber, status, receivedBy, notes, attachmentUrl, paidAt
-      } = req.body;
-
-      if (!invoiceId || amount === undefined) {
-        throw new ValidationError('invoiceId and amount are required.');
-      }
-
-      const isUUID = (str: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
-      if (!isUUID(invoiceId)) {
-        throw new ValidationError('invoiceId must be a valid UUID.');
-      }
-
-      const numericAmount = typeof amount === 'string' ? parseFloat(amount.replace(/,/g, '')) : amount;
-      if (isNaN(numericAmount)) {
-        throw new ValidationError('Amount must be a valid number.');
-      }
-      
-      const parsedPaidAt = paidAt ? new Date(paidAt) : undefined;
-      if (parsedPaidAt && isNaN(parsedPaidAt.getTime())) {
-        throw new ValidationError('Invalid paidAt format.');
-      }
-
       const payment = await paymentService.createPayment(
         { tenantId, userId },
-        {
-          invoiceId,
-          amount: numericAmount,
-          method,
-          referenceNumber,
-          bankName,
-          chequeNumber,
-          status,
-          receivedBy,
-          notes,
-          attachmentUrl,
-          paidAt: parsedPaidAt
-        },
+        req.body ?? {},
         await parentLeadScope(user, prisma)
       );
 
@@ -113,33 +78,10 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
     try {
       const user = (req as AuthenticatedRequest).user;
       const { userId, tenantId } = user;
-      const {
-        amount, method, referenceNumber, bankName, chequeNumber,
-        status, receivedBy, notes, attachmentUrl, paidAt
-      } = req.body;
-
-      if (method && !Object.values(PaymentMethod).includes(method)) {
-        throw new ValidationError(`method must be one of: ${Object.values(PaymentMethod).join(', ')}`);
-      }
-      if (status && !Object.values(PaymentStatus).includes(status)) {
-        throw new ValidationError(`status must be one of: ${Object.values(PaymentStatus).join(', ')}`);
-      }
-
       const payment = await paymentService.updatePayment(
         { tenantId, userId },
         req.params.id,
-        {
-          amount,
-          method,
-          referenceNumber,
-          bankName,
-          chequeNumber,
-          status,
-          receivedBy,
-          notes,
-          attachmentUrl,
-          paidAt: paidAt ? new Date(paidAt) : undefined
-        },
+        req.body ?? {},
         await parentLeadScope(user, prisma)
       );
 

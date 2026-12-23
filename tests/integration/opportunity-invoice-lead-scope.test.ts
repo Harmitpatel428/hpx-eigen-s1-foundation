@@ -238,6 +238,7 @@ describe('I-2 invoices — non-admin (invoice:* at ORGANIZATION)', () => {
     expect((await call('GET', `/invoices/${W.iA.id}`, W.exA.token)).status).toBe(200);
     expect((await call('PATCH', `/invoices/${W.iA.id}`, W.exA.token, { invoiceNotes: 'mine' })).status).toBe(200);
     expect((await call('POST', '/invoices', W.exA.token, { opportunityId: W.oA.id, amount: 5 })).status).toBe(201);
+    expect((await call('PATCH', `/invoices/${W.iA.id}`, W.exA.token, { status: 'SENT' })).status).toBe(200);
     expect((await call('POST', '/payments', W.exA.token, { invoiceId: W.iA.id, amount: 10 })).status).toBe(201);
   });
 
@@ -246,6 +247,7 @@ describe('I-2 invoices — non-admin (invoice:* at ORGANIZATION)', () => {
     expect(ids(r)).toEqual(expect.arrayContaining([W.iA.id, W.iB.id]));
     expect((await call('GET', `/invoices/${W.iB.id}`, W.admin.token)).status).toBe(200);
     expect((await call('PATCH', `/invoices/${W.iB.id}`, W.admin.token, { internalNotes: 'admin' })).status).toBe(200);
+    expect((await call('PATCH', `/invoices/${W.iB.id}`, W.admin.token, { status: 'SENT' })).status).toBe(200);
     expect((await call('POST', '/payments', W.admin.token, { invoiceId: W.iB.id, amount: 10 })).status).toBe(201);
   });
 });

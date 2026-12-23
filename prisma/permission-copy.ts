@@ -118,14 +118,14 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'A deal is won and the owner raises the first invoice with tax and discount.',
   },
   'invoice:edit': {
-    when_on: 'Can change the details or status of an existing invoice.',
+    when_on: 'Can change draft invoices, mark them sent or cancelled, and move the due date of sent ones.',
     when_off: 'Invoices are read-only for them.',
-    example: 'A client asks for a corrected billing date, so the invoice is updated.',
+    example: 'A client asks for more time to pay, so the due date on their invoice is moved.',
   },
   'invoice:delete': {
-    when_on: 'Can remove invoices.',
+    when_on: 'Can remove draft invoices.',
     when_off: 'They cannot remove any invoice.',
-    example: 'An invoice raised twice for the same deal is removed.',
+    example: 'A draft raised twice for the same deal is removed.',
   },
 
   // ── Payments ────────────────────────────────────────────────────────────

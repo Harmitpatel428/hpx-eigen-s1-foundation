@@ -1,44 +1,145 @@
-import { PrismaClient, Invoice, InvoiceStatus, Prisma } from '@prisma/client';
+import { PrismaClient, InvoiceStatus, Prisma } from '@prisma/client';
 import { AuditService } from './audit.service';
-import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
+import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { orNotFound } from '../utils/atomic-scope';
+import {
+  parseBillingName, parseDay, parseMoney, parsePercent, parseText, parseUuid,
+  settle, today, totals, usableName, utcDay,
+} from '../domain/billing';
 
 export interface UserContext {
   tenantId: string;
   userId: string;
 }
 
-export interface CreateInvoiceInput {
-  opportunityId: string;
-  invoiceNumber?: string;
-  invoiceDate?: Date;
-  amount: number | string;
-  taxPercentage?: number | string;
-  discount?: number | string;
-  otherCharges?: number | string;
-  paymentTerms?: string;
-  internalNotes?: string;
-  invoiceNotes?: string;
-  termsConditions?: string;
-  attachments?: string[];
-  status?: InvoiceStatus;
-  dueDate?: Date;
+/** Request body: nothing in it is trusted until parsed. */
+export type InvoiceInput = Record<string, unknown>;
+
+export const BILLING_TX = { maxWait: 5000, timeout: 15000 };
+
+/** Lock order everywhere: tenant billing lock, then invoice row, then the audit lock (appendInTx). */
+const lockBilling = (tx: Prisma.TransactionClient, tenantId: string) =>
+  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId}), 7002)`;
+
+export const lockInvoice = (tx: Prisma.TransactionClient, tenantId: string, id: string) =>
+  tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${id}::uuid AND "tenantId" = ${tenantId}::uuid FOR UPDATE`;
+
+const INCLUDE = {
+  opportunity: { include: { lead: true, contact: true } },
+  payments: { where: { deletedAt: { equals: null } } },
+} satisfies Prisma.InvoiceInclude;
+
+type InvoiceRow = Prisma.InvoiceGetPayload<{ include: typeof INCLUDE }>;
+
+/** The invoice plus its worked-out status and money. */
+function withMoney(invoice: InvoiceRow) {
+  const money = settle(invoice);
+  return {
+    ...invoice,
+    status: money.status,
+    paidAmount: money.paidAmount.toFixed(2),
+    refundedAmount: money.refundedAmount.toFixed(2),
+    balance: money.balance.toFixed(2),
+    billingName: invoice.billingName ?? usableName(invoice.opportunity.lead.company) ?? null,
+  };
 }
 
-export interface UpdateInvoiceInput {
-  invoiceNumber?: string;
-  invoiceDate?: Date;
-  amount?: number | string;
-  taxPercentage?: number | string;
-  discount?: number | string;
-  otherCharges?: number | string;
-  paymentTerms?: string;
-  internalNotes?: string;
-  invoiceNotes?: string;
-  termsConditions?: string;
-  attachments?: string[];
-  status?: InvoiceStatus;
-  dueDate?: Date;
+/** Create and update answer with the invoice itself, without its relations. */
+function bare(invoice: InvoiceRow) {
+  const { opportunity: _opportunity, payments: _payments, ...row } = withMoney(invoice);
+  return row;
+}
+
+async function loadInvoice(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  id: string,
+  leadScope: Prisma.OpportunityWhereInput,
+): Promise<InvoiceRow> {
+  const invoice = await tx.invoice.findFirst({
+    where: { id, tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } },
+    include: INCLUDE,
+  });
+  if (!invoice) throw new ResourceNotFoundError();
+  return invoice;
+}
+
+/** A malformed id names nothing. */
+function invoiceId(id: string): string {
+  try { return parseUuid(id, 'id'); } catch { throw new ResourceNotFoundError(); }
+}
+
+const clientName = ({ lead, contact }: InvoiceRow['opportunity']) =>
+  usableName(lead.company) ?? (contact && !contact.deletedAt ? usableName(contact.company) : undefined);
+
+const NO_BILLING_NAME = 'Enter the billing name for this invoice. The client has no company name.';
+
+const blank = (value: unknown) => value === undefined || value === null || value === '';
+const orZero = (value: unknown) => (blank(value) ? 0 : value);
+
+function parseStatus(value: unknown): InvoiceStatus | undefined {
+  if (blank(value)) return undefined;
+  if (!Object.values(InvoiceStatus).includes(value as InvoiceStatus)) {
+    throw new ValidationError(`status must be one of: ${Object.values(InvoiceStatus).join(', ')}`);
+  }
+  return value as InvoiceStatus;
+}
+
+function parseAttachments(value: unknown): string[] {
+  if (value === null) return [];
+  if (!Array.isArray(value)) throw new ValidationError('Attachments must be a list.');
+  return value.map(a => parseText(a, 'Attachment', 200)).filter((a): a is string => a !== undefined);
+}
+
+/** Text fields: absent leaves the value alone, empty clears it. */
+function parseNotes(data: InvoiceInput) {
+  const text = (key: string, label: string, max: number) =>
+    data[key] === undefined ? undefined : parseText(data[key], label, max) ?? null;
+  return {
+    paymentTerms: text('paymentTerms', 'Payment terms', 200),
+    internalNotes: text('internalNotes', 'Internal notes', 5000),
+    invoiceNotes: text('invoiceNotes', 'Invoice notes', 5000),
+    termsConditions: text('termsConditions', 'Terms and conditions', 5000),
+    attachments: data.attachments === undefined ? undefined : parseAttachments(data.attachments),
+  };
+}
+
+// Raw SQL: soft-deleted invoices keep their numbers, and the client extension would hide them.
+// ponytail: no unique index because existing data may already hold duplicates; add one once
+// scripts/billing-check.sql reports none.
+async function assertNumberFree(tx: Prisma.TransactionClient, tenantId: string, number: string, exceptId?: string) {
+  const rows = await tx.$queryRaw<unknown[]>`
+    SELECT 1 FROM "Invoice" WHERE "tenantId" = ${tenantId}::uuid AND lower("invoiceNumber") = lower(${number})
+      AND id IS DISTINCT FROM ${exceptId ?? null}::uuid LIMIT 1`;
+  if (rows.length) throw new DuplicateResourceError(`Invoice number ${number} is already used.`);
+}
+
+async function nextNumber(tx: Prisma.TransactionClient, tenantId: string): Promise<string> {
+  const [row] = await tx.$queryRaw<Array<{ n: bigint }>>`
+    SELECT COALESCE(MAX(substring("invoiceNumber" from 5)::bigint), 0) + 1 AS n FROM "Invoice"
+    WHERE "tenantId" = ${tenantId}::uuid AND "invoiceNumber" ~* '^INV-[0-9]{1,15}$'`;
+  return `INV-${String(row!.n).padStart(6, '0')}`;
+}
+
+/** The deal a first invoice hangs off, when the client has none (same shape as LeadService.convertLead). */
+async function createDeal(
+  tx: Prisma.TransactionClient,
+  ctx: UserContext,
+  lead: { id: string; ownerId: string | null; expectedValue: Prisma.Decimal | null },
+) {
+  const opportunity = await tx.opportunity.create({
+    data: {
+      tenantId: ctx.tenantId,
+      leadId: lead.id,
+      ownerId: lead.ownerId ?? ctx.userId,
+      title: 'Professional Services',
+      value: lead.expectedValue ?? 0,
+    },
+  });
+  await tx.pipeline.create({
+    data: { tenantId: ctx.tenantId, opportunityId: opportunity.id, stage: opportunity.stage, enteredAt: new Date() },
+  });
+  return opportunity;
 }
 
 /**
@@ -53,204 +154,283 @@ export class InvoiceService {
     this.auditService = new AuditService(prisma);
   }
 
-  private calculateFinancials(
-    amount: number | string,
-    taxPercentage: number | string = 0,
-    discount: number | string = 0,
-    otherCharges: number | string = 0
-  ) {
-    const amt = Number(amount) || 0;
-    const taxP = Number(taxPercentage) || 0;
-    const disc = Number(discount) || 0;
-    const oth = Number(otherCharges) || 0;
-
-    const baseAfterDiscount = amt - disc;
-    const taxAmt = baseAfterDiscount > 0 ? (baseAfterDiscount * taxP) / 100 : 0;
-    const total = baseAfterDiscount + taxAmt + oth;
-
-    return {
-      taxAmount: taxAmt.toFixed(2),
-      totalAmount: total.toFixed(2),
-    };
-  }
-
   async createInvoice(
     ctx: UserContext,
-    data: CreateInvoiceInput,
-    leadScope: Prisma.OpportunityWhereInput = {}
-  ): Promise<Invoice> {
+    data: InvoiceInput,
+    leadScope: Prisma.OpportunityWhereInput & { lead?: { is?: Prisma.LeadWhereInput } } = {},
+  ) {
     const { tenantId, userId } = ctx;
 
-    // Verify opportunity belongs to tenant and is inside the caller's lead view
-    const opportunity = await this.prisma.opportunity.findFirst({
-      where: { id: data.opportunityId, tenantId, deletedAt: { equals: null }, ...leadScope }
-    });
-
-    if (!opportunity) {
-      throw new ResourceNotFoundError();
+    if ((!data.opportunityId && !data.leadId) || data.amount === undefined) {
+      throw new ValidationError('opportunityId or leadId, and amount, are required.');
     }
-
-    if (data.dueDate && data.invoiceDate && new Date(data.dueDate) < new Date(data.invoiceDate)) {
+    const opportunityId = data.opportunityId ? parseUuid(data.opportunityId, 'opportunityId') : undefined;
+    const leadId = opportunityId ? undefined : parseUuid(data.leadId, 'leadId');
+    const amount = parseMoney(data.amount, 'Amount');
+    const taxPercentage = parsePercent(orZero(data.taxPercentage), 'Tax percentage');
+    const discount = parseMoney(orZero(data.discount), 'Discount', { allowZero: true });
+    const otherCharges = parseMoney(orZero(data.otherCharges), 'Other charges', { allowZero: true });
+    const money = totals(amount, taxPercentage, discount, otherCharges);
+    const status = parseStatus(data.status) ?? InvoiceStatus.DRAFT;
+    if (status !== InvoiceStatus.DRAFT && status !== InvoiceStatus.SENT) {
+      throw new ValidationError('A new invoice can only be a draft or sent.');
+    }
+    const invoiceDate = blank(data.invoiceDate) ? today() : parseDay(data.invoiceDate, 'Invoice date');
+    const dueDate = blank(data.dueDate) ? null : parseDay(data.dueDate, 'Due date');
+    if (dueDate && utcDay(dueDate) < utcDay(invoiceDate)) {
       throw new ValidationError('Due date cannot be before invoice date.');
     }
+    const typedNumber = parseText(data.invoiceNumber, 'Invoice number', 200);
+    const typedName = parseBillingName(data.billingName);
+    const idempotencyKey = parseText(data.idempotencyKey, 'Request key', 100);
+    const notes = parseNotes(data);
 
-    const { taxAmount, totalAmount } = this.calculateFinancials(
-      data.amount,
-      data.taxPercentage,
-      data.discount,
-      data.otherCharges
-    );
+    return this.prisma.$transaction(async (tx) => {
+      await lockBilling(tx, tenantId);
 
-    const invoiceNumber = data.invoiceNumber || `INV-${Date.now().toString().slice(-6)}`;
+      const opportunity = opportunityId
+        ? await tx.opportunity.findFirst({
+            where: { id: opportunityId, tenantId, deletedAt: { equals: null }, ...leadScope },
+            include: { lead: true },
+          })
+        : null;
+      const lead = opportunityId ? opportunity?.lead : await tx.lead.findFirst({
+        where: { AND: [{ id: leadId, tenantId, deletedAt: null }, leadScope.lead?.is ?? {}] },
+      });
+      if (!lead) throw new ResourceNotFoundError();
 
-    const invoice = await this.prisma.invoice.create({
-      data: {
-        tenantId,
-        opportunityId: data.opportunityId,
-        invoiceNumber,
-        invoiceDate: data.invoiceDate || new Date(),
-        amount: data.amount,
-        taxPercentage: data.taxPercentage || 0,
-        discount: data.discount || 0,
-        otherCharges: data.otherCharges || 0,
-        taxAmount,
-        totalAmount,
-        paymentTerms: data.paymentTerms,
-        internalNotes: data.internalNotes,
-        invoiceNotes: data.invoiceNotes,
-        termsConditions: data.termsConditions,
-        attachments: data.attachments || [],
-        status: data.status || InvoiceStatus.DRAFT,
-        dueDate: data.dueDate
+      if (idempotencyKey) {
+        const [same] = await tx.$queryRaw<Array<{
+          id: string; opportunityId: string; leadId: string; amount: string; deletedAt: Date | null;
+        }>>`
+          SELECT i.id, i."opportunityId", o."leadId", i.amount::text AS amount, i."deletedAt"
+          FROM "Invoice" i JOIN "Opportunity" o ON o.id = i."opportunityId"
+          WHERE i."tenantId" = ${tenantId}::uuid AND i."idempotencyKey" = ${idempotencyKey}`;
+        if (same) {
+          const target = opportunityId ? same.opportunityId === opportunityId : same.leadId === leadId;
+          if (!target || !amount.equals(same.amount) || same.deletedAt) {
+            throw new DuplicateResourceError('This request was already used for a different invoice.');
+          }
+          return bare(await loadInvoice(tx, tenantId, same.id, leadScope));
+        }
       }
-    });
 
-    await this.auditService.log({
-      tenantId,
-      eventType: 'INVOICE_CREATED',
-      entityType: 'INVOICE',
-      entityId: invoice.id,
-      actorUserId: userId,
-      operation: 'CREATE',
-      payload: { amount: data.amount, status: invoice.status }
-    });
+      const deal = opportunity ?? await tx.opportunity.findFirst({
+        where: { tenantId, leadId, deletedAt: { equals: null } },
+        orderBy: { createdAt: 'desc' },
+      });
+      const contact = deal?.contactId
+        ? await tx.contact.findFirst({ where: { id: deal.contactId, tenantId, deletedAt: { equals: null } } })
+        : null;
+      const billingName = typedName ?? usableName(lead.company) ?? usableName(contact?.company);
+      if (!billingName) throw new ValidationError(NO_BILLING_NAME);
 
-    return invoice;
+      if (typedNumber) await assertNumberFree(tx, tenantId, typedNumber);
+
+      const { id, invoiceNumber } = await tx.invoice.create({
+        data: {
+          tenantId,
+          opportunityId: (deal ?? await createDeal(tx, ctx, lead)).id,
+          invoiceNumber: typedNumber ?? await nextNumber(tx, tenantId),
+          invoiceDate,
+          dueDate,
+          amount,
+          taxPercentage,
+          discount,
+          otherCharges,
+          ...money,
+          ...notes,
+          billingName,
+          idempotencyKey,
+          status,
+        },
+      });
+
+      await this.auditService.appendInTx(tx, {
+        tenantId,
+        eventType: 'INVOICE_CREATED',
+        entityType: 'INVOICE',
+        entityId: id,
+        actorUserId: userId,
+        operation: 'CREATE',
+        payload: { invoiceNumber, amount, totalAmount: money.totalAmount, status },
+      });
+
+      return bare(await loadInvoice(tx, tenantId, id, leadScope));
+    }, BILLING_TX);
   }
 
   async listInvoices(
     ctx: UserContext,
     filters?: { status?: InvoiceStatus; opportunityId?: string },
-    leadScope: Prisma.OpportunityWhereInput = {}
-  ): Promise<Invoice[]> {
-    const { tenantId } = ctx;
-
-    const where: Prisma.InvoiceWhereInput = {
-      tenantId,
-      deletedAt: { equals: null },
-      opportunity: { is: leadScope }
-    };
-
-    if (filters?.status) where.status = filters.status;
-    if (filters?.opportunityId) where.opportunityId = filters.opportunityId;
-
-    return this.prisma.invoice.findMany({
-      where,
+    leadScope: Prisma.OpportunityWhereInput = {},
+  ) {
+    const invoices = await this.prisma.invoice.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        deletedAt: { equals: null },
+        opportunity: { is: leadScope },
+        opportunityId: filters?.opportunityId,
+      },
       orderBy: { createdAt: 'desc' },
-      include: {
-        opportunity: {
-          include: {
-            lead: true,
-            contact: true
-          }
-        }
-      }
+      include: INCLUDE,
     });
+
+    // ponytail: status is worked out, so it is filtered here; the list is not paginated.
+    return invoices
+      .map(withMoney)
+      .filter(i => !filters?.status || i.status === filters.status)
+      .map(({ payments: _payments, ...invoice }) => invoice);
   }
 
-  async getInvoiceById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<Invoice> {
-    const invoice = await this.prisma.invoice.findFirst({
-      where: { id, tenantId: ctx.tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } },
-      include: { payments: { where: { deletedAt: { equals: null } } } }
-    });
-
-    if (!invoice) {
-      throw new ResourceNotFoundError();
-    }
-    return invoice;
+  async getInvoiceById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}) {
+    return withMoney(await loadInvoice(this.prisma, ctx.tenantId, invoiceId(id), leadScope));
   }
 
   async updateInvoice(
     ctx: UserContext,
-    id: string,
-    data: UpdateInvoiceInput,
-    leadScope: Prisma.OpportunityWhereInput = {}
-  ): Promise<Invoice> {
+    rawId: string,
+    data: InvoiceInput,
+    leadScope: Prisma.OpportunityWhereInput = {},
+  ) {
     const { tenantId, userId } = ctx;
+    const id = invoiceId(rawId);
 
-    const existing = await this.getInvoiceById(ctx, id, leadScope);
+    const requested = parseStatus(data.status);
+    const number = parseText(data.invoiceNumber, 'Invoice number', 200);
+    const typedName = parseBillingName(data.billingName);
+    const newInvoiceDate = blank(data.invoiceDate) ? undefined : parseDay(data.invoiceDate, 'Invoice date');
+    const newDueDate = data.dueDate === undefined ? undefined
+      : blank(data.dueDate) ? null : parseDay(data.dueDate, 'Due date');
+    const amount = data.amount === undefined ? undefined : parseMoney(data.amount, 'Amount');
+    const taxPercentage = data.taxPercentage === undefined ? undefined
+      : parsePercent(orZero(data.taxPercentage), 'Tax percentage');
+    const discount = data.discount === undefined ? undefined
+      : parseMoney(orZero(data.discount), 'Discount', { allowZero: true });
+    const otherCharges = data.otherCharges === undefined ? undefined
+      : parseMoney(orZero(data.otherCharges), 'Other charges', { allowZero: true });
+    const notes = parseNotes(data);
 
-    const amt = data.amount !== undefined ? data.amount : existing.amount.toNumber();
-    const taxP = data.taxPercentage !== undefined ? data.taxPercentage : (existing.taxPercentage?.toNumber() || 0);
-    const disc = data.discount !== undefined ? data.discount : (existing.discount?.toNumber() || 0);
-    const oth = data.otherCharges !== undefined ? data.otherCharges : (existing.otherCharges?.toNumber() || 0);
+    const given = (...keys: string[]) => keys.some(k => data[k] !== undefined);
 
-    const { taxAmount, totalAmount } = this.calculateFinancials(amt, taxP, disc, oth);
+    return this.prisma.$transaction(async (tx) => {
+      if (number) await lockBilling(tx, tenantId);
+      await lockInvoice(tx, tenantId, id);
+      const existing = await loadInvoice(tx, tenantId, id, leadScope);
+      const current = settle(existing);
 
-    const updated = await orNotFound(this.prisma.invoice.update({
-      where: { id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
-      data: {
-        invoiceNumber: data.invoiceNumber !== undefined ? data.invoiceNumber : undefined,
-        invoiceDate: data.invoiceDate !== undefined ? data.invoiceDate : undefined,
-        amount: data.amount !== undefined ? data.amount : undefined,
-        taxPercentage: data.taxPercentage !== undefined ? data.taxPercentage : undefined,
-        discount: data.discount !== undefined ? data.discount : undefined,
-        otherCharges: data.otherCharges !== undefined ? data.otherCharges : undefined,
-        taxAmount,
-        totalAmount,
-        paymentTerms: data.paymentTerms !== undefined ? data.paymentTerms : undefined,
-        internalNotes: data.internalNotes !== undefined ? data.internalNotes : undefined,
-        invoiceNotes: data.invoiceNotes !== undefined ? data.invoiceNotes : undefined,
-        termsConditions: data.termsConditions !== undefined ? data.termsConditions : undefined,
-        attachments: data.attachments !== undefined ? data.attachments : undefined,
-        status: data.status !== undefined ? data.status : undefined,
-        dueDate: data.dueDate !== undefined ? data.dueDate : undefined
+      let status: InvoiceStatus | undefined;
+      if (requested && requested !== current.status) {
+        if (requested === InvoiceStatus.SENT && current.status === InvoiceStatus.DRAFT) {
+          status = requested;
+        } else if (requested === InvoiceStatus.CANCELLED) {
+          if (current.paidAmount.gt(0)) throw new ValidationError('Refund the payments first, then cancel this invoice.');
+          if (existing.payments.some(p => p.status === 'PENDING')) {
+            throw new ValidationError('Mark the pending payment as received, failed or cancelled first.');
+          }
+          status = requested;
+        } else {
+          throw new ValidationError(`An invoice that is ${current.status} cannot be changed to ${requested}.`);
+        }
       }
-    }));
 
-    await this.auditService.log({
-      tenantId,
-      eventType: 'INVOICE_UPDATED',
-      entityType: 'INVOICE',
-      entityId: id,
-      actorUserId: userId,
-      operation: 'UPDATE',
-      payload: {
-        previous: { amount: existing.amount, status: existing.status },
-        new: { amount: updated.amount, status: updated.status }
+      if (current.status !== InvoiceStatus.DRAFT && given(
+        'invoiceNumber', 'invoiceDate', 'amount', 'taxPercentage', 'discount', 'otherCharges', 'billingName',
+      )) {
+        throw new ValidationError('Only a draft can be changed this way. Cancel this invoice and issue a new one.');
       }
-    });
+      if (current.status === InvoiceStatus.CANCELLED
+        && given('dueDate', 'paymentTerms', 'invoiceNotes', 'termsConditions', 'attachments')) {
+        throw new ValidationError('A cancelled invoice can only take internal notes.');
+      }
 
-    return updated;
+      if (newInvoiceDate || newDueDate) {
+        const due = newDueDate !== undefined ? newDueDate : existing.dueDate;
+        if (due && utcDay(due) < utcDay(newInvoiceDate ?? existing.invoiceDate)) {
+          throw new ValidationError('Due date cannot be before invoice date.');
+        }
+      }
+
+      // Stored totals are recalculated only when a money field is sent, never on an issued invoice.
+      const zero = new Prisma.Decimal(0);
+      const money = given('amount', 'taxPercentage', 'discount', 'otherCharges')
+        ? totals(
+            amount ?? existing.amount,
+            taxPercentage ?? existing.taxPercentage ?? zero,
+            discount ?? existing.discount ?? zero,
+            otherCharges ?? existing.otherCharges ?? zero,
+          )
+        : undefined;
+
+      let billingName = typedName;
+      if (status === InvoiceStatus.SENT && !billingName && !existing.billingName) {
+        billingName = clientName(existing.opportunity);
+        if (!billingName) throw new ValidationError(NO_BILLING_NAME);
+      }
+
+      if (number && number !== existing.invoiceNumber) await assertNumberFree(tx, tenantId, number, id);
+
+      await orNotFound(tx.invoice.update({
+        where: { id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
+        data: {
+          invoiceNumber: number,
+          invoiceDate: newInvoiceDate,
+          dueDate: newDueDate,
+          amount,
+          taxPercentage,
+          discount,
+          otherCharges,
+          ...money,
+          ...notes,
+          billingName,
+          status,
+        },
+      }));
+      const updated = await loadInvoice(tx, tenantId, id, leadScope);
+
+      const snapshot = (i: InvoiceRow) => ({
+        invoiceNumber: i.invoiceNumber, billingName: i.billingName, amount: i.amount,
+        totalAmount: i.totalAmount, dueDate: i.dueDate, status: settle(i).status,
+      });
+      await this.auditService.appendInTx(tx, {
+        tenantId,
+        eventType: 'INVOICE_UPDATED',
+        entityType: 'INVOICE',
+        entityId: id,
+        actorUserId: userId,
+        operation: 'UPDATE',
+        payload: { previous: snapshot(existing), new: snapshot(updated) },
+      });
+
+      return bare(updated);
+    }, BILLING_TX);
   }
 
-  async deleteInvoice(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<void> {
+  async deleteInvoice(ctx: UserContext, rawId: string, leadScope: Prisma.OpportunityWhereInput = {}): Promise<void> {
     const { tenantId, userId } = ctx;
-    await this.getInvoiceById(ctx, id, leadScope); // validates ownership and existence
+    const id = invoiceId(rawId);
 
-    await orNotFound(this.prisma.invoice.update({
-      where: { id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
-      data: { deletedAt: new Date() }
-    }));
+    await this.prisma.$transaction(async (tx) => {
+      await lockInvoice(tx, tenantId, id);
+      const existing = await loadInvoice(tx, tenantId, id, leadScope);
+      if (settle(existing).status !== InvoiceStatus.DRAFT || existing.payments.length) {
+        throw new ValidationError('Only a draft with no payments can be deleted. Cancel this invoice instead.');
+      }
 
-    await this.auditService.log({
-      tenantId,
-      eventType: 'INVOICE_DELETED',
-      entityType: 'INVOICE',
-      entityId: id,
-      actorUserId: userId,
-      operation: 'DELETE',
-      payload: {}
-    });
+      await orNotFound(tx.invoice.update({
+        where: { id, tenantId, deletedAt: null, opportunity: { is: leadScope } },
+        data: { deletedAt: new Date() },
+      }));
+
+      await this.auditService.appendInTx(tx, {
+        tenantId,
+        eventType: 'INVOICE_DELETED',
+        entityType: 'INVOICE',
+        entityId: id,
+        actorUserId: userId,
+        operation: 'DELETE',
+        payload: { invoiceNumber: existing.invoiceNumber, totalAmount: existing.totalAmount },
+      });
+    }, BILLING_TX);
   }
 }
