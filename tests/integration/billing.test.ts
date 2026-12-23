@@ -396,6 +396,16 @@ describe('Payments', () => {
     const row = await prisma.payment.findUniqueOrThrow({ where: { id: p.body.id } });
     return `${r.status}, ${row.deletedAt ? 'deleted' : 'still stored'}`;
   });
+  tc('P-19', 'An old received payment below zero can be marked refunded and stays on record', '200, balance 40.00, still stored', async () => {
+    const id = await sent(100); await pay(id, 60);
+    const old = await prisma.payment.create({ data: { tenantId: A.tenantId, invoiceId: id, amount: -10, status: 'RECEIVED' } });
+    const r = await patchPay(old.id, { status: 'REFUNDED' });
+    const after = await state(id);
+    const row = await prisma.payment.findUniqueOrThrow({ where: { id: old.id } });
+    // Removed again: the Books cases compare real money only.
+    await prisma.payment.delete({ where: { id: old.id } });
+    return `${r.status}, ${after.split(',')[0]}, ${row.deletedAt ? 'deleted' : 'still stored'}`;
+  });
 });
 
 describe('Safety', () => {
@@ -446,6 +456,30 @@ describe('Safety', () => {
   tc('S-09', 'Reuse an invoice request key for a different amount', '201 409', async () => {
     const idempotencyKey = uid();
     return `${(await create({ idempotencyKey })).status} ${(await create({ idempotencyKey, amount: 5 })).status}`;
+  });
+  /** Status of each save, whether the first two ids match, and how many invoices hold the key. */
+  const resave = async (first: object, changes: object[]) => {
+    const body = { idempotencyKey: uid(), ...first };
+    const a = await create(body); const b = await create(body);
+    const rest = await statuses(changes.map(c => create({ ...body, ...c })).map(async r => r));
+    const n = await prisma.invoice.count({ where: { tenantId: A.tenantId, idempotencyKey: body.idempotencyKey } });
+    return `${a.status} ${b.status} ${a.body.id === b.body.id ? 'same' : 'different'}, changed ${rest}, ${n} stored`;
+  };
+  tc('S-10', 'Save again with the same key after changing the invoice', '201 201 same, changed 409 409 409 409 409 409 409 409, 1 stored', () =>
+    resave(
+      { amount: '1000.00', taxPercentage: 18, discount: 10, status: 'DRAFT', billingName: 'Asha Traders', invoiceDate: daysFromNow(0), dueDate: daysFromNow(5), invoiceNotes: 'a' },
+      [{ taxPercentage: 5 }, { status: 'SENT' }, { discount: undefined }, { billingName: 'Other' }, { dueDate: daysFromNow(6) },
+        { invoiceNotes: 'b' }, { invoiceNumber: `Z-${uid().slice(0, 8)}` }, { paymentTerms: 'Net 30' }],
+    ));
+  tc('S-11', 'Save again with the same key after changing the payment', 'same, changed 409 409 409 409 409, 1 payment(s), 100.00 received', async () => {
+    const id = await sent();
+    const body = { idempotencyKey: uid(), method: 'CASH', referenceNumber: 'R1', notes: 'a', paidAt: daysFromNow(-1) };
+    const a = await pay(id, '100.00', body); const b = await pay(id, 100, body);
+    const changed: number[] = [];
+    for (const c of [{ method: 'UPI' }, { referenceNumber: 'R2' }, { paidAt: daysFromNow(-2) }, { status: 'PENDING' }, { notes: 'b' }]) {
+      changed.push((await pay(id, 100, { ...body, ...c })).status);
+    }
+    return `${a.body.id && a.body.id === b.body.id ? 'same' : 'different'}, changed ${changed.join(' ')}, ${await received(id)}`;
   });
 });
 

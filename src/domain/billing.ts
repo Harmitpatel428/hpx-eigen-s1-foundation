@@ -50,7 +50,8 @@ export function parseUuid(value: unknown, label: string): string {
   return value.toLowerCase();
 }
 
-const isPlaceholderName = (name: string) => name === '-' || name.toLowerCase() === 'company not set';
+const PLACEHOLDER_NAMES = ['-', 'n/a', 'company not set'];
+const isPlaceholderName = (name: string) => PLACEHOLDER_NAMES.includes(name.toLowerCase());
 
 /** A client name that can be printed on an invoice, or undefined. */
 export function usableName(name: string | null | undefined): string | undefined {
@@ -85,6 +86,18 @@ export const utcDay = (day: Date) => day.toISOString().slice(0, 10);
 export const today = (now = new Date()) => new Date(`${businessDay(now)}T00:00:00.000Z`);
 
 export const isFutureDay = (day: Date, now = new Date()) => utcDay(day) > businessDay(now);
+
+export const SAVED_DIFFERENTLY = 'This was already saved with different details. Check the list before trying again.';
+
+/**
+ * A repeated save gets the stored record back only if nothing it sends differs from it.
+ * `sent` holds parsed values; undefined means the request left the field to the server.
+ */
+export function sameAsStored(sent: Record<string, unknown>, stored: Record<string, unknown>): boolean {
+  const comparable = (v: unknown) =>
+    Decimal.isDecimal(v) ? v.toFixed(2) : v instanceof Date ? utcDay(v) : JSON.stringify(v ?? null);
+  return Object.entries(sent).every(([key, v]) => v === undefined || comparable(v) === comparable(stored[key]));
+}
 
 /** What an invoice is worth now. `payments` must be the live (not deleted) ones. */
 export function settle(

@@ -4,7 +4,7 @@ import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '
 import { BILLING_TX, lockInvoice, UserContext } from './invoice.service';
 import { orNotFound } from '../utils/atomic-scope';
 import {
-  formatInr, isFutureDay, parseDay, parseMoney, parseText, parseUuid, settle, statusWords, today, utcDay,
+  formatInr, isFutureDay, parseDay, parseMoney, parseText, parseUuid, sameAsStored, SAVED_DIFFERENTLY, settle, statusWords, today, utcDay,
 } from '../domain/billing';
 
 /** Payment → invoice → opportunity filter; `leadScope` from parentLeadScope ({} = Organization Admin, unchanged). */
@@ -85,9 +85,12 @@ export class PaymentService {
     }
     const invoiceId = parseUuid(data.invoiceId, 'invoiceId');
     const amount = parseMoney(data.amount, 'Amount');
-    const method = parseEnum(PaymentMethod, data.method, 'method') ?? PaymentMethod.CASH;
-    const status = parseEnum(PaymentStatus, data.status, 'status') ?? PaymentStatus.PENDING;
-    const paidAt = parsePaidAt(data.paidAt) ?? today();
+    const typedMethod = parseEnum(PaymentMethod, data.method, 'method');
+    const typedStatus = parseEnum(PaymentStatus, data.status, 'status');
+    const typedPaidAt = parsePaidAt(data.paidAt);
+    const method = typedMethod ?? PaymentMethod.CASH;
+    const status = typedStatus ?? PaymentStatus.PENDING;
+    const paidAt = typedPaidAt ?? today();
     const details = parseDetails(data);
     const idempotencyKey = parseText(data.idempotencyKey, 'Request key', 100);
 
@@ -107,14 +110,15 @@ export class PaymentService {
 
       if (idempotencyKey) {
         // Raw SQL so a deleted payment still holds its key.
-        const [same] = await tx.$queryRaw<Array<{ id: string; invoiceId: string; amount: string; deletedAt: Date | null }>>`
-          SELECT id, "invoiceId", amount::text AS amount, "deletedAt" FROM "Payment"
+        const [same] = await tx.$queryRaw<Array<{ id: string; invoiceId: string; deletedAt: Date | null }>>`
+          SELECT id, "invoiceId", "deletedAt" FROM "Payment"
           WHERE "tenantId" = ${tenantId}::uuid AND "idempotencyKey" = ${idempotencyKey}`;
         if (same) {
-          if (same.invoiceId !== invoiceId || !amount.equals(same.amount) || same.deletedAt) {
-            throw new DuplicateResourceError('This request was already used for a different payment.');
-          }
-          return (await tx.payment.findFirst({ where: { id: same.id, tenantId }, include: INCLUDE }))!;
+          if (same.invoiceId !== invoiceId || same.deletedAt) throw new DuplicateResourceError(SAVED_DIFFERENTLY);
+          const stored = (await tx.payment.findFirst({ where: { id: same.id, tenantId }, include: INCLUDE }))!;
+          const sent = { amount, method: typedMethod, status: typedStatus, paidAt: typedPaidAt, ...details };
+          if (!sameAsStored(sent, stored)) throw new DuplicateResourceError(SAVED_DIFFERENTLY);
+          return stored;
         }
       }
 
@@ -151,7 +155,7 @@ export class PaymentService {
     }, BILLING_TX).catch((err) => {
       // The same key sent for two invoices at once: each holds its own row lock, the index decides.
       if (idempotencyKey && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-        throw new DuplicateResourceError('This request was already used for a different payment.');
+        throw new DuplicateResourceError(SAVED_DIFFERENTLY);
       }
       throw err;
     });

@@ -4,7 +4,7 @@ import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '
 import { orNotFound } from '../utils/atomic-scope';
 import {
   parseBillingName, parseDay, parseMoney, parsePercent, parseText, parseUuid,
-  settle, statusWords, today, totals, usableName, utcDay,
+  sameAsStored, SAVED_DIFFERENTLY, settle, statusWords, today, totals, usableName, utcDay,
 } from '../domain/billing';
 
 export interface UserContext {
@@ -171,7 +171,8 @@ export class InvoiceService {
     const discount = parseMoney(orZero(data.discount), 'Discount', { allowZero: true });
     const otherCharges = parseMoney(orZero(data.otherCharges), 'Other charges', { allowZero: true });
     const money = totals(amount, taxPercentage, discount, otherCharges);
-    const status = parseStatus(data.status) ?? InvoiceStatus.DRAFT;
+    const typedStatus = parseStatus(data.status);
+    const status = typedStatus ?? InvoiceStatus.DRAFT;
     if (status !== InvoiceStatus.DRAFT && status !== InvoiceStatus.SENT) {
       throw new ValidationError('A new invoice can only be a draft or sent.');
     }
@@ -201,17 +202,29 @@ export class InvoiceService {
 
       if (idempotencyKey) {
         const [same] = await tx.$queryRaw<Array<{
-          id: string; opportunityId: string; leadId: string; amount: string; deletedAt: Date | null;
+          id: string; opportunityId: string; leadId: string; deletedAt: Date | null;
         }>>`
-          SELECT i.id, i."opportunityId", o."leadId", i.amount::text AS amount, i."deletedAt"
+          SELECT i.id, i."opportunityId", o."leadId", i."deletedAt"
           FROM "Invoice" i JOIN "Opportunity" o ON o.id = i."opportunityId"
           WHERE i."tenantId" = ${tenantId}::uuid AND i."idempotencyKey" = ${idempotencyKey}`;
         if (same) {
           const target = opportunityId ? same.opportunityId === opportunityId : same.leadId === leadId;
-          if (!target || !amount.equals(same.amount) || same.deletedAt) {
-            throw new DuplicateResourceError('This request was already used for a different invoice.');
-          }
-          return bare(await loadInvoice(tx, tenantId, same.id, leadScope));
+          if (!target || same.deletedAt) throw new DuplicateResourceError(SAVED_DIFFERENTLY);
+          const stored = await loadInvoice(tx, tenantId, same.id, leadScope);
+          const sent = {
+            amount,
+            taxPercentage,
+            discount,
+            otherCharges,
+            invoiceNumber: typedNumber,
+            invoiceDate: blank(data.invoiceDate) ? undefined : invoiceDate,
+            dueDate: data.dueDate === undefined ? undefined : dueDate,
+            billingName: typedName,
+            status: typedStatus,
+            ...notes,
+          };
+          if (!sameAsStored(sent, stored)) throw new DuplicateResourceError(SAVED_DIFFERENTLY);
+          return bare(stored);
         }
       }
 

@@ -19,7 +19,13 @@ problems AS (
   SELECT id, 'Cancelled but still holding money', 'Refund the payments'
   FROM money WHERE "deletedAt" IS NULL AND status = 'CANCELLED' AND received > 0
   UNION ALL
-  SELECT "invoiceId", 'Payment ' || id || ' has an amount of ' || amount, 'Remove that payment'
+  SELECT "invoiceId", 'Payment ' || id || ' has an amount of ' || amount,
+    CASE status
+      WHEN 'RECEIVED' THEN 'Check with the client what it was; if it was a refund, refund the original payment '
+        || '(record any part kept as a new payment); then mark this entry as refunded so the record stays'
+      WHEN 'PENDING' THEN 'Check with the client what it was, then mark this entry as cancelled so the record stays'
+      ELSE 'No change needed: it does not count towards the balance and stays on record'
+    END
   FROM "Payment" WHERE "deletedAt" IS NULL AND amount <= 0
   UNION ALL
   -- Deleted invoices are counted: they keep their numbers.
