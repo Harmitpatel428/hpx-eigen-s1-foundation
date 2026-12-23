@@ -144,7 +144,7 @@ export class LeadNotesService {
         content: content?.trim() || note.content,
         followUpDate: followUpDate === null ? null : (followUpDate || note.followUpDate),
         followUpTime: followUpTime === null ? null : (followUpTime || note.followUpTime),
-        updatedAt: new Date(),
+        // updatedAt is left to Prisma, which also stamps createdAt: Node's clock can run milliseconds behind it.
         // createdAt is NOT included here - Prisma will not allow changing it
       },
     }));

@@ -86,6 +86,19 @@ describe('LeadNotesService', () => {
     });
   });
 
+  describe('TEST 3b: one clock for both timestamps', () => {
+    it('should not stamp an edit before its creation when the Node clock runs behind', async () => {
+      const note = await service.createNote(ctx, LEAD_IDS[2], 'Clock');
+      jest.useFakeTimers({ now: Date.now() - 1000, doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'queueMicrotask', 'performance', 'hrtime'] });
+      try {
+        const edited = await service.updateNote(ctx, note.id, 'Clock, edited');
+        expect(edited.updatedAt.getTime()).toBeGreaterThanOrEqual(note.createdAt.getTime());
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
   describe('TEST 4: 500-character limit', () => {
     it('should accept exactly 500 characters', async () => {
       const leadId = LEAD_IDS[3];
