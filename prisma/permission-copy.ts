@@ -370,7 +370,7 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
 
   // ── Process ─────────────────────────────────────────────────────────────
   'process:view': {
-    when_on: 'Can open the Process department\'s queue, cases, activities, dashboard and summary report (only cases assigned to them unless they can see all cases).',
+    when_on: 'Can open the Process department\'s queue, cases and their documents, activities, dashboard and summary report (only cases assigned to them unless they can see all cases).',
     when_off: 'The Process area is closed to them.',
     example: 'A Process Executive opens their queue to see which cases are due this week.',
   },

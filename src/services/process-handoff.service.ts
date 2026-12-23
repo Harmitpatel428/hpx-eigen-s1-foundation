@@ -338,7 +338,7 @@ export class ProcessHandoffService {
         documents: {
           where: { deletedAt: null },
           orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
-          include: { componentSources: COMPONENT_SOURCES_INCLUDE }, // no storageRefs: Process lists documents, it does not open them
+          include: { componentSources: COMPONENT_SOURCES_INCLUDE }, // no storageRefs: file bytes only leave through /process/files/:id/content
         },
         policyAssignments: POLICY_ASSIGNMENTS_INCLUDE,
         uploadedDocuments: {

@@ -12,6 +12,7 @@ import crypto from 'crypto';
 import type { Readable } from 'stream';
 import { AuditService } from './audit.service';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
+import { handedToProcessWhere, processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
 import { storageService } from './storage.service';
 import { virusScanService } from './virus-scan.service';
 import { logger } from '../utils/logger';
@@ -267,11 +268,26 @@ export class DocumentService {
    * built from the row we already have — no extra R2 call on the error path.
    */
   async getForContent(ctx: TenantContext, documentId: string, opts: { restrictToUserId?: string } = {}) {
+    return this.contentRow({
+      id: documentId, tenantId: ctx.tenantId, deletedAt: null,
+      ...(opts.restrictToUserId ? { case: docCaseVisibilityWhere(opts.restrictToUserId) } : {}),
+    });
+  }
+
+  /**
+   * The same row for a Process user: exactly the files ProcessHandoffService.getCaseForProcess lists,
+   * i.e. the current version, in a live case that was handed to Process and that the caller may see there.
+   */
+  async getForProcessContent(ctx: TenantContext, documentId: string, opts: { restrictToUserId?: string } = {}) {
+    return this.contentRow({
+      id: documentId, tenantId: ctx.tenantId, deletedAt: null, isActive: true,
+      case: { deletedAt: null, ...processCaseVisibilityWhere(opts.restrictToUserId), AND: [handedToProcessWhere] },
+    });
+  }
+
+  private async contentRow(where: Prisma.DocumentWhereInput) {
     const doc = await this.prisma.document.findFirst({
-      where: {
-        id: documentId, tenantId: ctx.tenantId, deletedAt: null,
-        ...(opts.restrictToUserId ? { case: docCaseVisibilityWhere(opts.restrictToUserId) } : {}),
-      },
+      where,
       select: { storageKey: true, originalFilename: true, mimeType: true, sizeBytes: true },
     });
     if (!doc) throw new ResourceNotFoundError();

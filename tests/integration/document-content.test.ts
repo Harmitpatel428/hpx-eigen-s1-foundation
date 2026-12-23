@@ -9,7 +9,7 @@
 
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, beforeEach, expect } from '@jest/globals';
-import { PrismaClient, UserStatus, ScopeType } from '@prisma/client';
+import { PrismaClient, Prisma, UserStatus, ScopeType, DocCaseStatus, ProcessHandoffState } from '@prisma/client';
 import * as crypto from 'crypto';
 import * as http from 'http';
 import * as bcryptjs from 'bcryptjs';
@@ -28,9 +28,11 @@ import * as RateLimit from '../../src/services/auth/RateLimitService';
 import { DocumentService } from '../../src/services/document.service';
 import { RateLimitExceededError } from '../../src/types/exceptions';
 import { createDocumentationRouter } from '../../src/routes/documentation.router';
+import { createProcessRouter } from '../../src/routes/process.router';
 import { AppException } from '../../src/types/exceptions';
 import { storageService } from '../../src/services/storage.service';
 import { __resetGrantWindow } from '../../src/routes/document-content.helper';
+import { DOCUMENT_POLICY } from '../../src/domain/document-upload';
 
 const prisma = new PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
@@ -115,6 +117,7 @@ beforeAll(async () => {
   app.set('trust proxy', true);
   app.use(express.json());
   app.use('/api/v1/documentation', createDocumentationRouter(prisma));
+  app.use('/api/v1/process', createProcessRouter(prisma));
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppException) { res.status(err.httpStatus).json({ code: err.code, message: err.message }); return; }
     res.status(500).json({ code: 'INTERNAL_ERROR', message: 'Unexpected error' });
@@ -222,8 +225,8 @@ async function mkTenant(label: string) {
 
 type Res = { status: number; headers: Headers; buf: Buffer; text: string };
 
-async function req(method: 'GET' | 'HEAD', docId: string, token?: string, headers: Record<string, string> = {}): Promise<Res> {
-  const res = await fetch(`${baseUrl}/api/v1/documentation/files/${docId}/content`, {
+async function req(method: 'GET' | 'HEAD', docId: string, token?: string, headers: Record<string, string> = {}, base = 'documentation'): Promise<Res> {
+  const res = await fetch(`${baseUrl}/api/v1/${base}/files/${docId}/content`, {
     method,
     headers: { 'X-Forwarded-For': testIp(), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
   });
@@ -296,6 +299,78 @@ describe('document content endpoint', () => {
       });
       expect([400, 404]).toContain(res.status);
       expect(getObjectCalls).toHaveLength(0); // no key ever reached storage
+    });
+  });
+
+  describe('Process: GET|HEAD /process/files/:id/content', () => {
+    const MANAGER = ['process:view', 'process:case:view-all', 'process:assignable'];
+    const HANDED: Prisma.DocCaseUpdateInput = { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.ACCEPTED, transferredAt: new Date() };
+    const preq = (method: 'GET' | 'HEAD', docId: string, token?: string) => req(method, docId, token, {}, 'process');
+
+    async function handed(label: string, over: Prisma.DocCaseUpdateInput = {}, doc: Parameters<typeof mkCase>[3] = {}) {
+      const t = await mkTenant(label);
+      const manager = await mkUser(t, MANAGER);
+      const c = await mkCase(t, manager.user.id, {}, doc);
+      await prisma.docCase.update({ where: { id: c.caseId }, data: { ...HANDED, ...over } });
+      return { t, manager, ...c };
+    }
+
+    it('a Process Manager without doc:view gets the stored bytes and the original name', async () => {
+      const { t, manager, docId, bytes } = await handed('p-ok', {}, { name: 'आरसी बुक.pdf' });
+      const r = await preq('GET', docId, manager.token);
+      expect(r.status).toBe(200);
+      expect(r.buf.equals(bytes)).toBe(true);
+      expect(r.headers.get('content-disposition')).toContain(`inline; filename="`);
+      expect(decodeURIComponent(r.headers.get('content-disposition')!.split("UTF-8''")[1])).toBe('आरसी बुक.pdf');
+      expect((await preq('HEAD', docId, manager.token)).status).toBe(200);
+      expect((await req('GET', docId, manager.token)).status).toBe(403); // Documentation's own route stays closed
+      expect(await prisma.auditLog.count({ where: { tenantId: t, entityId: docId, eventType: 'DOCUMENT_CONTENT_GRANTED', actorUserId: manager.user.id } })).toBe(1);
+    });
+
+    it('every accepted type is served whole; what a browser cannot show is an attachment', async () => {
+      for (const mime of DOCUMENT_POLICY.ALLOWED_CONTENT_TYPES) {
+        const { manager, docId, bytes } = await handed('p-type', {}, { mime, bytes: crypto.randomBytes(300) });
+        const r = await preq('GET', docId, manager.token);
+        const shown = ['application/pdf', 'image/jpeg', 'image/png'].includes(mime);
+        expect({ mime, status: r.status, whole: r.buf.equals(bytes), as: r.headers.get('content-disposition')!.split(';')[0] })
+          .toEqual({ mime, status: 200, whole: true, as: shown ? 'inline' : 'attachment' });
+      }
+    });
+
+    it('401 signed out; 403 without process:view, even for a Documentation user', async () => {
+      const { t, docId } = await handed('p-perm');
+      const doc = await mkUser(t, ['doc:view', 'doc:case:view-all']);
+      expect((await preq('GET', docId)).status).toBe(401);
+      expect((await preq('GET', docId, doc.token)).status).toBe(403);
+      expect((await preq('HEAD', docId, doc.token)).status).toBe(403);
+      expect(getObjectCalls).toHaveLength(0);
+    });
+
+    it('without view-all: only files of a case assigned to them in Process', async () => {
+      const { t, docId, caseId } = await handed('p-own');
+      const mine = await mkUser(t, ['process:view', 'process:assignable']);
+      expect((await preq('GET', docId, mine.token)).status).toBe(404);
+      await prisma.docCase.update({ where: { id: caseId }, data: { processAssignedTo: mine.user.id } });
+      expect((await preq('GET', docId, mine.token)).status).toBe(200);
+    });
+
+    it('404 for a case never handed to Process, a deleted case, a replaced file and another tenant', async () => {
+      const never = await handed('p-never', { status: DocCaseStatus.ACTIVE, processHandoffState: ProcessHandoffState.NONE, transferredAt: null });
+      const deleted = await handed('p-del', { deletedAt: new Date() });
+      const replaced = await handed('p-old');
+      await prisma.document.update({ where: { id: replaced.docId }, data: { isActive: false } });
+      for (const x of [never, deleted, replaced]) expect((await preq('GET', x.docId, x.manager.token)).status).toBe(404);
+      expect((await preq('GET', (await handed('p-xa')).docId, never.manager.token)).status).toBe(404);
+      expect((await preq('GET', 'nope', never.manager.token)).status).toBe(400);
+      expect(getObjectCalls).toHaveLength(0);
+    });
+
+    it('404 when the stored object is gone, 503 when storage is down', async () => {
+      const gone = await handed('p-gone', {}, { registerBytes: false });
+      expect((await preq('GET', gone.docId, gone.manager.token)).status).toBe(404);
+      const down = await handed('p-down');
+      forceError = { name: 'InternalError', httpStatusCode: 500 };
+      expect((await preq('GET', down.docId, down.manager.token)).status).toBe(503);
     });
   });
 
