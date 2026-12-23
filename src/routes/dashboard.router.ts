@@ -1,8 +1,30 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, Prisma, LeadActivityType, LeadStage } from '@prisma/client';
+import { PrismaClient, Prisma, LeadActivityType, LeadPriority, LeadSource, LeadStage } from '@prisma/client';
 import { permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { leadOwnerFilter } from '../utils/lead-scope.helper';
+import { buildAssigneeConjuncts } from '../utils/scope.helper';
+import { ValidationError } from '../types/exceptions';
 import { acceptedCase, dealWhere } from '../utils/deal.helper';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** ?source= &priority= &ownerId= (or UNASSIGNED) &roleId= — the Leads list's filters. They only ever narrow. */
+async function leadFilters(query: Request['query'], tenantId: string, prisma: PrismaClient): Promise<Prisma.LeadWhereInput[]> {
+  const { source, priority, ownerId, roleId } = query as Record<string, string | undefined>;
+  if (source && !Object.values(LeadSource).includes(source as LeadSource)) {
+    throw new ValidationError(`source must be one of: ${Object.values(LeadSource).join(', ')}`);
+  }
+  if (priority && !Object.values(LeadPriority).includes(priority as LeadPriority)) {
+    throw new ValidationError(`priority must be one of: ${Object.values(LeadPriority).join(', ')}`);
+  }
+  if (ownerId && ownerId !== 'UNASSIGNED' && !UUID_RE.test(ownerId)) throw new ValidationError('Invalid ownerId.');
+  if (roleId && !UUID_RE.test(roleId)) throw new ValidationError('Invalid roleId.');
+  return [
+    ...(source ? [{ source: source as LeadSource }] : []),
+    ...(priority ? [{ priority: priority as LeadPriority }] : []),
+    ...await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma),
+  ];
+}
 
 /** Mounted behind authMiddleware. Documentation and Process figures: their own /dashboard endpoints. */
 export function createDashboardRouter(prisma: PrismaClient): Router {
@@ -12,14 +34,16 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
    * GET /api/v1/dashboard/metrics — Sales figures over the leads the caller can see (same scope as the
    * Leads list). Overview and Pipeline both show these. winRate and avgVelocityDays are null when no deal
    * closed in the window; an expectedValue of 0 means "not entered", so each total has its WithoutValue count.
+   * Takes the Leads list's source, priority and assignee filters.
    */
   router.get('/metrics', permissionMiddleware('opportunity:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { user } = req as AuthenticatedRequest;
       const scope: Prisma.LeadWhereInput = { tenantId: user.tenantId, deletedAt: null, ...(await leadOwnerFilter(user, prisma)) };
+      const filters = await leadFilters(req.query, user.tenantId, prisma);
       // One instant for every figure. AND, never a spread: scope and deal filters can both hold an OR.
       const now = new Date();
-      const deals = (filter: Parameters<typeof dealWhere>[0]): Prisma.LeadWhereInput => ({ ...scope, AND: [dealWhere(filter, now)] });
+      const deals = (filter: Parameters<typeof dealWhere>[0]): Prisma.LeadWhereInput => ({ ...scope, AND: [dealWhere(filter, now), ...filters] });
 
       const [byStage, dealsWithoutValue, won, lostCount, openLeads, lastMoves] = await Promise.all([
         prisma.lead.groupBy({ by: ['stage'], where: deals('open'), _count: { _all: true }, _sum: { expectedValue: true } }),

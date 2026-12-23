@@ -198,6 +198,42 @@ describe('a card and the list it opens agree', () => {
   });
 });
 
+describe('metrics take the Leads filters', () => {
+  it('every filter narrows each figure to exactly what the filtered list shows, and never beyond the caller\'s own leads', async () => {
+    const t = await mkTenant();
+    const boss = await mkActor(t, SALES, true);
+    const a = await mkActor(t, SALES);
+    const b = await mkActor(t, SALES);
+    const roleA = (await prisma.userRole.findFirstOrThrow({ where: { userId: a.id } })).roleId;
+    await mkLead(t.id, { expectedValue: 100, source: 'REFERRAL', priority: 'HIGH', ownerId: a.id });
+    await mkLead(t.id, { expectedValue: 200, source: 'REFERRAL', priority: 'LOW', ownerId: b.id, stage: LeadStage.QUALIFIED });
+    await mkLead(t.id, { source: 'WEBSITE', priority: 'HIGH' });
+    await mkHandoff(t.id, (await mkLead(t.id, { expectedValue: 900, source: 'REFERRAL', priority: 'HIGH', ownerId: a.id })).id, 'ACCEPTED', ago(1));
+    await mkLead(t.id, { source: 'WEBSITE', priority: 'LOW', ownerId: b.id, stage: LeadStage.DISQUALIFIED });
+
+    const figures = async (q: string, who: Actor) => {
+      const d = (await get(`/dashboard/metrics?${q}`, who.token)).body.data;
+      for (const [deal, n] of [['open', d.activeDeals], ['no_value', d.dealsWithoutValue], ['won', d.wonCount], ['lost', d.lostCount]]) {
+        expect([q, deal, (await get(`/leads?deal=${deal}&${q}`, who.token)).body.total]).toEqual([q, deal, n]);
+      }
+      expect(d.pipelineByStage.reduce((n: number, s: any) => n + s.count, 0)).toBe(d.activeDeals);
+      return [d.activeDeals, d.pipelineValue, d.wonValue, d.lostCount];
+    };
+    expect(await figures('', boss)).toEqual([3, 300, 900, 1]);
+    expect(await figures('source=REFERRAL', boss)).toEqual([2, 300, 900, 0]);
+    expect(await figures('priority=HIGH', boss)).toEqual([2, 100, 900, 0]);
+    expect(await figures('source=REFERRAL&priority=LOW', boss)).toEqual([1, 200, 0, 0]);
+    expect(await figures(`ownerId=${b.id}`, boss)).toEqual([1, 200, 0, 1]);
+    expect(await figures('ownerId=UNASSIGNED', boss)).toEqual([1, 0, 0, 0]);
+    expect(await figures(`roleId=${roleA}`, boss)).toEqual([1, 100, 900, 0]);
+    expect(await figures(`ownerId=${b.id}`, a)).toEqual([0, 0, 0, 0]);
+  });
+
+  it.each(['source=NOPE', 'priority=NOPE', 'ownerId=nope', 'roleId=nope', 'ownerId=a&ownerId=b'])('refuses %s', async (q) => {
+    expect((await get(`/dashboard/metrics?${q}`, admin.token)).status).toBe(400);
+  });
+});
+
 describe('every role can load its Overview, whatever its department is called', () => {
   const DOC_EXEC = ['doc:view', 'doc:create', 'doc:edit', 'lead:receive:documentation'];
   const roles: Record<string, string[]> = { ...PRESET_ROLES, 'Documentation Executive': DOC_EXEC };
