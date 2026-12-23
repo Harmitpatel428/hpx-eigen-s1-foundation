@@ -2,6 +2,7 @@ import { PrismaClient, Prisma, LeadStatus, LeadSource, LeadStage, LeadPriority, 
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
 import { PhoneService } from './phone.service';
+import { PURGEABLE_LEAD } from './recycle-bin-cleanup.service';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { ValidationError, BusinessRuleViolationError, AppException, RetryTag, ResourceNotFoundError } from '../types/exceptions';
 import { AuthorizationDecision } from '../types/authorization';
@@ -923,6 +924,13 @@ export class LeadService {
 
     const where = { id: leadId, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter };
     await this.prisma.$transaction(async (tx) => {
+      // Read under the caller's scope: a lead that left it mid-request is a 404, not a reason.
+      const held = await tx.lead.findFirst({
+        where, select: { _count: { select: { opportunities: true, docCases: true } } },
+      });
+      if (held && (held._count.opportunities || held._count.docCases)) {
+        throw new ValidationError('This client has a deal, an invoice or a documentation case, so it cannot be deleted permanently.');
+      }
       await this.softDeleteContactsOf(tx, ctx.tenantId, where);
       await orNotFound(tx.lead.delete({ where: where as Prisma.LeadWhereUniqueInput }));
     });
@@ -938,9 +946,9 @@ export class LeadService {
     });
   }
 
-  /** Bulk permanently delete leads */
+  /** Bulk permanently delete leads; those with a deal or a case are kept, so `count` may be lower than asked. */
   async bulkPermanentDelete(ctx: TenantContext, leadIds: string[], ownerFilter: LeadOwnerFilter = {}) {
-    const where = { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter };
+    const where = { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: { not: null }, ...PURGEABLE_LEAD, ...ownerFilter };
     const result = await this.prisma.$transaction(async (tx) => {
       await this.softDeleteContactsOf(tx, ctx.tenantId, where);
       return tx.lead.deleteMany({ where });

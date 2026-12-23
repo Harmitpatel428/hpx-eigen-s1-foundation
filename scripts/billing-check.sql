@@ -23,15 +23,27 @@ problems AS (
     CASE status
       WHEN 'RECEIVED' THEN 'Check with the client what it was; if it was a refund, refund the original payment '
         || '(record any part kept as a new payment); then mark this entry as refunded so the record stays'
-      WHEN 'PENDING' THEN 'Check with the client what it was, then mark this entry as cancelled so the record stays'
+      WHEN 'PENDING' THEN 'Check with the client what it was, then mark this entry as failed so the record stays'
       ELSE 'No change needed: it does not count towards the balance and stays on record'
     END
   FROM "Payment" WHERE "deletedAt" IS NULL AND amount <= 0
   UNION ALL
+  SELECT p."invoiceId", 'Payment ' || p.id || ' (' || p.amount || ') is on a deleted invoice',
+    CASE p.status
+      WHEN 'RECEIVED' THEN 'Check with the client what it was for; if the money was kept, record it on a new invoice; '
+        || 'then mark this entry as refunded so the record stays'
+      WHEN 'PENDING' THEN 'If the money is still expected, issue a new invoice and record it there; '
+        || 'then mark this entry as failed so the record stays'
+      ELSE 'No change needed: it does not count as money received and stays on record'
+    END
+  FROM "Payment" p JOIN "Invoice" i ON i.id = p."invoiceId"
+  WHERE p."deletedAt" IS NULL AND i."deletedAt" IS NOT NULL
+  UNION ALL
   -- Deleted invoices are counted: they keep their numbers.
   SELECT id, 'Invoice number used more than once',
-    'Renumber the drafts; cancel and reissue the sent ones'
-  FROM (SELECT id, "invoiceNumber", count(*) OVER (PARTITION BY "tenantId", lower("invoiceNumber")) AS uses
+    CASE WHEN status = 'CANCELLED' THEN 'No action needed for this one: it is already cancelled'
+      ELSE 'Renumber the drafts; cancel and reissue the sent ones' END
+  FROM (SELECT id, status, "invoiceNumber", count(*) OVER (PARTITION BY "tenantId", lower("invoiceNumber")) AS uses
         FROM "Invoice") d
   WHERE "invoiceNumber" IS NOT NULL AND uses > 1
   UNION ALL

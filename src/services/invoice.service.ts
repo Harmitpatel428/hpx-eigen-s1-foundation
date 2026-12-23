@@ -204,7 +204,7 @@ export class InvoiceService {
       const lead = opportunityId ? opportunity?.lead : await tx.lead.findFirst({
         where: { AND: [{ id: leadId, tenantId, deletedAt: null }, leadScope.lead?.is ?? {}] },
       });
-      if (!lead) throw new ResourceNotFoundError();
+      if (!lead || lead.deletedAt) throw new ResourceNotFoundError();
 
       if (idempotencyKey) {
         const [same] = await tx.$queryRaw<Array<{
@@ -248,10 +248,11 @@ export class InvoiceService {
       const number = typedNumber ?? await nextNumber(tx, tenantId);
       await assertNumberFree(tx, tenantId, number);
 
+      const billed = deal ?? await createDeal(tx, ctx, lead);
       const { id, invoiceNumber } = await tx.invoice.create({
         data: {
           tenantId,
-          opportunityId: (deal ?? await createDeal(tx, ctx, lead)).id,
+          opportunityId: billed.id,
           invoiceNumber: number,
           invoiceDate,
           dueDate,
@@ -267,6 +268,17 @@ export class InvoiceService {
         },
       });
 
+      if (!deal) {
+        await this.auditService.appendInTx(tx, {
+          tenantId,
+          eventType: 'OPPORTUNITY_CREATED',
+          entityType: 'Opportunity',
+          entityId: billed.id,
+          actorUserId: userId,
+          operation: 'CREATE',
+          payload: { title: billed.title, value: billed.value.toString(), leadId: billed.leadId },
+        });
+      }
       await this.auditService.appendInTx(tx, {
         tenantId,
         eventType: 'INVOICE_CREATED',
@@ -274,7 +286,7 @@ export class InvoiceService {
         entityId: id,
         actorUserId: userId,
         operation: 'CREATE',
-        payload: { invoiceNumber, amount, totalAmount: money.totalAmount, status },
+        payload: { invoiceNumber, opportunityId: billed.id, amount, totalAmount: money.totalAmount, status },
       });
 
       return bare(await loadInvoice(tx, tenantId, id, leadScope));
@@ -331,6 +343,10 @@ export class InvoiceService {
     const otherCharges = data.otherCharges === undefined ? undefined
       : parseMoney(orZero(data.otherCharges), 'Other charges', { allowZero: true });
     const notes = parseNotes(data);
+    // The version the caller was looking at, as the API returned it.
+    const seen = data.updatedAt === undefined ? undefined
+      : new Date(typeof data.updatedAt === 'string' ? data.updatedAt : NaN);
+    if (seen && isNaN(seen.getTime())) throw new ValidationError('updatedAt must be a valid date and time.');
 
     const given = (...keys: string[]) => keys.some(k => data[k] !== undefined);
 
@@ -338,6 +354,9 @@ export class InvoiceService {
       if (number) await lockBilling(tx, tenantId);
       await lockInvoice(tx, tenantId, id);
       const existing = await loadInvoice(tx, tenantId, id, leadScope);
+      if (seen && seen.getTime() !== existing.updatedAt.getTime()) {
+        throw new DuplicateResourceError('Someone else changed this invoice. Close this and open it again.');
+      }
       const current = settle(existing);
 
       let status: InvoiceStatus | undefined;
@@ -414,7 +433,8 @@ export class InvoiceService {
 
       const snapshot = (i: InvoiceRow) => ({
         invoiceNumber: i.invoiceNumber, billingName: i.billingName, amount: i.amount,
-        totalAmount: i.totalAmount, dueDate: i.dueDate, status: settle(i).status,
+        taxPercentage: i.taxPercentage, discount: i.discount, otherCharges: i.otherCharges,
+        totalAmount: i.totalAmount, invoiceDate: i.invoiceDate, dueDate: i.dueDate, status: settle(i).status,
       });
       await this.auditService.appendInTx(tx, {
         tenantId,

@@ -16,6 +16,7 @@ import * as jwt from 'jsonwebtoken';
 import app from '../../src/app';
 import { prisma as appPrisma } from '../../src/db';
 import { PRESET_ROLES } from '../../src/domain/preset-roles';
+import { RecycleBinCleanupService } from '../../src/services/recycle-bin-cleanup.service';
 
 const prisma = new PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
@@ -68,7 +69,7 @@ async function mkOrg() {
   const tenantId = uid();
   tenants.push(tenantId);
   await prisma.tenant.create({ data: { id: tenantId, name: `billing-${tenantId.slice(0, 8)}` } });
-  const admin = await mkUser(tenantId, 'admin', await mkRole(tenantId, 'Organization Admin', BILLING, true));
+  const admin = await mkUser(tenantId, 'admin', await mkRole(tenantId, 'Organization Admin', [...BILLING, 'lead:delete'], true));
   const execRole = await mkRole(tenantId, 'Billing Executive', BILLING);
   const execA = await mkUser(tenantId, 'execA', execRole);
   const execB = await mkUser(tenantId, 'execB', execRole);
@@ -140,6 +141,7 @@ afterAll(async () => {
     await prisma.pipeline.deleteMany({ where });
     await prisma.opportunity.deleteMany({ where });
     await prisma.docCase.deleteMany({ where });
+    await prisma.contact.deleteMany({ where });
     await prisma.lead.deleteMany({ where });
     await prisma.userRole.deleteMany({ where: { user: { tenantId } } });
     await prisma.rolePermission.deleteMany({ where: { role: { tenantId } } });
@@ -316,6 +318,46 @@ describe('Invoices', () => {
     const { body } = await create();
     return `${(await patchInv(body.id, { invoiceNumber })).status} ${(await create({ invoiceNumber: invoiceNumber.toLowerCase() })).status}`;
   });
+  tc('I-30', 'Bill a deleted client, by deal and by client id, as Organization Admin', '404 404, 0 invoices', async () => {
+    const C = await mkOrg();
+    await prisma.lead.update({ where: { id: C.lead.id }, data: { deletedAt: new Date() } });
+    const s = await statuses([{ opportunityId: C.opp.id }, { opportunityId: undefined, leadId: C.lead.id }].map(b => create(b, C.admin.token)));
+    return `${s}, ${await prisma.invoice.count({ where: { tenantId: C.tenantId } })} invoices`;
+  });
+  tc('I-31', 'Send a draft whose amount someone else raised meanwhile; open it again and send',
+    '409 Someone else changed this invoice. Close this and open it again., still DRAFT 1000000.00, then 200 SENT', async () => {
+      const { body: seen } = await create();
+      await patchInv(seen.id, { amount: 1000000 });
+      const r = await patchInv(seen.id, { status: 'SENT', updatedAt: seen.updatedAt });
+      const { body: now } = await call('GET', `/invoices/${seen.id}`, A.admin.token);
+      const again = await patchInv(seen.id, { status: 'SENT', updatedAt: now.updatedAt });
+      return `${r.status} ${r.body.message}, still ${now.status} ${Number(now.totalAmount).toFixed(2)}, then ${again.status} ${again.body.status}`;
+    });
+  tc('I-32', 'updatedAt that cannot be read; then a readable one with a note on a sent invoice', '400 400 400 400, then 200', async () => {
+    const { body } = await create({ status: 'SENT' });
+    const bad = await statuses(['soon', '', 5, null].map(updatedAt => patchInv(body.id, { internalNotes: 'x', updatedAt })));
+    return `${bad}, then ${(await patchInv(body.id, { internalNotes: 'x', updatedAt: body.updatedAt })).status}`;
+  });
+  tc('I-33', 'Audit log of a first invoice (new deal) and of an edit',
+    'OPPORTUNITY_CREATED Professional Services, INVOICE_CREATED names the deal, INVOICE_UPDATED '
+    + '{"invoiceDate":"2026-03-10","dueDate":null,"taxPercentage":"0","discount":"0","otherCharges":"0"} > '
+    + '{"invoiceDate":"2026-03-11","dueDate":"2026-03-20","taxPercentage":"18","discount":"5","otherCharges":"7"}', async () => {
+      const C = await mkOrg();
+      const { body } = await create({ opportunityId: undefined, leadId: C.noCompany.id, billingName: 'Neg Enterprises', invoiceDate: '2026-03-10' }, C.admin.token);
+      await patchInv(body.id, { invoiceDate: '2026-03-11', dueDate: '2026-03-20', taxPercentage: 18, discount: 5, otherCharges: 7 }, C.admin.token);
+      const entry = async (eventType: string, entityId: string) =>
+        (await prisma.auditLog.findFirst({ where: { tenantId: C.tenantId, eventType, entityId } }))?.payload as any;
+      const deal = await entry('OPPORTUNITY_CREATED', body.opportunityId);
+      const made = await entry('INVOICE_CREATED', body.id);
+      const edit = await entry('INVOICE_UPDATED', body.id);
+      const part = (s: any) => JSON.stringify({
+        invoiceDate: s.invoiceDate?.slice(0, 10), dueDate: s.dueDate?.slice(0, 10) ?? null,
+        taxPercentage: s.taxPercentage, discount: s.discount, otherCharges: s.otherCharges,
+      });
+      return `OPPORTUNITY_CREATED ${deal?.leadId === C.noCompany.id ? deal.title : 'missing'}, `
+        + `INVOICE_CREATED ${made.opportunityId === body.opportunityId ? 'names the deal' : 'without the deal'}, `
+        + `INVOICE_UPDATED ${part(edit.previous)} > ${part(edit.new)}`;
+    });
 });
 
 describe('Payments', () => {
@@ -563,4 +605,58 @@ describe('Books', () => {
         (SELECT COALESCE(SUM(p.amount), 0) FROM "Payment" p WHERE p."invoiceId" = i.id AND p.status = 'RECEIVED' AND p."deletedAt" IS NULL)`;
     return `${n} below zero`;
   });
+
+  /** Four clients in the recycle bin, each with a contact: a deal, a deleted deal, a deleted case, nothing. */
+  const binned = async () => {
+    const C = await mkOrg();
+    const deletedAt = new Date(Date.now() - 30 * 86_400_000);
+    const free = await prisma.lead.create({ data: { tenantId: C.tenantId, firstName: 'Free', lastName: 'Client', ownerId: C.execA.id } });
+    await prisma.opportunity.update({ where: { id: C.otherOpp.id }, data: { deletedAt } });
+    await prisma.docCase.updateMany({ where: { leadId: C.noCompany.id }, data: { deletedAt } });
+    const ids = [C.lead.id, C.otherLead.id, C.noCompany.id, free.id];
+    for (const leadId of ids) await prisma.contact.create({ data: { tenantId: C.tenantId, leadId, firstName: 'C', lastName: 'C' } });
+    await prisma.lead.updateMany({ where: { id: { in: ids } }, data: { deletedAt } });
+    const left = async () => `${await prisma.lead.count({ where: { id: { in: ids } } })} clients and `
+      + `${await prisma.contact.count({ where: { leadId: { in: ids }, deletedAt: null } })} contacts left`;
+    return { C, ids, free, left };
+  };
+  tc('B-03', 'Nightly recycle bin clean-up with billed clients in it', 'ran, 3 clients and 3 contacts left', async () => {
+    const { left } = await binned();
+    const { lead } = await new RecycleBinCleanupService(appPrisma as any).purgeExpired();
+    return `${lead! >= 1 ? 'ran' : 'FAILED'}, ${await left()}`;
+  });
+  tc('B-04', 'Permanently delete four clients at once, three of them with a deal or a case', '200 count 1, 3 clients and 3 contacts left', async () => {
+    const { C, ids, left } = await binned();
+    const r = await call('POST', '/leads/bulk-permanent-delete', C.admin.token, { ids });
+    return `${r.status} count ${r.body.data?.count}, ${await left()}`;
+  });
+  tc('B-05', 'Permanently delete the same four one by one', '400 400 400 204, 3 clients and 3 contacts left, plain sentence', async () => {
+    const { C, ids, left } = await binned();
+    const rs = [];
+    for (const id of ids) rs.push(await call('DELETE', `/leads/${id}/permanent`, C.admin.token));
+    const plain = rs[0]!.body?.message === 'This client has a deal, an invoice or a documentation case, so it cannot be deleted permanently.';
+    return `${rs.map(r => r.status).join(' ')}, ${await left()}, ${plain ? 'plain sentence' : rs[0]!.body?.message}`;
+  });
+  tc('B-06', 'The billing check lists payments on a deleted invoice, a pending payment of 0 and a repeated number',
+    'deleted: refunded; pending 0: failed; cancelled twin: no action; sent twin: reissue', async () => {
+      const C = await mkOrg();
+      const inv = (data: object) => prisma.invoice.create({ data: {
+        tenantId: C.tenantId, opportunityId: C.opp.id, amount: 100, totalAmount: 100, status: 'SENT', ...data,
+      } });
+      const payment = (invoiceId: string, data: object) => prisma.payment.create({ data: { tenantId: C.tenantId, invoiceId, amount: 100, method: 'CASH', ...data } });
+      const gone = await inv({ deletedAt: new Date() });
+      const p = await payment(gone.id, { status: 'RECEIVED' });
+      const zero = await inv({});
+      await payment(zero.id, { status: 'PENDING', amount: 0 });
+      const twins = [await inv({ invoiceNumber: 'T-1', status: 'CANCELLED' }), await inv({ invoiceNumber: 't-1' })];
+      const rows = await prisma.$queryRawUnsafe<Array<{ invoice_id: string; problem: string; proposed_correction: string }>>(
+        fs.readFileSync('scripts/billing-check.sql', 'utf8'));
+      const fix = (id: string, problem: RegExp) =>
+        rows.filter(r => r.invoice_id === id && problem.test(r.problem)).map(r => r.proposed_correction).join(' | ');
+      const says = (text: string, pattern: RegExp, word: string) => pattern.test(text) ? word : `"${text}"`;
+      return `deleted: ${says(fix(gone.id, new RegExp(`^Payment ${p.id} .*deleted invoice`)), /mark this entry as refunded/, 'refunded')}; `
+        + `pending 0: ${says(fix(zero.id, /amount of/), /mark this entry as failed/, 'failed')}; `
+        + `cancelled twin: ${says(fix(twins[0]!.id, /more than once/), /^No action needed/, 'no action')}; `
+        + `sent twin: ${says(fix(twins[1]!.id, /more than once/), /^Renumber the drafts; cancel and reissue/, 'reissue')}`;
+    });
 });
