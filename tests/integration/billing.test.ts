@@ -325,7 +325,7 @@ describe('Invoices', () => {
     return `${s}, ${await prisma.invoice.count({ where: { tenantId: C.tenantId } })} invoices`;
   });
   tc('I-31', 'Send a draft whose amount someone else raised meanwhile; open it again and send',
-    '409 Someone else changed this invoice. Close this and open it again., still DRAFT 1000000.00, then 200 SENT', async () => {
+    '409 This invoice was changed after you opened it. Close this and open it again., still DRAFT 1000000.00, then 200 SENT', async () => {
       const { body: seen } = await create();
       await patchInv(seen.id, { amount: 1000000 });
       const r = await patchInv(seen.id, { status: 'SENT', updatedAt: seen.updatedAt });

@@ -355,7 +355,7 @@ export class InvoiceService {
       await lockInvoice(tx, tenantId, id);
       const existing = await loadInvoice(tx, tenantId, id, leadScope);
       if (seen && seen.getTime() !== existing.updatedAt.getTime()) {
-        throw new DuplicateResourceError('Someone else changed this invoice. Close this and open it again.');
+        throw new DuplicateResourceError('This invoice was changed after you opened it. Close this and open it again.');
       }
       const current = settle(existing);
 
