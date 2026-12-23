@@ -29,8 +29,9 @@ problems AS (
         FROM "Invoice") d
   WHERE "invoiceNumber" IS NOT NULL AND uses > 1
   UNION ALL
-  SELECT id, 'Draft with a total of zero or less', 'Correct the amount or discount, or delete the draft'
-  FROM money WHERE "deletedAt" IS NULL AND status = 'DRAFT' AND "totalAmount" <= 0
+  SELECT id, 'Total of zero or less',
+    CASE WHEN status = 'DRAFT' THEN 'Correct the amount or discount, or delete the draft' ELSE 'Cancel and reissue the invoice' END
+  FROM money WHERE "deletedAt" IS NULL AND status <> 'CANCELLED' AND "totalAmount" <= 0
   UNION ALL
   SELECT id, 'Total differs from amount - discount + tax + charges', 'Cancel and reissue the invoice'
   FROM money WHERE "deletedAt" IS NULL AND "totalAmount" <>
