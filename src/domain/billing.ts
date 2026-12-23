@@ -25,11 +25,13 @@ export function parsePercent(value: unknown, label: string): Money {
 /** Years 1900-2999 only, so nothing the database cannot store gets through. */
 export function parseDay(value: unknown, label: string): Date {
   const match = typeof value === 'string' ? /^((?:19|2\d)\d\d-\d\d-\d\d)(T.*)?$/.exec(value) : null;
-  const date = value instanceof Date ? value : new Date(match ? (value as string) : NaN);
+  // The written day is the day meant: a time or offset must not move it.
+  const day = new Date(match ? `${match[1]}T00:00:00.000Z` : NaN);
   // JavaScript rolls 30 February over into March; refuse it instead.
-  const realDay = !match || new Date(`${match[1]}T00:00:00Z`).toJSON()?.startsWith(match[1]!);
-  if (isNaN(date.getTime()) || !realDay) throw new ValidationError(`${label} must be a valid date.`);
-  return date;
+  if (!match || isNaN(Date.parse(match[0])) || !day.toJSON()?.startsWith(match[1]!)) {
+    throw new ValidationError(`${label} must be a valid date.`);
+  }
+  return day;
 }
 
 export function parseText(value: unknown, label: string, max: number): string | undefined {
@@ -72,6 +74,9 @@ export function totals(amount: Money, taxPercentage: Money, discount: Money, oth
   if (totalAmount.gte('1e16')) throw new ValidationError('Total is too large.');
   return { taxAmount, totalAmount };
 }
+
+/** A status as a person would say it: PARTIALLY_PAID is "partially paid". */
+export const statusWords = (status: string) => status.toLowerCase().replace('_', ' ');
 
 /** Stored dates are UTC midnight of their calendar day. */
 export const utcDay = (day: Date) => day.toISOString().slice(0, 10);

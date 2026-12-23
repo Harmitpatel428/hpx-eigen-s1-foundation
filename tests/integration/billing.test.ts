@@ -267,6 +267,55 @@ describe('Invoices', () => {
     const { data } = (await call('GET', '/invoices?status=PARTIALLY_PAID', A.admin.token)).body;
     return `${data.some((i: any) => i.id === id) ? 'found' : 'not found'}, ${data.every((i: any) => Number(i.balance) > 0 && i.status === 'PARTIALLY_PAID') ? 'all PARTIALLY_PAID' : 'mixed'}`;
   });
+  /** A draft as the old code could leave it: written straight to the database. */
+  const storedDraft = (data: Partial<Prisma.InvoiceUncheckedCreateInput> = {}) => prisma.invoice.create({ data: {
+    tenantId: A.tenantId, opportunityId: A.opp.id, amount: 1000, totalAmount: 1000, status: 'DRAFT', ...data,
+  } });
+  tc('I-22', 'Send an old draft whose stored total is below zero', '400, still DRAFT -500.00', async () => {
+    const { id } = await storedDraft({ discount: 1500, totalAmount: -500, billingName: 'Asha Traders' });
+    const r = await patchInv(id, { status: 'SENT' });
+    const row = await prisma.invoice.findUniqueOrThrow({ where: { id } });
+    await prisma.invoice.delete({ where: { id } });
+    return `${r.status}, still ${row.status} ${row.totalAmount.toFixed(2)}`;
+  });
+  tc('I-23', 'After a hand-typed INV-999999999999999, automatic numbers never repeat', '201 201 409', async () => {
+    const C = await mkOrg();
+    const make = (body: object = {}) => create({ opportunityId: C.opp.id, ...body }, C.admin.token);
+    return statuses([await make({ invoiceNumber: 'INV-999999999999999' }), await make(), await make()].map(r => Promise.resolve(r)));
+  });
+  tc('I-24', 'A date sent with a time and offset keeps the written day', '2026-03-10 due 2026-03-11', async () => {
+    const { body } = await create({ invoiceDate: '2026-03-10T00:00:00+05:30', dueDate: '2026-03-11T00:00:00+05:30' });
+    return `${String(body.invoiceDate).slice(0, 10)} due ${String(body.dueDate).slice(0, 10)}`;
+  });
+  tc('I-25', 'A refused status change is explained without status codes', '400 plain, 400 plain', async () => {
+    const paid = await sent(); await pay(paid, 10);
+    const done = await sent(); const p = await pay(done, 10); await patchPay(p.body.id, { status: 'REFUNDED' });
+    const say = (r: { status: number; body: any }) =>
+      `${r.status} ${/[A-Z]{4}|_/.test(r.body.message) ? r.body.message : 'plain'}`;
+    return `${say(await patchInv(paid, { status: 'DRAFT' }))}, ${say(await patchPay(p.body.id, { status: 'RECEIVED' }))}`;
+  });
+  tc('I-26', 'Cancel while a cheque is pending', '400, SENT', async () => {
+    const id = await sent(); await pay(id, 100, { status: 'PENDING' });
+    const r = await patchInv(id, { status: 'CANCELLED' });
+    return `${r.status}, ${(await prisma.invoice.findUniqueOrThrow({ where: { id } })).status}`;
+  });
+  tc('I-27', 'Send an old draft that has no billing name, for a client with no company', '400 Enter the billing name', async () => {
+    const lead = await prisma.lead.create({ data: { tenantId: A.tenantId, firstName: 'No', lastName: 'Name', ownerId: A.execA.id } });
+    const deal = await prisma.opportunity.create({ data: { tenantId: A.tenantId, leadId: lead.id, ownerId: A.execA.id, title: 'x', value: 1 } });
+    const { id } = await storedDraft({ opportunityId: deal.id });
+    const r = await patchInv(id, { status: 'SENT' });
+    return `${r.status} ${String(r.body.message).slice(0, 22)}`;
+  });
+  tc('I-28', 'Send dueDate: null to clear the due date', '200 cleared', async () => {
+    const r = await patchInv(await sent(100, { dueDate: daysFromNow(5) }), { dueDate: null });
+    return `${r.status} ${r.body.dueDate === null ? 'cleared' : r.body.dueDate}`;
+  });
+  tc('I-29', 'Take another invoice number by editing, and by changing only the letter case', '409 409', async () => {
+    const invoiceNumber = `Y-${uid().slice(0, 8)}`;
+    await create({ invoiceNumber });
+    const { body } = await create();
+    return `${(await patchInv(body.id, { invoiceNumber })).status} ${(await create({ invoiceNumber: invoiceNumber.toLowerCase() })).status}`;
+  });
 });
 
 describe('Payments', () => {
@@ -341,6 +390,12 @@ describe('Payments', () => {
     const inv = await prisma.invoice.findUniqueOrThrow({ where: { id } });
     return row?.invoice?.invoiceNumber === inv.invoiceNumber ? 'INV number shown' : 'only an internal id';
   });
+  tc('P-18', 'Delete a refunded payment', '400, still stored', async () => {
+    const id = await sent(); const p = await pay(id, 100); await patchPay(p.body.id, { status: 'REFUNDED' });
+    const r = await call('DELETE', `/payments/${p.body.id}`, A.admin.token);
+    const row = await prisma.payment.findUniqueOrThrow({ where: { id: p.body.id } });
+    return `${r.status}, ${row.deletedAt ? 'deleted' : 'still stored'}`;
+  });
 });
 
 describe('Safety', () => {
@@ -382,6 +437,15 @@ describe('Safety', () => {
       if (inv.status === 'CANCELLED' && inv.payments.some(p => p.status === 'RECEIVED')) bad++;
     }
     return bad ? `${bad} cancelled invoices hold money` : 'no cancelled invoice holds money';
+  });
+  tc('S-08', 'One payment request key used on two invoices at once', '201 409', async () => {
+    const ids = [await sent(), await sent()]; const idempotencyKey = uid();
+    const rs = await Promise.all(ids.map(id => pay(id, 100, { idempotencyKey })));
+    return rs.map(r => r.status).sort().join(' ');
+  });
+  tc('S-09', 'Reuse an invoice request key for a different amount', '201 409', async () => {
+    const idempotencyKey = uid();
+    return `${(await create({ idempotencyKey })).status} ${(await create({ idempotencyKey, amount: 5 })).status}`;
   });
 });
 

@@ -4,7 +4,7 @@ import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '
 import { BILLING_TX, lockInvoice, UserContext } from './invoice.service';
 import { orNotFound } from '../utils/atomic-scope';
 import {
-  formatInr, isFutureDay, parseDay, parseMoney, parseText, parseUuid, settle, today, utcDay,
+  formatInr, isFutureDay, parseDay, parseMoney, parseText, parseUuid, settle, statusWords, today, utcDay,
 } from '../domain/billing';
 
 /** Payment → invoice → opportunity filter; `leadScope` from parentLeadScope ({} = Organization Admin, unchanged). */
@@ -150,7 +150,7 @@ export class PaymentService {
       return payment;
     }, BILLING_TX).catch((err) => {
       // The same key sent for two invoices at once: each holds its own row lock, the index decides.
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+      if (idempotencyKey && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         throw new DuplicateResourceError('This request was already used for a different payment.');
       }
       throw err;
@@ -225,7 +225,9 @@ export class PaymentService {
       const status = requested ?? existing.status;
       const statusChanged = status !== existing.status;
       if (statusChanged && !NEXT_STATUS[existing.status]?.includes(status)) {
-        throw new ValidationError(`A payment that is ${existing.status} cannot be changed to ${status}.`);
+        throw new ValidationError(
+          `This payment is ${statusWords(existing.status)}, so it cannot be marked as ${statusWords(status)}.`,
+        );
       }
 
       const amountChanged = !!amount && !amount.equals(existing.amount);

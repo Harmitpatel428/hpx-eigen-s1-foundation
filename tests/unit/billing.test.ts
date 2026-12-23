@@ -1,7 +1,7 @@
 /** Billing rules the HTTP log cannot reach: clock edges, rounding, and rows written by the old code. */
 import { describe, it, expect } from '@jest/globals';
 import { Prisma } from '@prisma/client';
-import { formatInr, isFutureDay, settle, totals } from '../../src/domain/billing';
+import { formatInr, isFutureDay, parseDay, settle, totals } from '../../src/domain/billing';
 
 const D = (v: number | string) => new Prisma.Decimal(v);
 const oneAmIndia = new Date('2026-12-22T19:30:00.000Z'); // 01:00 on 23 December in India
@@ -18,6 +18,12 @@ describe('billing rules', () => {
   it('is overdue from the day after the due day, by the Indian calendar', () => {
     expect(settle(invoice({ dueDate: day('2026-12-22') }), oneAmIndia).status).toBe('OVERDUE');
     expect(settle(invoice({ dueDate: day('2026-12-23') }), oneAmIndia).status).toBe('SENT');
+  });
+
+  it('keeps the written calendar day of a date sent with a time', () => {
+    expect(parseDay('2026-12-23T00:00:00+05:30', 'd')).toEqual(day('2026-12-23'));
+    expect(() => parseDay('2026-02-30', 'd')).toThrow();
+    expect(() => parseDay('2026-12-23Tnoon', 'd')).toThrow();
   });
 
   it('rounds half a paisa up', () => {

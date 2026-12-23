@@ -4,7 +4,7 @@ import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '
 import { orNotFound } from '../utils/atomic-scope';
 import {
   parseBillingName, parseDay, parseMoney, parsePercent, parseText, parseUuid,
-  settle, today, totals, usableName, utcDay,
+  settle, statusWords, today, totals, usableName, utcDay,
 } from '../domain/billing';
 
 export interface UserContext {
@@ -225,13 +225,15 @@ export class InvoiceService {
       const billingName = typedName ?? usableName(lead.company) ?? usableName(contact?.company);
       if (!billingName) throw new ValidationError(NO_BILLING_NAME);
 
-      if (typedNumber) await assertNumberFree(tx, tenantId, typedNumber);
+      // The automatic one is checked too: past 15 digits it can no longer be counted up.
+      const number = typedNumber ?? await nextNumber(tx, tenantId);
+      await assertNumberFree(tx, tenantId, number);
 
       const { id, invoiceNumber } = await tx.invoice.create({
         data: {
           tenantId,
           opportunityId: (deal ?? await createDeal(tx, ctx, lead)).id,
-          invoiceNumber: typedNumber ?? await nextNumber(tx, tenantId),
+          invoiceNumber: number,
           invoiceDate,
           dueDate,
           amount,
@@ -330,7 +332,9 @@ export class InvoiceService {
           }
           status = requested;
         } else {
-          throw new ValidationError(`An invoice that is ${current.status} cannot be changed to ${requested}.`);
+          throw new ValidationError(
+            `This invoice is ${statusWords(current.status)}, so it cannot be marked as ${statusWords(requested)}.`,
+          );
         }
       }
 
@@ -351,9 +355,10 @@ export class InvoiceService {
         }
       }
 
-      // Stored totals are recalculated only when a money field is sent, never on an issued invoice.
+      // A draft's totals are recalculated when a money field is sent and when it is issued, so an
+      // old draft cannot go out with whatever total was stored. Issued invoices are never recalculated.
       const zero = new Prisma.Decimal(0);
-      const money = given('amount', 'taxPercentage', 'discount', 'otherCharges')
+      const money = status === InvoiceStatus.SENT || given('amount', 'taxPercentage', 'discount', 'otherCharges')
         ? totals(
             amount ?? existing.amount,
             taxPercentage ?? existing.taxPercentage ?? zero,

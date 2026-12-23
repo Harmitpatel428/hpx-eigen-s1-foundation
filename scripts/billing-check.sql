@@ -14,7 +14,7 @@ problems AS (
   FROM money WHERE "deletedAt" IS NULL AND status = 'PAID' AND "totalAmount" > received
   UNION ALL
   SELECT id, 'Received more than the total', 'Refund the extra payment to the client'
-  FROM money WHERE "deletedAt" IS NULL AND received > "totalAmount"
+  FROM money WHERE "deletedAt" IS NULL AND received > 0 AND received > "totalAmount"
   UNION ALL
   SELECT id, 'Cancelled but still holding money', 'Refund the payments'
   FROM money WHERE "deletedAt" IS NULL AND status = 'CANCELLED' AND received > 0
@@ -24,10 +24,13 @@ problems AS (
   UNION ALL
   -- Deleted invoices are counted: they keep their numbers.
   SELECT id, 'Invoice number used more than once',
-    'Give all but one of them a new number'
+    'Renumber the drafts; cancel and reissue the sent ones'
   FROM (SELECT id, "invoiceNumber", count(*) OVER (PARTITION BY "tenantId", lower("invoiceNumber")) AS uses
         FROM "Invoice") d
   WHERE "invoiceNumber" IS NOT NULL AND uses > 1
+  UNION ALL
+  SELECT id, 'Draft with a total of zero or less', 'Correct the amount or discount, or delete the draft'
+  FROM money WHERE "deletedAt" IS NULL AND status = 'DRAFT' AND "totalAmount" <= 0
   UNION ALL
   SELECT id, 'Total differs from amount - discount + tax + charges', 'Cancel and reissue the invoice'
   FROM money WHERE "deletedAt" IS NULL AND "totalAmount" <>
