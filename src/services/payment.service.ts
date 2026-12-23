@@ -1,7 +1,7 @@
 import { PrismaClient, PaymentMethod, Prisma, PaymentStatus, InvoiceStatus } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
-import { BILLING_TX, lockInvoice, UserContext } from './invoice.service';
+import { BILLING_TX, lockInvoice, shownBillingName, UserContext } from './invoice.service';
 import { orNotFound } from '../utils/atomic-scope';
 import {
   formatInr, isFutureDay, parseDay, parseMoney, parseText, parseUuid, sameAsStored, SAVED_DIFFERENTLY, settle, statusWords, today, utcDay,
@@ -12,8 +12,19 @@ const viaInvoice = (leadScope: Prisma.OpportunityWhereInput) =>
   ({ invoice: { is: { opportunity: { is: leadScope } } } });
 
 const INCLUDE = {
-  invoice: { select: { id: true, invoiceNumber: true, billingName: true } },
+  invoice: {
+    select: {
+      id: true, invoiceNumber: true, billingName: true,
+      opportunity: { select: { lead: { select: { company: true } } } },
+    },
+  },
 } satisfies Prisma.PaymentInclude;
+
+/** A payment as answered: its invoice's number and billing name, nothing else of the client. */
+function view({ invoice, ...payment }: Prisma.PaymentGetPayload<{ include: typeof INCLUDE }>) {
+  const { id, invoiceNumber } = invoice;
+  return { ...payment, invoice: { id, invoiceNumber, billingName: shownBillingName(invoice) } };
+}
 
 /** Request body: nothing in it is trusted until parsed. */
 export type PaymentInput = Record<string, unknown>;
@@ -118,7 +129,7 @@ export class PaymentService {
           const stored = (await tx.payment.findFirst({ where: { id: same.id, tenantId }, include: INCLUDE }))!;
           const sent = { amount, method: typedMethod, status: typedStatus, paidAt: typedPaidAt, ...details };
           if (!sameAsStored(sent, stored)) throw new DuplicateResourceError(SAVED_DIFFERENTLY);
-          return stored;
+          return view(stored);
         }
       }
 
@@ -151,7 +162,7 @@ export class PaymentService {
         payload: { invoiceId, amount, method, status },
       });
 
-      return payment;
+      return view(payment);
     }, BILLING_TX).catch((err) => {
       // The same key sent for two invoices at once: each holds its own row lock, the index decides.
       if (idempotencyKey && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
@@ -166,7 +177,7 @@ export class PaymentService {
     filters?: { invoiceId?: string; method?: PaymentMethod },
     leadScope: Prisma.OpportunityWhereInput = {},
   ) {
-    return this.prisma.payment.findMany({
+    const payments = await this.prisma.payment.findMany({
       where: {
         tenantId: ctx.tenantId,
         deletedAt: { equals: null },
@@ -177,6 +188,7 @@ export class PaymentService {
       orderBy: { createdAt: 'desc' },
       include: INCLUDE,
     });
+    return payments.map(view);
   }
 
   async getPaymentById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}) {
@@ -188,7 +200,7 @@ export class PaymentService {
     if (!payment) {
       throw new ResourceNotFoundError();
     }
-    return payment;
+    return view(payment);
   }
 
   /** Lock the payment's invoice row, then read the payment again. */
@@ -270,7 +282,7 @@ export class PaymentService {
         payload: { previous: snapshot(existing), new: snapshot(updated) },
       });
 
-      return updated;
+      return view(updated);
     }, BILLING_TX);
   }
 

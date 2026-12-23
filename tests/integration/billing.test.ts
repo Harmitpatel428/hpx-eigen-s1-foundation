@@ -406,6 +406,15 @@ describe('Payments', () => {
     await prisma.payment.delete({ where: { id: old.id } });
     return `${r.status}, ${after.split(',')[0]}, ${row.deletedAt ? 'deleted' : 'still stored'}`;
   });
+  tc('P-20', 'An invoice with no stored billing name is named the same on both screens, and nothing else of the client', 'Asha Traders, Asha Traders, only id/invoiceNumber/billingName', async () => {
+    const id = await sent(); const p = await pay(id, 10);
+    await prisma.invoice.update({ where: { id }, data: { billingName: null } });
+    const row = (await call('GET', `/payments?invoiceId=${id}`, A.admin.token)).body.data.find((x: any) => x.id === p.body.id);
+    const one = (await call('GET', `/payments/${p.body.id}`, A.admin.token)).body;
+    const inv = (await call('GET', '/invoices', A.admin.token)).body.data.find((x: any) => x.id === id);
+    const keys = Object.keys(one.invoice).join('/');
+    return `${row.invoice.billingName}, ${inv.billingName}, only ${keys}`;
+  });
 });
 
 describe('Safety', () => {

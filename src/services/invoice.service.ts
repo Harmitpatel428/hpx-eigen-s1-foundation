@@ -31,6 +31,12 @@ const INCLUDE = {
 
 type InvoiceRow = Prisma.InvoiceGetPayload<{ include: typeof INCLUDE }>;
 
+/** The name both screens print: the stored one, else (rows older than the column) the client's company. */
+export const shownBillingName = (invoice: {
+  billingName: string | null;
+  opportunity: { lead: { company: string | null } };
+}) => invoice.billingName ?? usableName(invoice.opportunity.lead.company) ?? null;
+
 /** The invoice plus its worked-out status and money. */
 function withMoney(invoice: InvoiceRow) {
   const money = settle(invoice);
@@ -40,7 +46,7 @@ function withMoney(invoice: InvoiceRow) {
     paidAmount: money.paidAmount.toFixed(2),
     refundedAmount: money.refundedAmount.toFixed(2),
     balance: money.balance.toFixed(2),
-    billingName: invoice.billingName ?? usableName(invoice.opportunity.lead.company) ?? null,
+    billingName: shownBillingName(invoice),
   };
 }
 
