@@ -52,8 +52,9 @@ const mkLead = (tenantId: string, d: Partial<Prisma.LeadUncheckedCreateInput> = 
   prisma.lead.create({ data: { tenantId, firstName: 'O', lastName: 'V', ...d } });
 const mkHandoff = (tenantId: string, leadId: string, handoffState: HandoffState, acceptedAt: Date | null) =>
   prisma.docCase.create({ data: { tenantId, leadId, createdBy: uid(), handoffState, acceptedAt } });
-const disqualifiedOn = (tenantId: string, leadId: string, at: Date) =>
-  prisma.leadActivity.create({ data: { tenantId, leadId, type: 'STAGE_CHANGE', subject: 'Stage changed', metadata: { from: 'NEW', to: 'DISQUALIFIED' }, createdAt: at } });
+const movedOn = (tenantId: string, leadId: string, to: LeadStage, at: Date) =>
+  prisma.leadActivity.create({ data: { tenantId, leadId, type: 'STAGE_CHANGE', subject: 'Stage changed', metadata: { from: 'NEW', to }, createdAt: at } });
+const disqualifiedOn = (tenantId: string, leadId: string, at: Date) => movedOn(tenantId, leadId, LeadStage.DISQUALIFIED, at);
 
 const ADMIN = ['lead:view', 'opportunity:view', 'doc:view', 'doc:case:view-all', 'process:view', 'process:case:view-all'];
 const SALES = ['lead:view', 'opportunity:view'];
@@ -118,7 +119,7 @@ describe('GET /dashboard/metrics', () => {
     const { pipelineByStage, ...d } = r.body.data;
     expect(d).toEqual({
       pipelineValue: 3900.5, activeDeals: 4, dealsWithoutValue: 1,
-      wonCount: 2, lostCount: 2, winRate: 50, avgVelocityDays: 15, currency: 'INR',
+      wonCount: 2, wonValue: 9000, wonWithoutValue: 1, lostCount: 2, winRate: 50, avgVelocityDays: 15, currency: 'INR',
     });
     expect(Object.fromEntries(pipelineByStage.map((s: any) => [s.stage, [s.count, s.value]])))
       .toEqual({ NEW: [2, 1400], QUALIFIED: [1, 2500.5], FOLLOW_UP: [1, 0] });
@@ -126,15 +127,15 @@ describe('GET /dashboard/metrics', () => {
 
   it('gives a Sales Executive only their own leads', async () => {
     const d = (await get('/dashboard/metrics', exec.token)).body.data;
-    expect([d.activeDeals, d.pipelineValue, d.dealsWithoutValue, d.wonCount, d.lostCount, d.winRate, d.avgVelocityDays])
-      .toEqual([1, 1000, 0, 1, 0, 100, 10]);
+    expect([d.activeDeals, d.pipelineValue, d.dealsWithoutValue, d.wonCount, d.wonValue, d.wonWithoutValue, d.lostCount, d.winRate, d.avgVelocityDays])
+      .toEqual([1, 1000, 0, 1, 9000, 0, 0, 100, 10]);
   });
 
   it('says "unknown" (null), not 0, when nothing has closed', async () => {
     const t = await mkTenant();
     const d = (await get('/dashboard/metrics', (await mkActor(t, SALES, true)).token)).body.data;
     expect(d).toEqual({
-      pipelineValue: 0, activeDeals: 0, dealsWithoutValue: 0, wonCount: 0, lostCount: 0,
+      pipelineValue: 0, activeDeals: 0, dealsWithoutValue: 0, wonCount: 0, wonValue: 0, wonWithoutValue: 0, lostCount: 0,
       winRate: null, avgVelocityDays: null, currency: 'INR', pipelineByStage: [],
     });
   });
@@ -150,9 +151,27 @@ describe('GET /dashboard/metrics', () => {
     const t = await mkTenant();
     const other = await mkActor(t, ADMIN, true);
     await mkLead(t.id, { expectedValue: 77 });
+    await mkHandoff(t.id, (await mkLead(t.id, { expectedValue: 55 })).id, 'ACCEPTED', ago(1));
     const d = (await get('/dashboard/metrics', other.token)).body.data;
-    expect([d.pipelineValue, d.activeDeals]).toEqual([77, 1]);
-    expect((await get('/dashboard/metrics', admin.token)).body.data.pipelineValue).toBe(3900.5);
+    expect([d.pipelineValue, d.activeDeals, d.wonValue]).toEqual([77, 1, 55]);
+    const mine = (await get('/dashboard/metrics', admin.token)).body.data;
+    expect([mine.pipelineValue, mine.wonValue]).toEqual([3900.5, 9000]);
+  });
+
+  it('counts days in stage from the last move into it, or from creation when the lead never moved', async () => {
+    const t = await mkTenant();
+    const boss = await mkActor(t, SALES, true);
+    const own = await mkActor(t, SALES);
+    const moved = await mkLead(t.id, { stage: LeadStage.FOLLOW_UP, createdAt: ago(30) });
+    await movedOn(t.id, moved.id, LeadStage.QUALIFIED, ago(20));
+    await movedOn(t.id, moved.id, LeadStage.FOLLOW_UP, ago(4));
+    await mkLead(t.id, { stage: LeadStage.FOLLOW_UP, createdAt: ago(10), ownerId: own.id });
+    // Won: no longer waiting in a stage.
+    await mkHandoff(t.id, (await mkLead(t.id, { stage: LeadStage.FOLLOW_UP, createdAt: ago(80) })).id, 'ACCEPTED', ago(1));
+
+    const days = async (a: Actor) => (await get('/dashboard/metrics', a.token)).body.data.pipelineByStage.map((s: any) => [s.stage, s.count, s.avgDaysInStage]);
+    expect(await days(boss)).toEqual([['FOLLOW_UP', 2, 7]]);
+    expect(await days(own)).toEqual([['FOLLOW_UP', 1, 10]]);
   });
 });
 

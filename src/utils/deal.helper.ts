@@ -1,5 +1,5 @@
 /**
- * A "deal" on Overview is a lead. This is the only definition: the figures (GET /dashboard/metrics)
+ * A "deal" on Overview and Pipeline is a lead. This is the only definition: the figures (GET /dashboard/metrics)
  * and the lists their cards open (GET /leads?deal=) both use it, so they cannot disagree.
  *
  * - won:  Documentation accepted the lead's handoff (DocCase.handoffState ACCEPTED, dated acceptedAt).
