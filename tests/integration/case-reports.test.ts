@@ -5,12 +5,9 @@ import 'dotenv/config';
 import * as crypto from 'crypto';
 import * as http from 'http';
 import * as jwt from 'jsonwebtoken';
-import { Router } from 'express';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
 import { PrismaClient, ScopeType, UserStatus, CaseFieldType, CaseFieldStatus, CaseTypeStatus, CaseStageSlaState } from '@prisma/client';
 import { createDocumentationRouter } from '../../src/routes/documentation.router';
-import { createDashboardRouter } from '../../src/routes/dashboard.router';
-import { authMiddleware } from '../../src/middleware/auth.middleware';
 import { PermissionService } from '../../src/services/permission.service';
 import { makeApp, startServer, makeReq, provisionTenant, cleanupTenants, ProvisionedTenant, uid } from './_shared/case-field-harness';
 
@@ -26,6 +23,7 @@ let other: ProvisionedTenant;
 let disabledTok: string;
 let full: string;   // doc:view + case-timeline:view
 let docOnly: string; // doc:view only
+let viewAll: string; // doc:view + doc:case:view-all
 const tracked: string[] = [];
 let selF: string, textF: string, optA: string, optB: string;
 
@@ -65,8 +63,8 @@ beforeAll(async () => {
   t = await provisionTenant(prisma, permissionService, { engineEnabled: true });
   other = await provisionTenant(prisma, permissionService, { engineEnabled: true });
   tracked.push(t.tenantId, other.tenantId);
-  // In the tenant's department: the dashboard's cross-department gate rejects a null-department non-admin.
-  full = await actor(t.tenantId, ['doc:view', 'case-timeline:view'], t.deptId);
+  full = await actor(t.tenantId, ['doc:view', 'case-timeline:view']);
+  viewAll = await actor(t.tenantId, ['doc:view', 'doc:case:view-all']);
   docOnly = await actor(t.tenantId, ['doc:view']);
   const off = await provisionTenant(prisma, permissionService, { engineEnabled: false });
   tracked.push(off.tenantId);
@@ -102,12 +100,8 @@ beforeAll(async () => {
   (globalThis as any).__nonReportSel = nonReportSel;
   (globalThis as any).__otherSel = otherSel;
 
-  // dashboard behind the same auth the real mount applies
-  const dash = Router();
-  dash.use(authMiddleware, createDashboardRouter(prisma));
   const app = makeApp([
     ['/api/v1/documentation', createDocumentationRouter(prisma)],
-    ['/api/v1/dashboard', dash],
   ]);
   const started = await startServer(app);
   server = started.server;
@@ -186,13 +180,15 @@ describe('cases-by-option', () => {
   });
 });
 
-describe('dashboard metrics', () => {
-  it('overdueStages / atRiskStages match fixture (tenant-scoped)', async () => {
-    const res = await fetch(`${baseUrl}/api/v1/dashboard/metrics`, { headers: { Authorization: `Bearer ${full}`, 'X-Department-Id': t.deptId } });
-    const body: any = await res.json();
-    expect(res.status).toBe(200);
-    expect(body.data.overdueStages).toBe(3);
-    expect(body.data.atRiskStages).toBe(1);
-    expect(body.data.activeDrafts).toBe(0);
+describe('documentation dashboard stage counts', () => {
+  const stages = async (token: string) => {
+    const r = await req('GET', '/api/v1/documentation/dashboard', { token });
+    return [r.status, r.body.data.overdueStages, r.body.data.atRiskStages];
+  };
+  it('full-queue caller: tenant-wide, deleted cases and other tenants excluded', async () => {
+    expect(await stages(viewAll)).toEqual([200, 3, 1]);
+  });
+  it('caller without doc:case:view-all: only stages of cases they can see', async () => {
+    expect(await stages(docOnly)).toEqual([200, 0, 0]);
   });
 });

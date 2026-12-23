@@ -20,6 +20,7 @@ import { phoneSearchCondition } from '../utils/phone-search.util';
 import { normalizePhone } from '../utils/phone.util';
 import { logger } from '../utils/logger';
 import { setLeadFollowUp, withFollowUp } from '../utils/follow-up.helper';
+import { dealWhere, DEAL_FILTERS, DealFilter } from '../utils/deal.helper';
 
 /** Shared owner select — used by list GET enrichment and PUT response.
  *  Changing this here changes both; shapes cannot drift. */
@@ -99,6 +100,16 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
     next();
   });
 
+  /** ?deal= — the Overview card filter (utils/deal.helper), as an AND conjunct. */
+  const dealConjuncts = (req: Request): Prisma.LeadWhereInput[] => {
+    const deal = req.query.deal;
+    if (!deal) return [];
+    if (!DEAL_FILTERS.includes(deal as DealFilter)) {
+      throw new ValidationError(`deal must be one of: ${DEAL_FILTERS.join(', ')}`);
+    }
+    return [dealWhere(deal as DealFilter)];
+  };
+
   // Shared filter parsing for GET / (list) and GET /export — single source of
   // truth for status/stage/assignee/role/search so both endpoints always agree.
   const buildLeadFilterWhere = async (req: Request): Promise<Prisma.LeadWhereInput> => {
@@ -156,7 +167,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
 
     // Role/assignee narrowing goes through AND so it composes with — and can
     // never widen — the scope's ownerFilter above.
-    const conjuncts = await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma);
+    const conjuncts = [...dealConjuncts(req), ...await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma)];
 
     if (search) {
       const textConditions: Prisma.LeadWhereInput[] = [
@@ -1099,7 +1110,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         if (source) where.source = source as any;
         if (priority) where.priority = priority as any;
 
-        const conjuncts = await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma);
+        const conjuncts = [...dealConjuncts(req), ...await buildAssigneeConjuncts(ownerId, roleId, tenantId, prisma)];
         if (search) {
           conjuncts.push({
             OR: [

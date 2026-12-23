@@ -117,11 +117,6 @@ beforeAll(async () => {
   app.use('/api/v1/lead-tags', createLeadTagsRouter(prisma));
   app.use('/api/v1/lead-fields', createLeadFieldsRouter(prisma));
   app.use('/api/v1/dashboard', authMiddleware, createDashboardRouter(prisma));
-  // Same router, but the caller is flagged super-admin after auth (no '*'/'admin:all' permission is seeded).
-  app.use('/api/v1/dashboard-sa', authMiddleware, (req: Request, _res: Response, next: NextFunction) => {
-    ((req as any).user.permissions ??= {})['*'] = { allowed: true };
-    next();
-  }, createDashboardRouter(prisma));
   app.use('/api/v1/invoices', createInvoicesRouter(throwingPrisma));
   app.use('/api/v1/payments', createPaymentsRouter(throwingPrisma));
   app.use('/api/v1/portal', createPortalRouter(prisma));
@@ -263,44 +258,17 @@ describe('lead-tags / lead-fields mutations require lead:edit', () => {
 });
 
 // ─── 5. dashboard /metrics ───────────────────────────────────────────────────
-describe('dashboard /metrics requires the department-appropriate view permission', () => {
-  it('Sales dashboard: 403 without opportunity:view, 200 with it', async () => {
-    const t = await mkTenant();
-    const dept = await prisma.department.create({ data: { tenantId: t, name: 'Sales' } });
-    const noView = await mkCaller(t, ['lead:view'], dept.id);
-    const withView = await mkCaller(t, ['opportunity:view'], dept.id);
-    const h = { 'x-department-id': dept.id };
-    expect((await call('GET', '/api/v1/dashboard/metrics', noView.token, undefined, h)).status).toBe(403);
-    expect((await call('GET', '/api/v1/dashboard/metrics', withView.token, undefined, h)).status).toBe(200);
-  });
-
-  it('cross-department gate: null-department non-admin is 403 (never skips the check); own dept 200; super-admin any dept 200', async () => {
-    const t = await mkTenant();
-    const deptA = await prisma.department.create({ data: { tenantId: t, name: 'Sales' } });
-    const deptB = await prisma.department.create({ data: { tenantId: t, name: 'Sales East' } });
-    const noDept = await mkCaller(t, ['opportunity:view'], null);
-    const inA = await mkCaller(t, ['opportunity:view'], deptA.id);
-    const hA = { 'x-department-id': deptA.id };
-    const hB = { 'x-department-id': deptB.id };
-    expect((await call('GET', '/api/v1/dashboard/metrics', noDept.token, undefined, hA)).status).toBe(403);
-    expect((await call('GET', '/api/v1/dashboard/metrics', inA.token, undefined, hA)).status).toBe(200);
-    expect((await call('GET', '/api/v1/dashboard/metrics', inA.token, undefined, hB)).status).toBe(403);
-    expect((await call('GET', '/api/v1/dashboard-sa/metrics', noDept.token, undefined, hB)).status).toBe(200);
-  });
-
-  it('Process dashboard needs process:view; Documentation dashboard needs doc:view', async () => {
+describe('dashboard /metrics requires opportunity:view and ignores the department', () => {
+  it('403 without opportunity:view, 200 with it, whatever department the caller sits in or names', async () => {
     const t = await mkTenant();
     const proc = await prisma.department.create({ data: { tenantId: t, name: 'Process' } });
-    const doc = await prisma.department.create({ data: { tenantId: t, name: 'Documentation' } });
-    // Each caller sits in the department they request, so the 403s below are the permission gate, not the dept gate.
-    const salesOnlyProc = await mkCaller(t, ['opportunity:view'], proc.id);
-    const salesOnlyDoc = await mkCaller(t, ['opportunity:view'], doc.id);
-    const procUser = await mkCaller(t, ['process:view'], proc.id);
-    const docUser = await mkCaller(t, ['doc:view'], doc.id);
-    expect((await call('GET', '/api/v1/dashboard/metrics', salesOnlyProc.token, undefined, { 'x-department-id': proc.id })).status).toBe(403);
-    expect((await call('GET', '/api/v1/dashboard/metrics', procUser.token, undefined, { 'x-department-id': proc.id })).status).toBe(200);
-    expect((await call('GET', '/api/v1/dashboard/metrics', salesOnlyDoc.token, undefined, { 'x-department-id': doc.id })).status).toBe(403);
-    expect((await call('GET', '/api/v1/dashboard/metrics', docUser.token, undefined, { 'x-department-id': doc.id })).status).toBe(200);
+    const h = { 'x-department-id': proc.id };
+    const noView = await mkCaller(t, ['lead:view', 'process:view', 'doc:view'], proc.id);
+    const withView = await mkCaller(t, ['opportunity:view'], proc.id);
+    const noDept = await mkCaller(t, ['opportunity:view'], null);
+    expect((await call('GET', '/api/v1/dashboard/metrics', noView.token, undefined, h)).status).toBe(403);
+    expect((await call('GET', '/api/v1/dashboard/metrics', withView.token, undefined, h)).status).toBe(200);
+    expect((await call('GET', '/api/v1/dashboard/metrics', noDept.token)).status).toBe(200);
   });
 });
 

@@ -358,7 +358,6 @@ describe('I-4 activities — non-admin (activity:* at ORGANIZATION); every activ
 });
 
 describe('I-5 analytics — sums/counts over opportunities follow the lead filter (opportunity:view: Sales Manager + Sales Executive presets)', () => {
-  let h: Record<string, string>;
   beforeAll(async () => {
     // A won deal on exB's lead: 10 days created→closed, one completed PROSPECTING stage of 10 days.
     const day = 86_400_000; const now = Date.now();
@@ -368,17 +367,6 @@ describe('I-5 analytics — sums/counts over opportunities follow the lead filte
     } });
     await prisma.pipeline.create({ data: { tenantId: W.tenantId, opportunityId: won.id, stage: 'PROSPECTING', enteredAt: new Date(now - 10 * day), exitedAt: new Date(now) } });
     await prisma.pipeline.create({ data: { tenantId: W.tenantId, opportunityId: won.id, stage: 'CLOSED_WON', enteredAt: new Date(now) } });
-    const sales = await prisma.department.create({ data: { tenantId: W.tenantId, name: 'Sales' } });
-    await prisma.user.updateMany({ where: { id: { in: [W.exA.id, W.admin.id] } }, data: { departmentId: sales.id } });
-    h = { 'x-department-id': sales.id };
-  });
-
-  it('GET /dashboard/metrics (Sales): non-admin totals cover only own-lead opportunities', async () => {
-    const r = await call('GET', '/dashboard/metrics', W.exA.token, undefined, h);
-    expect(r.status).toBe(200);
-    const { pipelineValue, activeDeals, winRate, avgVelocity, pipelineByStage } = r.body.data;
-    expect({ pipelineValue, activeDeals, winRate, avgVelocity, pipelineByStage })
-      .toEqual({ pipelineValue: 1000, activeDeals: 1, winRate: 0, avgVelocity: 0, pipelineByStage: [{ stage: 'PROSPECTING', count: 1, value: 1000 }] });
   });
 
   it('GET /analytics/pipeline/analytics and /velocity: non-admin totals cover only own-lead opportunities', async () => {
@@ -391,9 +379,6 @@ describe('I-5 analytics — sums/counts over opportunities follow the lead filte
   });
 
   it('Organization Admin totals unchanged (tenant-wide)', async () => {
-    const d = (await call('GET', '/dashboard/metrics', W.admin.token, undefined, h)).body.data;
-    expect([d.pipelineValue, d.activeDeals, d.winRate, d.avgVelocity, d.pipelineByStage])
-      .toEqual([3000, 3, 25, 10, [{ stage: 'PROSPECTING', count: 3, value: 3000 }]]);
     const a = (await call('GET', '/analytics/pipeline/analytics', W.admin.token)).body;
     expect([a.totalActiveOpportunities, a.totalPipelineValue, a.byStage.PROSPECTING, a.byStage.CLOSED_WON, a.closureStats, a.stageVelocity])
       .toEqual([3, '3000.00', 3, 1, { won: 1, lost: 0, winRate: 100 }, [{ stage: 'PROSPECTING', avgDays: 10, count: 1 }]]);

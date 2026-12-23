@@ -1341,6 +1341,13 @@ export class DocumentationService {
       where: { tenantId: ctx.tenantId, deletedAt: null, status: 'REJECTED', case: caseScope },
     });
 
+    // Case Ops Engine stages past or near their deadline
+    const stageScope = { tenantId: ctx.tenantId, timeline: { case: caseScope } };
+    const [overdueStages, atRiskStages] = await Promise.all([
+      this.prisma.caseStage.count({ where: { ...stageScope, slaState: 'OVERDUE' } }),
+      this.prisma.caseStage.count({ where: { ...stageScope, slaState: 'AT_RISK' } }),
+    ]);
+
     return {
       totalCases,
       activeCases,
@@ -1352,6 +1359,8 @@ export class DocumentationService {
       overdueDocCount,
       rejectedDocs,
       todayActivity: todayEvents,
+      overdueStages,
+      atRiskStages,
     };
   }
 
