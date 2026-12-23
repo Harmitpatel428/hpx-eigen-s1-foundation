@@ -445,6 +445,21 @@ describe('component read models', () => {
     expect(d.requirements[1].sharedWith).toEqual([]);
     expect(d.requirements[0]).toMatchObject({ name: 'Shared', isMandatory: true, status: 'PENDING_COLLECTION', processRequirementStatus: null });
 
+    // Each requirement names its newest stored file, never a replaced one.
+    expect(d.requirements.map((q: any) => q.file)).toEqual([null, null]);
+    const mkFile = (createdAt: string, isActive = true) => prisma.document.create({
+      data: {
+        tenantId: w.tenantId, caseId: w.caseId, requirementId: w.reqAOnly, category: 'GENERAL', name: 'f', originalFilename: 'f.pdf',
+        storageKey: `k/${uid()}`, mimeType: 'application/pdf', sizeBytes: 1, sourceChannel: 'FIRM_UPLOAD', uploadedByParty: 'FIRM',
+        createdAt: new Date(createdAt), isActive,
+      },
+    });
+    const newest = await mkFile('2026-12-02');
+    await mkFile('2026-12-01');
+    await mkFile('2026-12-03', false);
+    const withFile = (await get(`/components/${w.selA}`, w.execA.token)).body.data.requirements;
+    expect(withFile.map((q: any) => q.file)).toEqual([null, { id: newest.id, uploadedAt: newest.createdAt.toISOString() }]);
+
     // Unassigned sibling → assigneeName null; nameless assignee → email handle.
     await assign(w, w.selB, w.execA.user.id);
     const again = await get(`/components/${w.selA}`, w.manager.token);

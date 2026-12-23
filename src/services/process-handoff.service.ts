@@ -45,6 +45,9 @@ const bucketWhere = (bucket: ProcessBucket): Prisma.DocCaseWhereInput => ({
 
 /** FE-facing assignee shape (matches the frontend DocCase.assignedUser; never leaks full email). */
 type AssigneeUser = { id: string; firstName: string | null; lastName: string | null; emailHandle: string | null };
+const nameOf = (u: { firstName: string | null; lastName: string | null; email: string }) =>
+  [u.firstName, u.lastName].filter(Boolean).join(' ') || u.email;
+
 function assigneeShape(
   u?: { id: string; firstName: string | null; lastName: string | null; email: string } | null,
 ): AssigneeUser | null {
@@ -293,8 +296,6 @@ export class ProcessHandoffService {
           select: { id: true, firstName: true, lastName: true, email: true },
         })
       : [];
-    const nameOf = (u: { firstName: string | null; lastName: string | null; email: string }) =>
-      [u.firstName, u.lastName].filter(Boolean).join(' ') || u.email;
     const userById = new Map(users.map((u) => [u.id, u]));
     const n = (s: DocCaseStatus) => grouped.find((g) => g.status === s)?._count._all ?? 0;
 
@@ -356,12 +357,12 @@ export class ProcessHandoffService {
       },
     });
     if (!docCase) throw new ResourceNotFoundError();
-    const assignee = docCase.processAssignedTo
-      ? await this.prisma.user.findFirst({
-          where: { id: docCase.processAssignedTo, tenantId: ctx.tenantId },
-          select: { id: true, firstName: true, lastName: true, email: true },
-        })
-      : null;
+    const people = await this.prisma.user.findMany({
+      where: { id: { in: [docCase.processAssignedTo, docCase.processHandoffBy].filter((x): x is string => !!x) }, tenantId: ctx.tenantId },
+      select: { id: true, firstName: true, lastName: true, email: true },
+    });
+    const assignee = people.find((u) => u.id === docCase.processAssignedTo);
+    const handoffBy = people.find((u) => u.id === docCase.processHandoffBy);
     // Owner invariant (not E-owner): null = no owner; true iff owner is ACTIVE, not deleted, holds view-all.
     const ownerEligible = docCase.processAssignedTo
       ? !!(await this.prisma.user.findFirst({
@@ -378,6 +379,7 @@ export class ProcessHandoffService {
       documents: shapeDocuments(documents),
       policyAssignments: await loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId),
       assignedUser: assigneeShape(assignee),
+      processHandoffByName: handoffBy ? nameOf(handoffBy) : null,
       ownerEligible,
     };
   }

@@ -9,6 +9,7 @@
 
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, beforeEach, expect } from '@jest/globals';
+import { unzipSync } from 'fflate';
 import { PrismaClient, Prisma, UserStatus, ScopeType, DocCaseStatus, ProcessHandoffState } from '@prisma/client';
 import * as crypto from 'crypto';
 import * as http from 'http';
@@ -354,6 +355,63 @@ describe('document content endpoint', () => {
       expect((await preq('GET', docId, mine.token)).status).toBe(200);
     });
 
+    describe('a component assignee without view-all', () => {
+      /** The file fulfils a requirement of component A, which is assigned to `exec`. */
+      async function component(label: string) {
+        const h = await handed(label);
+        const { t: tenantId, caseId, docId, manager } = h;
+        const exec = await mkUser(tenantId, ['process:view', 'process:assignable']);
+        const caseType = await prisma.caseType.create({ data: { tenantId, key: `ct-${uid().slice(0, 8)}`, name: 'Policy', status: 'ACTIVE' } });
+        const comp = await prisma.caseTypeComponent.create({ data: { tenantId, caseTypeId: caseType.id, name: 'Comp A', displayOrder: 0 } });
+        const policy = await prisma.docCasePolicyAssignment.create({ data: { tenantId, caseId, caseTypeId: caseType.id, createdBy: manager.user.id } });
+        const sel = await prisma.docCasePolicyComponent.create({ data: { tenantId, caseId, policyAssignmentId: policy.id, componentId: comp.id, displayOrder: 0, assignedTo: exec.user.id } });
+        const requirement = await prisma.docCaseDocument.create({ data: { tenantId, caseId, name: 'Light bill' } });
+        const source = await prisma.docCaseDocumentComponentSource.create({ data: { tenantId, caseId, documentId: requirement.id, policyAssignmentId: policy.id, policyComponentId: sel.id, componentId: comp.id } });
+        await prisma.document.update({ where: { id: docId }, data: { requirementId: requirement.id } });
+        return { ...h, exec, selId: sel.id, policyId: policy.id, requirementId: requirement.id, sourceId: source.id };
+      }
+
+      it('opens the files of that component, also after the case is completed', async () => {
+        const c = await component('pc-ok');
+        const r = await preq('GET', c.docId, c.exec.token);
+        expect(r.status).toBe(200);
+        expect(r.buf.equals(c.bytes)).toBe(true);
+        expect((await preq('HEAD', c.docId, c.exec.token)).status).toBe(200);
+        await prisma.docCase.update({ where: { id: c.caseId }, data: { processHandoffState: ProcessHandoffState.COMPLETED } });
+        expect((await preq('GET', c.docId, c.exec.token)).status).toBe(200);
+      });
+
+      it('404 for the rest of the case: a general file, another component\'s file, the case ZIP', async () => {
+        const c = await component('pc-rest');
+        const row = await prisma.document.findUniqueOrThrow({ where: { id: c.docId } });
+        const other = await prisma.docCaseDocument.create({ data: { tenantId: c.t, caseId: c.caseId, name: 'Not theirs' } });
+        for (const requirementId of [null, other.id]) {
+          const d = await prisma.document.create({ data: { ...row, id: uid(), requirementId } });
+          expect((await preq('GET', d.id, c.exec.token)).status).toBe(404);
+          expect((await preq('GET', d.id, c.manager.token)).status).toBe(200);
+        }
+        const zip = await fetch(`${baseUrl}/api/v1/process/cases/${c.caseId}/documents/download-all`, { headers: { Authorization: `Bearer ${c.exec.token}` } });
+        expect(zip.status).toBe(404);
+      });
+
+      it.each<[string, (c: Awaited<ReturnType<typeof component>>) => Promise<unknown>]>([
+        ['the component is reassigned', c => prisma.docCasePolicyComponent.update({ where: { id: c.selId }, data: { assignedTo: c.manager.user.id } })],
+        ['the component is removed', c => prisma.docCasePolicyComponent.update({ where: { id: c.selId }, data: { deletedAt: new Date() } })],
+        ['the policy is removed', c => prisma.docCasePolicyAssignment.update({ where: { id: c.policyId }, data: { deletedAt: new Date() } })],
+        ['the requirement is unlinked', c => prisma.docCaseDocumentComponentSource.update({ where: { id: c.sourceId }, data: { deletedAt: new Date() } })],
+        ['the requirement is deleted', c => prisma.docCaseDocument.update({ where: { id: c.requirementId }, data: { deletedAt: new Date() } })],
+        ['the file is replaced', c => prisma.document.update({ where: { id: c.docId }, data: { isActive: false } })],
+        ['the case goes back to Documentation', c => prisma.docCase.update({ where: { id: c.caseId }, data: { status: DocCaseStatus.RETURNED_TO_DOCUMENTATION } })],
+        ['the case is deleted', c => prisma.docCase.update({ where: { id: c.caseId }, data: { deletedAt: new Date() } })],
+        ['their role can no longer be given Process work', async c => prisma.rolePermission.deleteMany({ where: { roleId: (await prisma.userRole.findFirstOrThrow({ where: { userId: c.exec.user.id } })).roleId, permissionId: await permId('process:assignable') } })],
+      ])('404 as soon as %s', async (_what, change) => {
+        const c = await component('pc-lost');
+        expect((await preq('GET', c.docId, c.exec.token)).status).toBe(200);
+        await change(c);
+        expect((await preq('GET', c.docId, c.exec.token)).status).toBe(404);
+      });
+    });
+
     it('404 for a case never handed to Process, a deleted case, a replaced file and another tenant', async () => {
       const never = await handed('p-never', { status: DocCaseStatus.ACTIVE, processHandoffState: ProcessHandoffState.NONE, transferredAt: null });
       const deleted = await handed('p-del', { deletedAt: new Date() });
@@ -371,6 +429,65 @@ describe('document content endpoint', () => {
       const down = await handed('p-down');
       forceError = { name: 'InternalError', httpStatusCode: 500 };
       expect((await preq('GET', down.docId, down.manager.token)).status).toBe(503);
+    });
+
+    describe('Download all: GET /process/cases/:id/documents/download-all', () => {
+      const zip = async (caseId: string, token?: string) => {
+        const r = await fetch(`${baseUrl}/api/v1/process/cases/${caseId}/documents/download-all`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+        return { status: r.status, headers: r.headers, buf: Buffer.from(await r.arrayBuffer()) };
+      };
+
+      it('a Process Manager gets exactly the files the case lists, under a Hindi company name', async () => {
+        const { t, manager, caseId, docId, bytes } = await handed('z-ok', {}, { name: 'बिजली बिल.pdf' });
+        await prisma.lead.updateMany({ where: { tenantId: t }, data: { company: 'सूर्य ऊर्जा' } });
+        const row = await prisma.document.findUniqueOrThrow({ where: { id: docId } });
+        await prisma.document.create({ data: { ...row, id: uid(), originalFilename: 'replaced.pdf', isActive: false } });
+        const r = await zip(caseId, manager.token);
+        expect(r.status).toBe(200);
+        expect(r.headers.get('cache-control')).toBe('private, no-store');
+        expect(decodeURIComponent(r.headers.get('content-disposition')!.split("UTF-8''")[1])).toBe('सूर्य ऊर्जा-documents.zip');
+        const files = unzipSync(new Uint8Array(r.buf));
+        expect(Object.keys(files)).toEqual(['सूर्य ऊर्जा/बिजली बिल.pdf']);
+        expect(Buffer.from(files['सूर्य ऊर्जा/बिजली बिल.pdf']).equals(bytes)).toBe(true);
+      });
+
+      it('401 signed out, 403 without process:view, 404 out of scope, 409 with nothing stored', async () => {
+        const { t, manager, caseId, docId } = await handed('z-perm');
+        const doc = await mkUser(t, ['doc:view', 'doc:case:view-all']);
+        const exec = await mkUser(t, ['process:view', 'process:assignable']);
+        const never = await handed('z-never', { status: DocCaseStatus.ACTIVE, processHandoffState: ProcessHandoffState.NONE, transferredAt: null });
+        expect((await zip(caseId)).status).toBe(401);
+        expect((await zip(caseId, doc.token)).status).toBe(403);
+        expect((await zip(caseId, exec.token)).status).toBe(404);
+        expect((await zip(caseId, never.manager.token)).status).toBe(404);
+        expect((await zip(never.caseId, never.manager.token)).status).toBe(404);
+        expect((await zip('nope', manager.token)).status).toBe(400);
+        await prisma.docCase.update({ where: { id: caseId }, data: { processAssignedTo: exec.user.id } });
+        expect((await zip(caseId, exec.token)).status).toBe(200);
+        await prisma.document.update({ where: { id: docId }, data: { isActive: false } });
+        expect((await zip(caseId, manager.token)).status).toBe(409);
+      });
+
+      it('a file missing from storage is named in the ZIP and does not cost the others', async () => {
+        const { manager, caseId, docId, bytes } = await handed('z-gone');
+        const row = await prisma.document.findUniqueOrThrow({ where: { id: docId } });
+        await prisma.document.create({ data: { ...row, id: uid(), originalFilename: 'gone.pdf', storageKey: `k/${uid()}`, createdAt: new Date(0) } });
+        const r = await zip(caseId, manager.token);
+        expect(r.status).toBe(200);
+        const files = unzipSync(new Uint8Array(r.buf));
+        expect(Object.entries(files).filter(([n]) => n.endsWith('.pdf')).map(([, b]) => Buffer.from(b).equals(bytes))).toEqual([true]);
+        const note = Object.keys(files).find(n => n.endsWith('/Missing files.txt'))!;
+        expect(Buffer.from(files[note]).toString()).toContain('gone.pdf');
+      });
+
+      it('storage down: a plain 503, not an error dressed as a ZIP', async () => {
+        const { manager, caseId } = await handed('z-down');
+        forceError = { name: 'InternalError', httpStatusCode: 500 };
+        const r = await zip(caseId, manager.token);
+        expect(r.status).toBe(503);
+        expect(r.headers.get('content-type')).toContain('application/json');
+        expect(r.headers.get('content-disposition')).toBeNull();
+      });
     });
   });
 

@@ -46,6 +46,7 @@ export type ComponentDetail = {
     status: DocDocumentStatus;
     processRequirementStatus: ProcessRequirementStatus | null;
     sharedWith: { componentName: string; assigneeName: string | null }[];
+    file: { id: string; uploadedAt: Date } | null;
   }[];
 };
 
@@ -334,6 +335,7 @@ export class ProcessComponentService {
         policyAssignment: { select: { caseType: { select: { name: true } }, case: { select: CASE_SELECT } } },
         documentSources: linkedSources({
           id: true, name: true, isMandatory: true, status: true, processRequirementStatus: true,
+          uploadedFiles: { where: { deletedAt: null, isActive: true }, orderBy: { createdAt: 'desc' }, take: 1, select: { id: true, createdAt: true } },
           componentSources: {
             where: {
               deletedAt: null, policyComponentId: { not: selectionId },
@@ -375,6 +377,7 @@ export class ProcessComponentService {
         processRequirementStatus: d.processRequirementStatus,
         sharedWith: [...new Map(d.componentSources.map(s => [s.policyComponentId, s.policyComponent])).values()]
           .map(pc => ({ componentName: pc.component.name, assigneeName: nameOf(pc.assignedTo) })),
+        file: d.uploadedFiles[0] ? { id: d.uploadedFiles[0].id, uploadedAt: d.uploadedFiles[0].createdAt } : null,
       })),
     };
   }

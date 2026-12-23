@@ -150,6 +150,8 @@ describe('Doc → Process handover', () => {
     expect('caseType' in row).toBe(true);
     expect(typeof row.processHandoffByName).toBe('string');
     expect(row.processHandoffByName.length).toBeGreaterThan(0);
+    const detail = await get(`/api/v1/process/cases/${row.id}`, adminToken);
+    expect(detail.body.data.processHandoffByName).toBe(row.processHandoffByName);
 
     // Header counts travel in the process:view response and equal direct status counts.
     const PROCESS_QUEUE = ['PENDING_PROCESS_REVIEW', 'TRANSFERRED_TO_PROCESS', 'RETURNED_TO_DOCUMENTATION'] as const;

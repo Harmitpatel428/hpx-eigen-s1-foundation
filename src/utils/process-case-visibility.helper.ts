@@ -1,4 +1,5 @@
 import { DocCaseStatus, Prisma, ProcessHandoffState } from '@prisma/client';
+import { componentAssigneeWhere } from './process-eligibility.helper';
 
 /** The three Process-relevant case statuses the Process queue surfaces. */
 export const PROCESS_QUEUE_STATUSES: DocCaseStatus[] = [
@@ -53,5 +54,34 @@ export function processAssigneeIs(userId: string): Prisma.DocCaseWhereInput {
         },
       },
     },
+  };
+}
+
+/**
+ * Files a Process caller may open. Without `process:case:view-all`: every file of a case assigned to them,
+ * plus the files of requirements linked to a component assigned to them (the same component, case and role
+ * rules as GET /process/components/:id). Nothing else on that case. AND it with tenantId and handedToProcessWhere.
+ */
+export function processFileVisibilityWhere(tenantId: string, restrictToUserId?: string): Prisma.DocumentWhereInput {
+  if (!restrictToUserId) return {};
+  return {
+    OR: [
+      { case: processAssigneeIs(restrictToUserId) },
+      {
+        case: {
+          status: DocCaseStatus.TRANSFERRED_TO_PROCESS,
+          tenant: { users: { some: { id: restrictToUserId, ...componentAssigneeWhere(tenantId) } } },
+        },
+        requirement: {
+          deletedAt: null,
+          componentSources: {
+            some: {
+              deletedAt: null,
+              policyComponent: { deletedAt: null, assignedTo: restrictToUserId, policyAssignment: { deletedAt: null } },
+            },
+          },
+        },
+      },
+    ],
   };
 }

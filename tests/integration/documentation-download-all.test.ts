@@ -268,6 +268,15 @@ describe('download-all ZIP integrity', () => {
     expect(names.map(n => sha(files[n])).sort()).toEqual(blobs.map(b => sha(b)).sort());
   });
 
+  it('a company name outside Latin-1 downloads, and keeps its name', async () => {
+    const u = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
+    const c = await makeCase(tenantId, 'सूर्य ऊर्जा');
+    await addDoc(tenantId, c, 'a.pdf', Buffer.from('a'));
+    const r = await getZip(c, u.token);
+    expect(r.status).toBe(200);
+    expect(decodeURIComponent(r.headers.get('content-disposition')!.split("UTF-8''")[1])).toBe('सूर्य ऊर्जा-documents.zip');
+  });
+
   it('streams a >=32MB file with byte-intact content (streamed, not truncated)', async () => {
     const u = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
     const c = await makeCase(tenantId, 'Big Co');

@@ -12,7 +12,7 @@ import crypto from 'crypto';
 import type { Readable } from 'stream';
 import { AuditService } from './audit.service';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
-import { handedToProcessWhere, processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import { handedToProcessWhere, processCaseVisibilityWhere, processFileVisibilityWhere } from '../utils/process-case-visibility.helper';
 import { storageService } from './storage.service';
 import { virusScanService } from './virus-scan.service';
 import { logger } from '../utils/logger';
@@ -276,12 +276,14 @@ export class DocumentService {
 
   /**
    * The same row for a Process user: exactly the files ProcessHandoffService.getCaseForProcess lists,
-   * i.e. the current version, in a live case that was handed to Process and that the caller may see there.
+   * i.e. the current version, in a live case that was handed to Process and that the caller may see there;
+   * a component assignee gets the files ProcessComponentService.getComponent lists.
    */
   async getForProcessContent(ctx: TenantContext, documentId: string, opts: { restrictToUserId?: string } = {}) {
     return this.contentRow({
       id: documentId, tenantId: ctx.tenantId, deletedAt: null, isActive: true,
-      case: { deletedAt: null, ...processCaseVisibilityWhere(opts.restrictToUserId), AND: [handedToProcessWhere] },
+      case: { deletedAt: null, AND: [handedToProcessWhere] },
+      AND: [processFileVisibilityWhere(ctx.tenantId, opts.restrictToUserId)],
     });
   }
 
@@ -318,19 +320,25 @@ export class DocumentService {
    *  each doc's storage key / original upload filename / size.
    *  The ZIP entry name MUST come from originalFilename, never the display `name` (a requirement label such
    *  as "PAN Card", which carries no file extension). */
-  async listCaseDocumentsForDownload(
-    ctx: TenantContext, caseId: string, opts: { restrictToUserId?: string } = {},
+  async listCaseDocumentsForDownload(ctx: TenantContext, caseId: string, opts: { restrictToUserId?: string } = {}) {
+    return this.filesForDownload(ctx, caseId, opts.restrictToUserId ? docCaseVisibilityWhere(opts.restrictToUserId) : {});
+  }
+
+  /** The same for a Process user: exactly the files getForProcessContent serves for this case. */
+  async listProcessDocumentsForDownload(ctx: TenantContext, caseId: string, opts: { restrictToUserId?: string } = {}) {
+    return this.filesForDownload(ctx, caseId, { AND: [processCaseVisibilityWhere(opts.restrictToUserId), handedToProcessWhere] }, { isActive: true });
+  }
+
+  private async filesForDownload(
+    ctx: TenantContext, caseId: string, scope: Prisma.DocCaseWhereInput, files: Prisma.DocumentWhereInput = {},
   ): Promise<{ company: string; documents: Array<{ storageKey: string; originalFilename: string; sizeBytes: number }> }> {
     const docCase = await this.prisma.docCase.findFirst({
-      where: {
-        id: caseId, tenantId: ctx.tenantId, deletedAt: null,
-        ...(opts.restrictToUserId ? { AND: [docCaseVisibilityWhere(opts.restrictToUserId)] } : {}),
-      },
+      where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null, AND: [scope] },
       select: { id: true, lead: { select: { company: true, firstName: true, lastName: true } } },
     });
     if (!docCase) throw new ResourceNotFoundError();
     const documents = await this.prisma.document.findMany({
-      where: { caseId, tenantId: ctx.tenantId, deletedAt: null },
+      where: { caseId, tenantId: ctx.tenantId, deletedAt: null, ...files },
       select: { storageKey: true, originalFilename: true, sizeBytes: true },
       orderBy: { createdAt: 'asc' },
     });

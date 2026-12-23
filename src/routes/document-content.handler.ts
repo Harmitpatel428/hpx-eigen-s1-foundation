@@ -1,10 +1,11 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { pipeline } from 'stream/promises';
+import archiver from 'archiver';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import type { DocumentService } from '../services/document.service';
 import { checkDocumentContentAttempts } from '../services/auth/RateLimitService';
 import { storageService } from '../services/storage.service';
-import { AppException, ResourceNotFoundError } from '../types/exceptions';
+import { AppException, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { logger } from '../utils/logger';
 import {
   singleByteRange,
@@ -14,6 +15,8 @@ import {
   consumeGrantWindow,
   grantWindowOpen,
   CONTENT_OUTCOME,
+  contentDisposition,
+  safeSegment,
 } from './document-content.helper';
 
 type ContentRow = Awaited<ReturnType<DocumentService['getForContent']>>;
@@ -182,6 +185,99 @@ export function mountDocumentContent(
         if (code !== 'ERR_STREAM_PREMATURE_CLOSE' && code !== 'ECONNRESET' && code !== 'ERR_STREAM_DESTROYED') {
           logger.error({ documentId: req.params.id, err: (err as Error).message }, 'Document content stream failed');
         }
+      }
+    }
+  );
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Dedupe a filename within a set by inserting " (n)" before the extension; tracks lowercased names. */
+function dedupeName(used: Set<string>, name: string): string {
+  const take = (n: string) => { used.add(n.toLowerCase()); return n; };
+  if (!used.has(name.toLowerCase())) return take(name);
+  const dot = name.lastIndexOf('.');
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let n = 2;
+  while (used.has(`${base} (${n})${ext}`.toLowerCase())) n++;
+  return take(`${base} (${n})${ext}`);
+}
+
+/**
+ * GET `/cases/:caseId/documents/download-all` on `router`: a case's documents as one streamed ZIP,
+ * never buffered or staged to disk. `load` is the one authorization point, as in mountDocumentContent.
+ */
+export function mountDownloadAll(
+  router: Router,
+  docFiles: DocumentService,
+  permission: string,
+  load: (ctx: { tenantId: string; userId: string }, req: Request) => ReturnType<DocumentService['listCaseDocumentsForDownload']>,
+): void {
+  router.get('/cases/:caseId/documents/download-all', authMiddleware, permissionMiddleware(permission),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const { tenantId, userId } = (req as AuthenticatedRequest).user;
+      const caseId = req.params.caseId;
+      const ctx = { tenantId, userId };
+      try {
+        if (!UUID_RE.test(caseId)) throw new ValidationError('Invalid case id.');
+        // Preflight ALL validation before a byte is sent: case within tenant/scope (404 if not), ≥1 doc (else 409).
+        const { company, documents } = await load(ctx, req);
+        if (documents.length === 0) {
+          res.status(409).json({ code: 'NO_DOCUMENTS', message: 'This case has no documents to download.' });
+          return;
+        }
+
+        const folder = safeSegment(company, 'Documents');
+        const totalBytes = documents.reduce((n, d) => n + (d.sizeBytes || 0), 0);
+        await docFiles.auditDownloadAll(ctx, caseId, 'started', { count: documents.length, totalBytes });
+
+        // Headers before the first byte. X-Total-Bytes drives the client's determinate progress.
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', contentDisposition('attachment', `${folder}-documents.zip`));
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('X-Total-Bytes', String(totalBytes));
+        res.setHeader('Access-Control-Expose-Headers', 'X-Total-Bytes, Content-Disposition');
+
+        const archive = archiver('zip', { zlib: { level: 6 } });
+        let aborted = false;
+        archive.on('error', (err: Error) => {
+          aborted = true;
+          logger.error({ caseId, err: err.message }, 'Download-all archive error');
+          res.destroy(err); // truncate the response so the client detects failure
+        });
+        archive.pipe(res);
+
+        const used = new Set<string>();
+        const missing: string[] = [];
+        for (const doc of documents) {
+          const name = dedupeName(used, safeSegment(doc.originalFilename, 'document'));
+          try {
+            archive.append(await docFiles.streamDocument(doc.storageKey), { name: `${folder}/${name}` });
+          } catch (err) {
+            // One lost object must not cost the user every other file. Storage being down still fails.
+            const mapped = mapR2Error(err);
+            if (!(mapped instanceof ResourceNotFoundError)) throw mapped;
+            missing.push(name);
+          }
+        }
+        if (missing.length > 0) {
+          archive.append(`These files are listed on the case but are missing from storage:\r\n\r\n${missing.join('\r\n')}\r\n`,
+            { name: `${folder}/${dedupeName(used, 'Missing files.txt')}` });
+        }
+        await archive.finalize();
+
+        await docFiles.auditDownloadAll(ctx, caseId, aborted ? 'failed' : 'completed',
+          { count: documents.length, totalBytes, ...(missing.length > 0 ? { missing: missing.length } : {}) });
+      } catch (err) {
+        if (!res.headersSent) { // nothing sent yet → normal pipeline (400/403/404/503), without the ZIP's headers
+          for (const h of ['Content-Type', 'Content-Disposition', 'X-Total-Bytes']) res.removeHeader(h);
+          next(err);
+          return;
+        }
+        logger.error({ caseId, err: (err as Error).message }, 'Download-all failed mid-stream');
+        await docFiles.auditDownloadAll(ctx, caseId, 'failed', { mid: true }).catch(() => {});
+        res.destroy(err as Error);
       }
     }
   );

@@ -7,7 +7,7 @@ import { ProcessComponentService } from '../services/process-component.service';
 import type { ComponentAction } from '../domain/component-status';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { DocumentService } from '../services/document.service';
-import { mountDocumentContent } from './document-content.handler';
+import { mountDocumentContent, mountDownloadAll } from './document-content.handler';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { ValidationError } from '../types/exceptions';
 
@@ -88,6 +88,9 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   // HEAD|GET /api/v1/process/files/:id/content — a file the case detail lists (same case scope; read-only)
   mountDocumentContent(router, files, 'process:view',
     (ctx, req) => files.getForProcessContent(ctx, uuid(req.params.id, 'Invalid document id.'), { restrictToUserId: restrictTo(req) }));
+  // GET /api/v1/process/cases/:caseId/documents/download-all — those same files as one ZIP
+  mountDownloadAll(router, files, 'process:view',
+    (ctx, req) => files.listProcessDocumentsForDownload(ctx, req.params.caseId, { restrictToUserId: restrictTo(req) }));
 
   /** POST /api/v1/process/cases/:id/assign — assign a Process case to a Process Executive. */
   router.post('/cases/:id/assign', authMiddleware, permissionMiddleware('process:assign'),
