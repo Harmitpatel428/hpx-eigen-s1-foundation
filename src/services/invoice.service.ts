@@ -78,6 +78,10 @@ function invoiceId(id: string): string {
 const clientName = ({ lead, contact }: InvoiceRow['opportunity']) =>
   usableName(lead.company) ?? (contact && !contact.deletedAt ? usableName(contact.company) : undefined);
 
+/** The name on an invoice is the firm's at the moment it is sent. A rename later never changes it. */
+const issuedBy = async (tx: Prisma.TransactionClient, tenantId: string, status?: InvoiceStatus) =>
+  status === InvoiceStatus.SENT ? (await tx.tenant.findUniqueOrThrow({ where: { id: tenantId }, select: { name: true } })).name : undefined;
+
 const NO_BILLING_NAME = 'Enter the billing name for this invoice. The client has no company name.';
 
 const blank = (value: unknown) => value === undefined || value === null || value === '';
@@ -265,6 +269,7 @@ export class InvoiceService {
           billingName,
           idempotencyKey,
           status,
+          issuerName: await issuedBy(tx, tenantId, status),
         },
       });
 
@@ -427,6 +432,7 @@ export class InvoiceService {
           ...notes,
           billingName,
           status,
+          issuerName: await issuedBy(tx, tenantId, status),
         },
       }));
       const updated = await loadInvoice(tx, tenantId, id, leadScope);

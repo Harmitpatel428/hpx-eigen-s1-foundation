@@ -20,7 +20,7 @@ function send(err: unknown): { status: number; raw: string } {
 }
 
 const existing = Object.entries(exceptions).filter(([name, C]) =>
-  typeof C === 'function' && C.prototype instanceof AppException && name !== 'BulkAssignRejectedError') as [string, new (...a: any[]) => InstanceType<typeof AppException>][];
+  typeof C === 'function' && C.prototype instanceof AppException && !['BulkAssignRejectedError', 'TooManyTriesError'].includes(name)) as [string, new (...a: any[]) => InstanceType<typeof AppException>][];
 
 describe('error response contract', () => {
   it('covers the existing exception classes', () => expect(existing.length).toBeGreaterThan(10));
@@ -30,6 +30,13 @@ describe('error response contract', () => {
     const { status, raw } = send(err);
     expect(status).toBe(err.httpStatus);
     expect(raw).toBe(JSON.stringify({ code: err.code, message: err.message, retryTag: err.retryTag, correlationId: 'unknown' }));
+  });
+
+  it('too many tries says until when, so the page can show it in the visitor\'s own time', () => {
+    const until = new Date(Date.now() + 5 * 60_000);
+    const res: any = { headers: {}, setHeader(k: string, v: number) { this.headers[k] = v; }, status(s: number) { this.code = s; return this; }, json(b: unknown) { this.body = b; } };
+    handler(new exceptions.TooManyTriesError(until), { path: '/x' }, res, () => undefined);
+    expect([res.code, res.headers['Retry-After'], res.body.details]).toEqual([429, 300, { until: until.toISOString() }]);
   });
 
   it('an unexpected error is unchanged', () => {

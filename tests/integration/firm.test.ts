@@ -96,6 +96,28 @@ describe('a rename', () => {
     expect((await w.call('PATCH', '/firm', { as: owner, body: { name: 'Helpdesk Advisory' } })).body).toMatchObject({ held: false, portalUrl: '/p/helpdesk-advisory' });
   });
 
+  it('leaves invoices that were sent as they are, and a draft goes out under the new name', async () => {
+    const firm = await w.firm('Rao Advisory');
+    const owner = await w.staff(firm, 'admin');
+    const lead = await w.prisma.lead.create({ data: { tenantId: firm.id, firstName: 'Kiran', lastName: 'Shah', phone: '+919825044001', company: 'Shah Textiles', ownerId: owner.id } });
+    const make = async (status: string) => (await w.call('POST', '/invoices', { as: owner, body: { leadId: lead.id, amount: 1000, status, issuerName: 'Typed By Hand' } })).body;
+    const [sent, draft] = [await make('SENT'), await make('DRAFT')];
+    expect([sent.issuerName, draft.issuerName]).toEqual(['Rao Advisory', null]);
+
+    await w.call('PATCH', '/firm', { as: owner, body: { name: 'Rao and Daughters' } });
+    await w.call('PATCH', `/invoices/${draft.id}`, { as: owner, body: { status: 'SENT', issuerName: 'Typed By Hand' } });
+    await w.call('PATCH', `/invoices/${sent.id}`, { as: owner, body: { status: 'CANCELLED' } });
+    const list = (await w.call('GET', '/invoices', { as: owner })).body.data as { id: string; issuerName: string }[];
+    expect(Object.fromEntries(list.map((i) => [i.id, i.issuerName]))).toEqual({ [sent.id]: 'Rao Advisory', [draft.id]: 'Rao and Daughters' });
+  });
+
+  it('signs reminders to clients until the firm types a signature, also where our old default was saved', async () => {
+    const signature = async (firm: { id: string }) => (await w.call('GET', '/settings/crm', { as: await w.staff(firm, 'admin') })).body.pendingReminderOrgName;
+    expect(await signature(await w.firm('Untouched Partners'))).toBe('Untouched Partners');
+    expect(await signature(await w.firm('Saved Once Partners', { settings: { create: { pendingReminderOrgName: 'Team HPX Eigen' } } }))).toBe('Saved Once Partners');
+    expect(await signature(await w.firm('Typed Partners', { settings: { create: { pendingReminderOrgName: 'Team Asha' } } }))).toBe('Team Asha');
+  });
+
   it('takes the reminder signature along only when that was the old firm name', async () => {
     const [copy, own] = [await w.firm('Signature One', { settings: { create: { pendingReminderOrgName: 'Signature One' } } }), await w.firm('Signature Two', { settings: { create: { pendingReminderOrgName: 'Team Asha' } } })];
     for (const firm of [copy, own]) await w.call('PATCH', '/firm', { as: await w.staff(firm, 'admin'), body: { name: 'Signature New' } });

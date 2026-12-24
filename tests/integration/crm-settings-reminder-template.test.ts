@@ -132,11 +132,11 @@ afterAll(async () => {
 }, 30_000);
 
 describe('GET /settings/crm — reminder fields', () => {
-  it('returns null template + null org name when no row exists', async () => {
+  it('returns null template + the firm\'s own name when no row exists', async () => {
     const { status, body } = await req('GET', '/api/v1/settings/crm', { token: adminA.token });
     expect(status).toBe(200);
     expect(body.pendingReminderTemplate).toBeNull();
-    expect(body.pendingReminderOrgName).toBeNull();
+    expect(body.pendingReminderOrgName).toBe(`RemTestA-${tenantA.slice(0, 8)}`);
   });
 });
 

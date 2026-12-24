@@ -4,26 +4,31 @@ import { createHash } from 'crypto';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { AuditService } from '../services/audit.service';
 import { ValidationError } from '../types/exceptions';
+import { FirmService } from '../services/firm.service';
 
 const VALID_PREFS = new Set(['name', 'company']);
 // Variable names are case-insensitive, matching the frontend formatter.
 const PENDING_DOCS_VAR = /\{\{\s*pending_documents\s*\}\}/i;
+// Prefilled and saved along with the template before a firm's own name was the default.
+const OLD_SIGNATURE = 'Team HPX Eigen';
 
 export function createCrmSettingsRouter(prisma: PrismaClient): Router {
   const router = Router();
   const auditService = new AuditService(prisma);
+  const firms = new FirmService(prisma);
 
   // GET /api/v1/settings/crm — returns CRM config for this tenant (auth only, no RBAC)
   router.get('/', authMiddleware, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { tenantId } = (req as AuthenticatedRequest).user;
-      const row = await prisma.tenantSettings.findUnique({ where: { tenantId } });
+      const [row, firm] = await Promise.all([prisma.tenantSettings.findUnique({ where: { tenantId } }), firms.get(tenantId)]);
+      const signature = row?.pendingReminderOrgName;
       res.json({
         leadHeaderPreference: row?.leadHeaderPreference ?? 'name',
         allowImpersonation: row?.allowImpersonation ?? false,
         caseOperationsEngineEnabled: row?.caseOperationsEngineEnabled ?? false,
         pendingReminderTemplate: row?.pendingReminderTemplate ?? null,
-        pendingReminderOrgName: row?.pendingReminderOrgName ?? null,
+        pendingReminderOrgName: signature && signature !== OLD_SIGNATURE ? signature : firm.name,
       });
     } catch (err) { next(err); }
   });

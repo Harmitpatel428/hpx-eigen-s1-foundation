@@ -73,7 +73,7 @@ describe('an ID printed with older letters', () => {
     const code = newCaseCode();
     await file(firm.id, writeCaseNumber('HPX', code), code);
     const statuses = [];
-    for (const letters of ['AA', 'BB', 'CC', 'DD', 'EE', 'FF']) statuses.push((await w.call('POST', '/portal/verify', { body: { caseNumber: writeCaseNumber(letters, code), phoneLast4: '9999' } })).status);
+    for (const letters of ['AA', 'BB', 'CC', 'DD', 'EE', 'FF']) statuses.push((await w.call('POST', '/portal/verify', { body: { caseNumber: writeCaseNumber(letters, code), phoneLast4: '9999' }, from: '10.9.9.9' })).status);
     expect(statuses).toEqual([401, 401, 401, 401, 401, 429]);
   });
 });
