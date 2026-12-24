@@ -1,7 +1,7 @@
 import type { BulkAssignRejection } from '../domain/bulk-assign';
 
 /** Optional structured part of an error response. Sent only when an exception sets it. */
-export type ErrorDetails = { items: BulkAssignRejection[] } | { fields: Record<string, string> };
+export type ErrorDetails = { items: BulkAssignRejection[] } | { fields: Record<string, string> } | { until: string };
 
 export enum RetryTag {
   RETRYABLE = 'RETRYABLE',
@@ -108,6 +108,28 @@ export class DatabaseConnectionError extends AppException {
 export class RateLimitExceededError extends AppException {
   constructor() {
     super('RATE_LIMIT_EXCEEDED', 'Too many requests. Please wait.', RetryTag.RETRYABLE, 429);
+  }
+}
+
+/** Too many wrong tries on a public form. The page shows `until` in the visitor's own time. */
+export class TooManyTriesError extends AppException {
+  constructor(readonly until: Date) {
+    const minutes = Math.max(1, Math.ceil((+until - Date.now()) / 60_000));
+    super('TOO_MANY_ATTEMPTS', `Too many tries. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`, RetryTag.RETRYABLE, 429);
+    this.details = { until: until.toISOString() };
+  }
+}
+
+export class CaptchaRequiredError extends AppException {
+  constructor() {
+    super('CAPTCHA_REQUIRED', 'Please confirm that you are a person, then try again.', RetryTag.USER_ACTION_REQUIRED, 403);
+  }
+}
+
+/** HPX Eigen closed the whole firm. Said only to someone who gave the right password or holds a session. */
+export class FirmClosedError extends AppException {
+  constructor() {
+    super('FIRM_CLOSED', 'This firm’s account is closed. Ask your administrator to contact HPX Eigen.', RetryTag.USER_ACTION_REQUIRED, 403);
   }
 }
 

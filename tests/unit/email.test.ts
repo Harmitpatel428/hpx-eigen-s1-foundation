@@ -99,7 +99,7 @@ describe('letters to staff', () => {
 describe('sign-up', () => {
   it('the confirmation holds a link and nothing a stranger could have typed', async () => {
     await mail.sendSignupEmail('new@firm.test', 't0k');
-    expect(sent[0].text).toContain('https://site.test/verify-email?token=t0k');
+    expect(sent[0].text).toContain('https://site.test/welcome?token=t0k');
     expect(sent[0].text).toContain('24 hours');
     expect(sent[0].from).toBe('"HPX Eigen" <noreply@hpxeigen.com>');
     expect(mail.sendSignupEmail).toHaveLength(2); // an address and a token: no way to hand it a name

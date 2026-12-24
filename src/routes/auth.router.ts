@@ -1,19 +1,50 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
-import { authMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
-import { AuthService } from '../services/auth.service';
-import { AppException, ValidationError, InvitationAlreadyAcceptedError, RetryTag } from '../types/exceptions';
+import { authMiddleware, AuthenticatedRequest, firmIsClosed } from '../middleware/auth.middleware';
+import { AuthService, DISABLED_USER_STATUSES } from '../services/auth.service';
+import { AppException, AuthenticationFailedError, FirmClosedError, ValidationError, InvitationAlreadyAcceptedError, RetryTag } from '../types/exceptions';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 import { emailService } from '../services/email.service';
 import { PermissionService } from '../services/permission.service';
 import { TokenService } from '../services/auth/TokenService';
-import { checkLoginAttempts, checkResendLimit, checkInviteTokenLookup, checkAcceptAttempts } from '../services/auth/RateLimitService';
+import { checkInviteTokenLookup, checkAcceptAttempts, tries } from '../services/auth/RateLimitService';
+import { gate, mayWriteTo } from '../services/auth/gate';
+import { accountsOf, readSignupForm, SignupService } from '../services/signup.service';
+import { check, parse, splitName } from '../domain/identity';
+import { validatePasswordStrength } from '../domain/password-policy';
 import { InvitationService } from '../services/invitation.service';
 import { NotificationService } from '../services/notification.service';
 import { AuditService } from '../services/audit.service';
 import OrgInitService from '../services/OrgInitService';
-import { FirmService } from '../services/firm.service';
+import { FirmService, publicFirm } from '../services/firm.service';
+import { logger } from '../utils/logger';
+
+const HOUR = 3600;
+/** Compared against when there is no such account, so that the reply takes as long as for a wrong password. */
+const NOBODY = '$2b$12$fzFmlSyH9wEDvjRU48J9tOzdkIp4QV1tpUw8cV8EBL.kGUiSxFEpq';
+const invalidCredentials = { success: false, code: 'INVALID_CREDENTIALS', message: 'Invalid email or password.' };
+const addressOf = (req: Request) => req.ip ?? 'unknown';
+
+/** A visitor's address and password as text. An object here would reach the database as a search. */
+function readCredentials(body: { email?: unknown; password?: unknown } | undefined): { email: string; password: string } | null {
+  const email = typeof body?.email === 'string' && body.email.length <= 254 ? body.email.trim().toLowerCase() : '';
+  const password = typeof body?.password === 'string' && body.password.length <= 200 ? body.password : '';
+  return email && password ? { email, password } : null;
+}
+
+type Details = { name: string; phone: string; age: number };
+const DETAILS = ['name', 'phone', 'age'] as const;
+/** What sign-up asks today and an older account may lack. */
+const missingDetails = (user: { firstName: string | null; lastName: string | null; phone: string | null; age: number | null }) =>
+  DETAILS.filter((field) => (field === 'name' ? !user.firstName && !user.lastName : user[field] === null || user[field] === ''));
+function readDetails(body: unknown, fields: readonly (keyof Details)[], more: Record<string, string> = {}): Partial<Details> {
+  const { values, errors } = check(body, fields);
+  if (Object.keys({ ...errors, ...more }).length) throw new ValidationError('Some details are missing or not right.', { ...errors, ...more } as Record<string, string>);
+  return values;
+}
+const forUser = ({ name, ...rest }: Partial<Details>) => ({ ...rest, ...(name && splitName(name)) });
 
 export function createAuthRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -27,12 +58,61 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   const auditService = new AuditService(prisma);
   const orgInitService = new OrgInitService(prisma);
   const firms = new FirmService(prisma);
+  const signups = new SignupService(prisma);
+
+  /** Opens a session and returns everything the website starts with. The caller has checked who it is. */
+  async function openSession(req: Request, userId: string, tenantId: string, eventType: string, payload: Record<string, unknown> = {}) {
+    const from = { ip: req.ip, userAgent: req.headers['user-agent'] };
+    const [user, permissions] = await Promise.all([
+      prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { id: true, email: true, tenantId: true, tenant: { select: { id: true, name: true } } } }),
+      permissionService.getPermissionManifest(userId, tenantId).catch(() => ({})),
+    ]);
+    const { sessionId, refreshToken } = await authService.createSession(userId, tenantId, from);
+    await auditService.log({
+      tenantId, eventType, entityType: 'Session', entityId: sessionId, actorUserId: userId, actorIp: from.ip, actorUserAgent: from.userAgent,
+      operation: 'CREATE', payload: { ...payload, sessionId },
+    });
+    return {
+      accessToken: authService.signAccessToken({ userId, tenantId, sessionId }),
+      refreshToken, // opaque "<sessionId>.<secret>", validated by POST /auth/refresh
+      user: { id: user.id, email: user.email, tenantId: user.tenantId },
+      organization: { id: user.tenant!.id, name: user.tenant!.name },
+      permissions,
+      sessionId,
+    };
+  }
+
+  /** The address on a "send me a letter" form, or null when it has had its three letters this hour. */
+  async function askedFor(req: Request, letter: 'reset' | 'confirm'): Promise<string | null> {
+    const email = parse.email(req.body.email);
+    if (!email) throw new ValidationError('Enter an email address like name@company.com.', { email: 'Enter an email address like name@company.com.' });
+    await gate(req, [{ key: `${letter}:${addressOf(req)}`, most: 20, seconds: HOUR }]);
+    return (await mayWriteTo(email, letter)).allowed ? email : null;
+  }
+  const inBackground = (what: string, work: () => Promise<void>) => work().catch((err) => logger.error({ err }, `The ${what} letter was not delivered`));
+
+  // ─── Opening a firm: the form, the link in the letter, the password ───────────
+  router.post('/signup/link', async (req: Request, res: Response) => {
+    const { companyName, name, email, color } = await signups.waiting(req.body.token);
+    res.json({ companyName, name, email, color });
+  });
+
+  router.post('/signup/finish', async (req: Request, res: Response) => {
+    const { userId, tenantId } = await signups.finish(req.body.token, req.body.password);
+    res.status(201).json({ success: true, data: { ...await openSession(req, userId, tenantId, 'SIGNUP_SESSION_CREATED'), firm: await firms.get(tenantId) } });
+  });
 
   // ─── POST /api/auth/signup ────────────────────────────────────────
   router.post('/signup', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      if (req.body.password === undefined) {
+        const typed = readSignupForm(req.body);
+        await gate(req, [{ key: `signup:${addressOf(req)}`, most: 5, seconds: HOUR }]);
+        return void res.status(202).json({ email: typed.email, ...await signups.request(typed) });
+      }
+      // The form of the website before this release: three fields. Goes away once the new website is live.
       const { email, password, companyName } = req.body;
-      if (!email || !password || !companyName) throw new ValidationError('Email, password, and companyName are required.');
+      if (!email || !password || !companyName || [email, password, companyName].some((v) => typeof v !== 'string')) throw new ValidationError('Email, password, and companyName are required.');
       if (password.length < 8) throw new ValidationError('Password must be at least 8 chars.');
 
       // Fast-path duplicate check outside the transaction (authoritative
@@ -125,119 +205,54 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   });
 
   // ─── POST /api/auth/login ─────────────────────────────────────────
-  router.post('/login', async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const { email, password } = req.body;
-      
-      // Validation
-      if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
-        return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'Email and password required' });
-      }
+  router.post('/login', async (req: Request, res: Response) => {
+    const typed = readCredentials(req.body);
+    if (!typed) return void res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'Email and password required' });
+    const { email, password } = typed;
 
-      const attempts = await checkLoginAttempts(email);
-      if (attempts > 5) {
-        // Flat {code,message} like every other login failure — the client reads data.message.
-        res.setHeader('Retry-After', '60');
-        return res.status(429).json({
-          success: false,
-          code: 'TOO_MANY_ATTEMPTS',
-          message: 'Too many login attempts. Please wait a minute and try again.'
-        });
-      }
-      
-      // User lookup (INCLUDE emailVerified)
-      console.log('[LOGIN] Looking up user:', email);
-      const user = await prisma.user.findFirst({
-        where: { email: email.toLowerCase().trim(), deletedAt: null },
-        include: { tenant: { select: { id: true, name: true } } }
-      });
-      
-      if (!user) {
-        console.log('[LOGIN] User not found');
-        return res.status(401).json({ 
-          success: false,
-          code: 'INVALID_CREDENTIALS',
-          message: 'Invalid email or password.'
-        });
-      }
-      
-      // Password validation
-      if (!user.password) {
-        console.error('[LOGIN] User has no password hash:', user.id);
-        return res.status(401).json({
-          success: false,
-          code: 'INVALID_CREDENTIALS',
-          message: 'Invalid email or password.'
-        });
-      }
-      
-      const isValid = await bcrypt.compare(password, user.password);
-      console.log('[LOGIN] Password validation:', isValid);
-      
-      if (!isValid) {
-        console.log('[LOGIN] Invalid password');
-        return res.status(401).json({
-          success: false,
-          code: 'INVALID_CREDENTIALS',
-          message: 'Invalid email or password.'
-        });
-      }
-      
-      // EMAIL VERIFICATION CHECK (CRITICAL)
-      console.log('[LOGIN] emailVerified:', user.emailVerified, 'Type:', typeof user.emailVerified);
-      
-      if (!user.emailVerified) {
-        console.log('[LOGIN] Email not verified');
-        return res.status(403).json({
-          success: false,
-          code: 'EMAIL_NOT_VERIFIED',
-          message: 'Email address not verified. Check your inbox or request resend.',
-          email: user.email,
-          resendAvailable: true
-        });
-      }
-      
-      // Fetch all needed data BEFORE response
-      const [permissions] = await Promise.all([
-        permissionService.getPermissionManifest(user.id, user.tenantId).catch(() => ({}))
-      ]);
+    // A stranger's wrong tries never lock the owner out: the account's own limit only makes each new address prove more.
+    const account = `login:${email}`;
+    const underAttack = (await tries.add(account, HOUR)).count > 20;
+    const { undo } = await gate(req, [
+      { key: `${account}:${addressOf(req)}`, most: underAttack ? 1 : 5, seconds: 15 * 60 },
+      { key: `login-from:${addressOf(req)}`, most: 50, seconds: HOUR },
+    ], { askFirst: underAttack });
 
-      // EMAIL VERIFIED — Create session
-      console.log('[LOGIN] All checks passed, creating session...');
+    const [id] = await accountsOf(prisma, email);
+    const user = id ? await prisma.user.findUnique({ where: { id }, include: { tenant: { select: { status: true, isActive: true, deletedAt: true } } } }) : null;
+    const right = await bcrypt.compare(password, user?.password || NOBODY);
+    if (!user || !right) return void res.status(401).json(invalidCredentials);
+    await Promise.all([undo(), tries.undo(account)]);
 
-      // Consolidated session creation → opaque "<sessionId>.<secret>" refresh token.
-      const { sessionId, refreshToken } = await authService.createSession(user.id, user.tenantId);
-      const jwtToken = authService.signAccessToken({ userId: user.id, tenantId: user.tenantId, sessionId });
-
-      // Audit
-      await auditService.log({
-        tenantId: user.tenantId,
-        eventType: 'USER_LOGIN',
-        entityType: 'Session',
-        entityId: sessionId,
-        actorUserId: user.id,
-        operation: 'CREATE',
-        payload: { sessionId },
-      });
-
-      console.log('[LOGIN] Success');
-
-      return res.status(200).json({
-        success: true,
-        data: {
-          accessToken: jwtToken,
-          refreshToken, // opaque "<sessionId>.<secret>" — validated by POST /auth/refresh
-          user: { id: user.id, email: user.email, tenantId: user.tenantId },
-          organization: { id: user.tenant.id, name: user.tenant.name },
-          permissions,
-          sessionId
-        }
-      });
-      
-    } catch (error) {
-      console.error('[LOGIN] Unhandled error:', error);
-      next(error);
+    if (firmIsClosed(user.tenant)) throw new FirmClosedError();
+    if (!user.emailVerified) {
+      return void res.status(403).json({ success: false, code: 'EMAIL_NOT_VERIFIED', message: 'Email address not verified. Check your inbox or request resend.', email: user.email, resendAvailable: true });
     }
+    const missing = missingDetails(user);
+    if (missing.length && req.body.asks === true && !DISABLED_USER_STATUSES.includes(user.status)) {
+      const token = jwt.sign({}, process.env.JWT_SECRET!, { subject: user.id, audience: 'details', expiresIn: 600 });
+      return void res.json({ success: true, data: { missing, token, firm: publicFirm(await firms.get(user.tenantId)) } });
+    }
+    res.json({ success: true, data: await openSession(req, user.id, user.tenantId, 'USER_LOGIN') });
+  });
+
+  // ─── POST /api/auth/complete-details ──────────────────────────────
+  // The second half of a sign-in for an account that lacks a detail. Its token comes from /login and opens nothing else.
+  router.post('/complete-details', async (req: Request, res: Response) => {
+    let userId: string;
+    try { userId = String((jwt.verify(req.body.token, process.env.JWT_SECRET!, { audience: 'details' }) as jwt.JwtPayload).sub); } catch { throw new AuthenticationFailedError(); }
+    const user = await prisma.user.findFirst({ where: { id: userId, deletedAt: null }, select: { id: true, tenantId: true, firstName: true, lastName: true, phone: true, age: true } });
+    const missing = user ? missingDetails(user) : [];
+    if (!user || !missing.length) throw new AuthenticationFailedError();
+    const details = readDetails(req.body, missing);
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: user.id }, data: forUser(details) });
+      await auditService.appendInTx(tx, {
+        tenantId: user.tenantId, eventType: 'USER_DETAILS_COMPLETED', entityType: 'User', entityId: user.id, actorUserId: user.id,
+        actorIp: req.ip, actorUserAgent: req.headers['user-agent'], operation: 'UPDATE', payload: { fields: missing },
+      });
+    });
+    res.json({ success: true, data: await openSession(req, user.id, user.tenantId, 'USER_LOGIN') });
   });
 
   // ─── POST /api/auth/verify-email ──────────────────────────────────
@@ -286,7 +301,9 @@ export function createAuthRouter(prisma: PrismaClient): Router {
           where: { id: verificationToken.userId },
           data: {
             emailVerified: new Date(),
-            verifiedAt: new Date()
+            verifiedAt: new Date(),
+            // Without this the session could not be renewed, and the person stays out of every list of colleagues.
+            ...(verificationToken.user.status === 'NEW' && { status: 'ACTIVE' as const })
           }
         });
         
@@ -344,118 +361,74 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   });
 
   // ─── POST /api/auth/resend-verification ───────────────────────────
-  router.post('/resend-verification', async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const { email } = req.body;
-      const user = await prisma.user.findFirst({ where: { email } });
-      if (!user) return res.status(404).json({ error: 'User not found' });
-      if (user.emailVerified != null) return res.status(409).json({ error: 'Email already verified' });
-
-      const attempts = await checkResendLimit(email);
-      if (attempts > 3) return res.status(429).json({ error: 'Too many resend attempts. Try again in 1 hour.' });
-
+  // One answer for every address, sent before the work starts, so neither words nor time tell who has an account.
+  router.post('/resend-verification', async (req: Request, res: Response) => {
+    const email = await askedFor(req, 'confirm');
+    res.json({ success: true, message: 'If this address waits to be confirmed, a new letter is on its way.' });
+    if (!email) return;
+    void inBackground('confirm', async () => {
+      const user = await prisma.user.findFirst({ where: { id: { in: await accountsOf(prisma, email) }, emailVerified: null } });
+      if (!user) return;
       await tokenService.revokeOldTokens(user.id);
-
       const token = tokenService.generateToken();
-      await prisma.verificationToken.create({
-        data: {
-          userId: user.id,
-          token,
-          tokenHash: tokenService.hashToken(token),
-          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-        }
-      });
-
-      await emailService.sendVerificationEmail(email, token).catch(e => console.error(e));
-      res.json({ success: true, message: 'Verification email sent.' });
-    } catch (err) { next(err); }
+      await prisma.verificationToken.create({ data: { userId: user.id, token, tokenHash: tokenService.hashToken(token), expiresAt: new Date(Date.now() + 24 * HOUR * 1000) } });
+      await emailService.sendVerificationEmail(user.email, token);
+    });
   });
 
   // ─── POST /api/auth/forgot-password ───────────────────────────────
-  router.post('/forgot-password', async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const { email } = req.body;
-      const user = await prisma.user.findFirst({ where: { email } });
-      if (!user) return res.json({ message: 'If email exists, reset link sent' });
-
-      await prisma.passwordResetToken.updateMany({
-        where: { userId: user.id, status: 'PENDING' },
-        data: { status: 'REVOKED', revokedAt: new Date() }
-      });
-
-      const resetToken = tokenService.generateToken();
-      await prisma.passwordResetToken.create({
-        data: {
-          userId: user.id,
-          tokenHash: tokenService.hashToken(resetToken),
-          expiresAt: new Date(Date.now() + 15 * 60 * 1000),
-          status: 'PENDING'
-        }
-      });
-
-      await firms.get(user.tenantId).then((firm) => emailService.sendPasswordResetEmail(user.email, resetToken, firm)).catch(e =>
-        console.error('[FORGOT-PASSWORD] Email send failed:', e)
-      );
-      res.json({ message: 'If email exists, reset link sent' });
-    } catch (err) { next(err); }
+  router.post('/forgot-password', async (req: Request, res: Response) => {
+    const email = await askedFor(req, 'reset');
+    res.json({ message: 'If email exists, reset link sent' });
+    if (!email) return;
+    void inBackground('reset', async () => {
+      const [id] = await accountsOf(prisma, email);
+      if (!id) return;
+      const user = await prisma.user.findUniqueOrThrow({ where: { id }, select: { id: true, email: true, tenantId: true } });
+      await prisma.passwordResetToken.updateMany({ where: { userId: id, status: 'PENDING' }, data: { status: 'REVOKED', revokedAt: new Date() } });
+      const token = tokenService.generateToken();
+      await prisma.passwordResetToken.create({ data: { userId: id, tokenHash: tokenService.hashToken(token), expiresAt: new Date(Date.now() + 15 * 60 * 1000), status: 'PENDING' } });
+      await emailService.sendPasswordResetEmail(user.email, token, await firms.get(user.tenantId));
+    });
   });
 
   // ─── POST /api/auth/reset-password ────────────────────────────────
-  router.post('/reset-password', async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const { token, newPassword } = req.body;
-      const tokenHash = tokenService.hashToken(token);
-      
-      const resetToken = await prisma.passwordResetToken.findFirst({
-        where: { tokenHash, status: 'PENDING', expiresAt: { gt: new Date() }, deletedAt: null },
-        include: { user: true }
-      });
-      if (!resetToken) return res.status(400).json({ error: 'INVALID_TOKEN' });
-      if (newPassword.length < 8) return res.status(400).json({ error: 'Min 8 chars' });
+  router.post('/reset-password', async (req: Request, res: Response) => {
+    const { token, newPassword } = req.body;
+    const gone = () => new AppException('INVALID_TOKEN', 'This link no longer works. Ask for a new one.', RetryTag.USER_ACTION_REQUIRED, 400);
+    const resetToken = typeof token === 'string' ? await prisma.passwordResetToken.findFirst({
+      where: { tokenHash: tokenService.hashToken(token), status: 'PENDING', expiresAt: { gt: new Date() }, deletedAt: null },
+      include: { user: { select: { email: true, firstName: true, lastName: true, tenantId: true } } },
+    }) : null;
+    if (!resetToken) throw gone();
+    const { userId, user } = resetToken;
+    const weak = validatePasswordStrength(newPassword, user);
+    if (weak) throw new ValidationError(weak, { password: weak });
+    const hashedPassword = await bcrypt.hash(newPassword, 12);
 
-      const hashedPassword = await bcrypt.hash(newPassword, 12);
-      // Same fail-closed path as change-password. This replaces an inline updateMany that
-      // matched only status ACTIVE — it missed CREATED sessions, which authMiddleware and
-      // refresh() both still honour, so a never-yet-used session survived a password reset.
-      // It was also not tenant-scoped. The shared primitive fixes both.
-      let resetInvalidatedCount = 0;
-      await prisma.$transaction(async (tx) => {
-        await tx.user.update({ where: { id: resetToken.userId }, data: { password: hashedPassword } });
-        await tx.passwordResetToken.update({ where: { id: resetToken.id }, data: { status: 'USED', usedAt: new Date() } });
-        resetInvalidatedCount = await authService.invalidateAllSessionsInTx(
-          tx,
-          resetToken.userId,
-          resetToken.user.tenantId
-        );
-      });
+    // Every open session ends in the same step as the new password, or neither happens.
+    const sessionsInvalidated = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.passwordResetToken.updateMany({ where: { id: resetToken.id, status: 'PENDING' }, data: { status: 'USED', usedAt: new Date() } });
+      if (!count) throw gone(); // the same link, pressed twice at once
+      await tx.user.update({ where: { id: userId }, data: { password: hashedPassword } });
+      return authService.invalidateAllSessionsInTx(tx, userId, user.tenantId);
+    });
 
-      // Security email + notification (best-effort, after commit)
-      await firms.get(resetToken.user.tenantId).then((firm) => emailService.sendPasswordChangedEmail(resetToken.user.email, firm)).catch(e =>
-        console.error('[RESET-PASSWORD] Security email failed:', e)
-      );
-      await notificationService.create({
-        tenantId: resetToken.user.tenantId,
-        recipientUserId: resetToken.userId,
-        type: 'PASSWORD_RESET_COMPLETED',
-        title: 'Password reset completed',
-        message: 'Your password was reset successfully. All active sessions have been revoked.',
-      }).catch(e => console.error('[RESET-PASSWORD] Notification failed:', e));
+    // Best-effort, after commit
+    await firms.get(user.tenantId).then((firm) => emailService.sendPasswordChangedEmail(user.email, firm)).catch((err) => logger.error({ err }, 'The notice about a changed password was not delivered'));
+    await notificationService.create({
+      tenantId: user.tenantId,
+      recipientUserId: userId,
+      type: 'PASSWORD_RESET_COMPLETED',
+      title: 'Password reset completed',
+      message: 'Your password was reset successfully. All active sessions have been revoked.',
+    }).catch((err) => logger.error({ err }, 'The password reset notification failed'));
+    await auditService.log({
+      tenantId: user.tenantId, eventType: 'PASSWORD_RESET_COMPLETED', entityType: 'User', entityId: userId,
+      actorIp: req.ip, actorUserAgent: req.headers['user-agent'], operation: 'PASSWORD_RESET', payload: { tokenId: resetToken.id, sessionsInvalidated },
+    }).catch((err) => logger.error({ err }, '[AUDIT_DELIVERY_FAILURE]'));
 
-      try {
-        await auditService.log({
-          tenantId: resetToken.user.tenantId,
-          eventType: 'PASSWORD_RESET_COMPLETED',
-          entityType: 'User',
-          entityId: resetToken.userId,
-          operation: 'PASSWORD_RESET',
-          payload: { tokenId: resetToken.id, sessionsInvalidated: resetInvalidatedCount },
-        });
-      } catch (e) {
-        console.error('[AUDIT_DELIVERY_FAILURE]', e);
-      }
-
-      res.json({ message: 'Password reset successfully. Please login.' });
-    } catch (err) { next(err); }
+    res.json({ message: 'Password reset successfully. Please login.' });
   });
 
   // ─── POST /api/auth/change-password ────────────────────────────────
@@ -467,15 +440,13 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       if (!currentPassword || !newPassword) {
         return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'currentPassword and newPassword are required.' });
       }
-      if (newPassword.length < 8) {
-        return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'New password must be at least 8 characters.' });
-      }
-
       const user = await prisma.user.findFirst({
         where: { id: userId, tenantId, deletedAt: null },
-        select: { id: true, email: true, tenantId: true, password: true },
+        select: { id: true, email: true, tenantId: true, password: true, firstName: true, lastName: true },
       });
       if (!user) return res.status(404).json({ success: false, code: 'USER_NOT_FOUND' });
+      const weak = typeof currentPassword === 'string' ? validatePasswordStrength(newPassword, user) : 'currentPassword must be text.';
+      if (weak) return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: weak });
 
       const valid = await bcrypt.compare(currentPassword, user.password);
       if (!valid) {
@@ -766,6 +737,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       });
 
       return res.json({
+        firm: publicFirm(await firms.get(invitation.tenantId)),
         email: maskedEmail,
         roleName: invitation.role.name,
         expiresAt: invitation.expiresAt.toISOString(),
@@ -785,50 +757,14 @@ export function createAuthRouter(prisma: PrismaClient): Router {
 
       const { token, password } = req.body as { token?: string; password?: string };
       if (!token || typeof token !== 'string') throw new ValidationError('token is required.');
-
-      const tokenHash = tokenService.hashToken(token);
-
-      const { userId, tenantId, invitationId } = await invitationService.acceptInvitation(
-        tokenHash,
-        { password }
-      );
-
-      // Load user + tenant for response (same shape as login)
-      const user = await prisma.user.findFirst({
-        where: { id: userId },
-        include: { tenant: { select: { id: true, name: true } } }
+      const { userId, tenantId, invitationId } = await invitationService.acceptInvitation(tokenService.hashToken(token), password, (email) => {
+        // The website before this release sends no details. Such a person is asked at the next sign-in.
+        const given = DETAILS.some((field) => req.body[field] !== undefined);
+        const who = given ? splitName(parse.name(req.body.name) ?? '') : {};
+        const weak = validatePasswordStrength(password, { email, ...who });
+        return forUser(readDetails(req.body, given ? DETAILS : [], weak ? { password: weak } : {}));
       });
-      if (!user) throw new Error('User not found after acceptance — data integrity error');
-
-      const [permissions] = await Promise.all([
-        permissionService.getPermissionManifest(userId, tenantId).catch(() => ({}))
-      ]);
-
-      // Consolidated session creation → opaque "<sessionId>.<secret>" refresh token.
-      const { sessionId, refreshToken } = await authService.createSession(userId, tenantId);
-      const jwtToken = authService.signAccessToken({ userId, tenantId, sessionId });
-
-      await auditService.log({
-        tenantId,
-        eventType: 'INVITATION_SESSION_CREATED',
-        entityType: 'Session',
-        entityId: sessionId,
-        actorUserId: userId,
-        operation: 'CREATE',
-        payload: { invitationId, sessionId },
-      });
-
-      return res.status(200).json({
-        success: true,
-        data: {
-          accessToken: jwtToken,
-          refreshToken, // opaque "<sessionId>.<secret>" — validated by POST /auth/refresh
-          user: { id: user.id, email: user.email, tenantId: user.tenantId },
-          organization: { id: user.tenant!.id, name: user.tenant!.name },
-          permissions,
-          sessionId
-        }
-      });
+      return res.status(200).json({ success: true, data: await openSession(req, userId, tenantId, 'INVITATION_SESSION_CREATED', { invitationId }) });
     } catch (err) {
       if (err instanceof InvitationAlreadyAcceptedError) {
         return res.status(409).json({ code: err.code, message: err.message });

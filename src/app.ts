@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { prisma } from './db';
-import { AppException, ValidationError } from './types/exceptions';
+import { AppException, ValidationError, TooManyTriesError } from './types/exceptions';
 import { correlationMiddleware } from './middleware/correlation.middleware';
 import { authMiddleware } from './middleware/auth.middleware';
 import { logger } from './utils/logger';
@@ -253,6 +253,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof AppException) {
     // Use logger.warn for expected business errors, not logger.error
     logger.warn({ err, correlationId, path: _req.path }, 'Application exception thrown');
+    if (err instanceof TooManyTriesError) res.setHeader('Retry-After', Math.max(1, Math.ceil((+err.until - Date.now()) / 1000)));
     res.status(err.httpStatus).json({
       code: err.code,
       message: err.message,

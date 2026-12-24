@@ -115,7 +115,7 @@ export class EmailService {
     await deliver({
       to, subject: 'Confirm your email', title: 'Confirm your email', log: 'Sign-up URL',
       lines: ['Open this link to choose a password. Your firm’s account opens right after.'],
-      button: { label: 'Confirm email', url: `${site()}/verify-email?token=${token}` },
+      button: { label: 'Confirm email', url: `${site()}/welcome?token=${token}` },
       small: ['The link works for 24 hours, on any device.', 'If you did not ask for this, ignore it. Nothing is created until a password is chosen.'],
     });
   }
@@ -172,7 +172,7 @@ export class EmailService {
   async sendMandateUploadEmail(to: string, { clientName, mandateType, uploadUrl, expiresAt, firm }: MandateLetter): Promise<void> {
     await deliver({
       to, firm, forClient: true, subject: `${firm.name} needs your ${mandateType}`, title: `Please send your ${mandateType}`, log: 'Mandate upload URL',
-      lines: [hello(clientName), `${firm.name} needs your signed ${mandateType} to go on with your file.`],
+      lines: [hello(clientName), `${firm.name} needs your signed ${mandateType} to continue with your file.`],
       button: { label: 'Upload the document', url: uploadUrl },
       small: uploadRules(expiresAt),
     });

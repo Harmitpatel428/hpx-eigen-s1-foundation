@@ -280,7 +280,7 @@ describe('Invitation Hardening', () => {
       }
     });
 
-    const body = { token: rawToken, password: 'Password1!' };
+    const body = { token: rawToken, password: 'Strong-Pass-1234' };
     const [r1, r2] = await Promise.all([
       req('POST', '/api/v1/auth/accept-invite', { body }),
       req('POST', '/api/v1/auth/accept-invite', { body })
@@ -324,7 +324,7 @@ describe('Invitation Hardening', () => {
     await prisma.role.update({ where: { id: ephemeralRole.id }, data: { deletedAt: new Date() } });
 
     const r = await req('POST', '/api/v1/auth/accept-invite', {
-      body: { token: rawToken, password: 'Password1!' }
+      body: { token: rawToken, password: 'Strong-Pass-1234' }
     });
 
     expect(r.status).toBe(422);
@@ -447,7 +447,7 @@ describe('Invitation Hardening', () => {
     });
 
     const r = await req('POST', '/api/v1/auth/accept-invite', {
-      body: { token: rawToken, name: 'Test L', password: 'Password1!' }
+      body: { token: rawToken, name: 'Test L', password: 'Strong-Pass-1234' }
     });
 
     expect(r.status).toBe(422);
@@ -468,7 +468,7 @@ describe('Invitation Hardening', () => {
     });
 
     const r = await req('POST', '/api/v1/auth/accept-invite', {
-      body: { token: rawToken, name: 'Test M', password: 'Password1!' }
+      body: { token: rawToken, name: 'Test M', password: 'Strong-Pass-1234' }
     });
 
     expect(r.status).toBe(422);
@@ -489,7 +489,7 @@ describe('Invitation Hardening', () => {
 
     // 1. Accept successfully
     const r1 = await req('POST', '/api/v1/auth/accept-invite', {
-      body: { token: rawToken, password: 'Password1!' }
+      body: { token: rawToken, password: 'Strong-Pass-1234' }
     });
     expect(r1.status).toBe(200); // (1) first acceptance succeeds
 
@@ -501,7 +501,7 @@ describe('Invitation Hardening', () => {
 
     // 2. Replay the same token
     const r2 = await req('POST', '/api/v1/auth/accept-invite', {
-      body: { token: rawToken, password: 'Password1!' }
+      body: { token: rawToken, password: 'Strong-Pass-1234' }
     });
 
     // (3) HTTP 409

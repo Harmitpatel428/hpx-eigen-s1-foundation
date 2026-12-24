@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import { redisCount, redisExpire, redisIncr, redisUncount } from '../../redis';
 import { RateLimitExceededError, TemporaryServiceError } from '../../types/exceptions';
 
@@ -10,9 +11,12 @@ import { RateLimitExceededError, TemporaryServiceError } from '../../types/excep
  */
 const inMemory = new Map<string, { count: number; until: number }>();
 const MOST_KEYS = 50_000;
+/** A key can hold an email address, and a visitor chooses how long that is. */
+const short = (key: string) => crypto.createHash('sha256').update(key).digest('base64url');
 
 export const tries = {
-  async add(key: string, windowSeconds: number): Promise<{ count: number; until: Date }> {
+  async add(name: string, windowSeconds: number): Promise<{ count: number; until: Date }> {
+    const key = short(name);
     const shared = await redisCount(`tries:${key}`, windowSeconds);
     if (shared) return { count: shared.count, until: new Date(Date.now() + shared.msLeft) };
     const now = Date.now();
@@ -24,7 +28,8 @@ export const tries = {
     if (inMemory.size > MOST_KEYS) inMemory.delete(inMemory.keys().next().value!);
     return { count: entry.count, until: new Date(entry.until) };
   },
-  async undo(key: string): Promise<void> {
+  async undo(name: string): Promise<void> {
+    const key = short(name);
     await redisUncount(`tries:${key}`);
     const entry = inMemory.get(key);
     if (entry && entry.count > 0) entry.count--;
@@ -44,38 +49,6 @@ export async function checkInviteCreation(actorUserId: string, tenantId: string,
 
 export const checkInviteTokenLookup = (ip: string) => allow(`invite:lookup:${ip}`, 5, 60);
 export const checkAcceptAttempts = (ip: string) => allow(`invite:accept:${ip}`, 10, 60);
-
-export async function checkResendLimit(email: string): Promise<number> {
-  const key = `resend:${email}:${Math.floor(Date.now() / 3600000)}`;
-  const attempts = await redisIncr(key);
-
-  if (attempts === null) {
-    throw new TemporaryServiceError();
-  }
-  
-  if (attempts === 1) {
-    await redisExpire(key, 3600);
-  }
-  
-  return attempts;
-}
-
-/**
- * Limit to max 5 login attempts per minute â€” fail-CLOSED: Redis outage blocks login
- * to prevent brute-force bypass via Redis disruption.
- */
-export async function checkLoginAttempts(email: string): Promise<number> {
-  const key = `login:${email}:${Math.floor(Date.now() / 60000)}`;
-  const attempts = await redisIncr(key);
-
-  if (attempts === null) return 1;
-
-  if (attempts === 1) {
-    await redisExpire(key, 60);
-  }
-
-  return attempts;
-}
 
 // 30/hr per session-id AND 30/hr per IP — both must pass. fail-CLOSED: refresh is a
 // security-sensitive credential exchange, so a Redis outage denies it (force re-login)

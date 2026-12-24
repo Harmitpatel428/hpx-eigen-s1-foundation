@@ -17,10 +17,13 @@ import { AuthService } from '../../src/services/auth.service';
 
 export const PASSWORD = 'Correct-Horse-9-Battery';
 export type Person = { id: string; email: string; tenantId: string; token: string; refreshToken: string; sessionId: string };
-type Options = { as?: { token: string } | null; body?: unknown; headers?: Record<string, string> };
+type Options = { as?: { token: string } | null; body?: unknown; headers?: Record<string, string>; /** The visitor's address. Without one, every call comes from somewhere else. */ from?: string };
 export type Reply = { status: number; body: any; headers: Headers; text: string };
 
+export const someAddress = () => `10.${crypto.randomInt(256)}.${crypto.randomInt(256)}.${crypto.randomInt(1, 255)}`;
+
 export async function openWorld() {
+  app.set('trust proxy', 1); // as behind one proxy, so a test can choose the visitor's address
   const prisma = new PrismaClient();
   const auth = new AuthService(prisma);
   const firms: string[] = [];
@@ -33,10 +36,10 @@ export async function openWorld() {
     prisma,
     base,
 
-    async call(method: string, path: string, { as, body, headers }: Options = {}): Promise<Reply> {
+    async call(method: string, path: string, { as, body, headers, from = someAddress() }: Options = {}): Promise<Reply> {
       const res = await fetch(`${base}${path.startsWith('/api') || path === '/health' ? '' : '/api/v1'}${path}`, {
         method, redirect: 'manual',
-        headers: { ...(body !== undefined && { 'content-type': 'application/json' }), ...(as && { authorization: `Bearer ${as.token}` }), ...headers },
+        headers: { 'x-forwarded-for': from, ...(body !== undefined && { 'content-type': 'application/json' }), ...(as && { authorization: `Bearer ${as.token}` }), ...headers },
         body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
       });
       const text = await res.text();
@@ -91,7 +94,17 @@ export type World = Awaited<ReturnType<typeof openWorld>>;
 export type Letter = { from: string; to: string; subject: string; html: string; text: string; reply_to?: string };
 /** Mail that leaves the app lands here instead of at the mail service. `state` decides how the service behaves. */
 export function openMailbox() {
-  const box = { sent: [] as Letter[], state: 'ok' as 'ok' | 'refuses', link: (letter: Letter) => letter.text.match(/https?:\/\/\S+/)![0], close: () => {} };
+  const box = {
+    sent: [] as Letter[], state: 'ok' as 'ok' | 'refuses',
+    link: (letter: Letter) => letter.text.match(/https?:\/\/\S+/)![0],
+    token: (letter: Letter) => new URL(box.link(letter)).searchParams.get('token')!,
+    /** Some letters leave after the reply, so that the reply takes equally long for a known and an unknown address. */
+    async arrived(count = 1): Promise<Letter[]> {
+      for (let i = 0; i < 100 && box.sent.length < count; i++) await new Promise((r) => setTimeout(r, 30));
+      return box.sent;
+    },
+    close: () => {},
+  };
   const real = globalThis.fetch;
   const key = process.env.RESEND_API_KEY;
   process.env.RESEND_API_KEY = 're_test';
@@ -104,4 +117,22 @@ export function openMailbox() {
   }) as typeof fetch;
   box.close = () => { globalThis.fetch = real; if (key === undefined) delete process.env.RESEND_API_KEY; else process.env.RESEND_API_KEY = key; };
   return box;
+}
+
+/** Stands in for the CAPTCHA service. Tokens starting with "good" pass once each. `state` 'none': no key is set at all. */
+export function openCaptcha() {
+  const desk = { state: 'none' as 'none' | 'ok' | 'down', used: new Set<string>(), close: () => {} };
+  const real = globalThis.fetch;
+  const key = process.env.TURNSTILE_SECRET_KEY;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (!String(url).startsWith('https://challenges.cloudflare.com')) return real(url, init);
+    if (desk.state === 'down') throw new TypeError('fetch failed');
+    const token = new URLSearchParams(String(init!.body)).get('response')!;
+    const success = token.startsWith('good') && !desk.used.has(token);
+    desk.used.add(token);
+    return new Response(JSON.stringify(success ? { success } : { success, 'error-codes': ['invalid-input-response'] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  const set = (value?: string) => { if (value === undefined) delete process.env.TURNSTILE_SECRET_KEY; else process.env.TURNSTILE_SECRET_KEY = value; };
+  desk.close = () => { globalThis.fetch = real; set(key); };
+  return Object.assign(desk, { turn(state: 'none' | 'ok' | 'down') { desk.state = state; set(state === 'none' ? undefined : 'test-secret'); } });
 }

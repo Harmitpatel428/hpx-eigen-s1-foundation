@@ -65,7 +65,8 @@ export class AuthService {
    */
   async createSession(
     userId: string,
-    tenantId: string
+    tenantId: string,
+    from: { ip?: string; userAgent?: string } = {}
   ): Promise<{ sessionId: string; refreshToken: string }> {
     const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { status: true } });
     if (user && DISABLED_USER_STATUSES.includes(user.status)) throw new AccountDisabledError();
@@ -79,6 +80,8 @@ export class AuthService {
         userId,
         status: SessionStatus.ACTIVE,
         refreshTokenHash,
+        ipAddress: from.ip,
+        userAgent: from.userAgent?.slice(0, 300),
         expiresAt: new Date(Date.now() + SESSION_LIFETIME_MS),
       },
     });

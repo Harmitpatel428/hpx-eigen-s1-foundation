@@ -184,12 +184,14 @@ export class InvitationService {
    */
   async acceptInvitation(
     tokenHash: string,
-    userData: { password?: string }
+    password: string | undefined,
+    /** For someone who is new here: checks the password and the details, and throws what is wrong with them. */
+    detailsFor: (email: string) => { firstName?: string; lastName?: string | null; phone?: string; age?: number }
   ): Promise<{ userId: string; tenantId: string; roleId: string; invitationId: string }> {
     // Pre-hash password outside the transaction (slow bcrypt should not hold DB lock)
     let passwordHash: string | undefined;
-    if (userData.password) {
-      passwordHash = await bcrypt.hash(userData.password, 12);
+    if (typeof password === 'string' && password.length <= 200) {
+      passwordHash = await bcrypt.hash(password, 12);
     }
 
     const accepted = await this.prisma.$transaction(async (tx) => {
@@ -247,14 +249,12 @@ export class InvitationService {
         }
         // ACTIVE user — assign role only, no credential change
       } else {
-        // New user — password required
-        if (!userData.password || userData.password.length < 8) {
-          throw new BusinessRuleViolationError('Password must be at least 8 characters.');
-        }
+        const details = detailsFor(inv.email);
 
         try {
           user = await tx.user.create({
             data: {
+              ...details,
               email: inv.email,
               tenantId: inv.tenantId,
               password: passwordHash!,
@@ -281,7 +281,7 @@ export class InvitationService {
       });
 
       // Audit: invitationId + userId + roleId only — raw token never in audit payload
-      await this.auditService.log({
+      await this.auditService.appendInTx(tx, {
         tenantId: inv.tenantId,
         eventType: 'INVITATION_ACCEPTED',
         entityType: 'UserInvitation',

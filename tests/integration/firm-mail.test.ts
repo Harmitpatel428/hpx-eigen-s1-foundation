@@ -80,6 +80,6 @@ describe('letters to staff', () => {
     const firm = await w.firm('V4UB Resets', contact);
     const clerk = await w.staff(firm, []);
     await w.call('POST', '/auth/forgot-password', { body: { email: clerk.email } });
-    expect(box.sent.map((m) => [m.to, m.from])).toEqual([[clerk.email, '"V4UB Resets" <noreply@hpxeigen.com>']]);
+    expect((await box.arrived()).map((m) => [m.to, m.from])).toEqual([[clerk.email, '"V4UB Resets" <noreply@hpxeigen.com>']]);
   });
 });

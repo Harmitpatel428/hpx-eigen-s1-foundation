@@ -7,6 +7,7 @@ import { requestContextStorage, RequestContext } from '../context/request-contex
 import { PermissionService, PermissionManifest } from '../services/permission.service';
 import { DISABLED_USER_STATUSES } from '../services/auth.service';
 import {
+  FirmClosedError,
   SessionExpiredError,
   SessionRevokedError,
   AuthenticationFailedError,
@@ -31,6 +32,10 @@ export interface AuthenticatedRequest extends Request {
 }
 
 const permissionService = new PermissionService(prisma);
+
+/** Closed by HPX Eigen. Not PROVISIONING: some working firms never left that state. */
+export const firmIsClosed = (firm: { status: string; isActive: boolean; deletedAt: Date | null }) =>
+  firm.status === 'SUSPENDED' || firm.status === 'ARCHIVED' || !firm.isActive || firm.deletedAt !== null;
 
 /**
  * Core auth middleware — validates JWT + session per S1.8a Session State Machine spec.
@@ -70,6 +75,8 @@ export async function authMiddleware(
     }
 
     const { sessionId, userId, tenantId } = payload;
+    // The database ignores a filter that is undefined, so a token without one of these would match any session.
+    if (![sessionId, userId, tenantId].every((id) => typeof id === 'string')) throw new AuthenticationFailedError();
 
     // Validate session per state machine spec:
     // Must be ACTIVE/CREATED, not expired, not soft-deleted, tenant-scoped
@@ -141,7 +148,7 @@ export async function authMiddleware(
     const [userRecord, permissions] = await Promise.all([
       prisma.user.findFirst({
         where: { id: userId, tenantId, deletedAt: { equals: null } },
-        select: { status: true, teamId: true, departmentId: true },
+        select: { status: true, teamId: true, departmentId: true, tenant: { select: { status: true, isActive: true, deletedAt: true } } },
       }),
       permissionService.getPermissionManifest(userId, tenantId),
       promote,
@@ -149,6 +156,7 @@ export async function authMiddleware(
     ]);
     // Suspension also revokes sessions; this covers one created while the suspension was being written.
     if (userRecord && DISABLED_USER_STATUSES.includes(userRecord.status)) throw new SessionRevokedError();
+    if (userRecord?.tenant && firmIsClosed(userRecord.tenant)) throw new FirmClosedError();
 
     (req as AuthenticatedRequest).user = {
       userId,
@@ -178,7 +186,8 @@ export async function authMiddleware(
     if (
       err instanceof AuthenticationFailedError ||
       err instanceof SessionExpiredError ||
-      err instanceof SessionRevokedError
+      err instanceof SessionRevokedError ||
+      err instanceof FirmClosedError
     ) {
       const e = err as { httpStatus: number; code: string; message: string };
       res.status(e.httpStatus).json({ code: e.code, message: e.message });
