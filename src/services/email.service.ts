@@ -19,13 +19,15 @@ type Letter = {
   subject: string;
   title: string;
   lines: string[];
-  button: { label: string; url: string };
+  /** To type on another page, so there is nothing to press. */
+  code?: string;
+  button?: { label: string; url: string };
   small?: string[];
   /** Whose letter it is. None, or a name that still waits for its review: HPX Eigen. */
   firm?: Firm;
   /** Clients see their firm only, and an answer goes to the firm. */
   forClient?: boolean;
-  /** What the link is called in the log of a computer without a mail key. */
+  /** What the link or the code is called in the log of a computer without a mail key. */
   log: string;
 };
 
@@ -40,7 +42,7 @@ function contactLines({ name, contact: { phone, email, address } }: Firm): strin
   return [...(ways ? [`Questions? ${ways[0].toUpperCase()}${ways.slice(1)}.`] : []), address ? `${name}, ${address}` : name];
 }
 
-function asHtml({ title, lines, button, small = [] }: Letter, name: string, foot: string[], look: Firm | undefined): string {
+function asHtml({ title, lines, code, button, small = [] }: Letter, name: string, foot: string[], look: Firm | undefined): string {
   const p = (text: string, style: string) => `<p style="margin:0 0 12px;${style}">${esc(text)}</p>`;
   const top = look?.logoUrl
     ? `<img src="${esc(site() + look.logoUrl)}" height="32" alt="${esc(name)}" style="display:block;height:32px;width:auto;max-width:240px;border:0;font-size:16px;font-weight:600;color:#111111">`
@@ -52,15 +54,15 @@ function asHtml({ title, lines, button, small = [] }: Letter, name: string, foot
 <tr><td style="border-top:2px solid ${esc(look?.color ?? '#111111')};padding:16px 0 32px">${top}</td></tr>
 <tr><td style="padding:0 0 32px"><h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;font-weight:600;letter-spacing:-0.02em">${esc(title)}</h1>
 ${lines.map((line) => p(line, 'font-size:16px;line-height:1.5')).join('\n')}
-<p style="margin:24px 0"><a href="${esc(button.url)}" style="display:inline-block;padding:12px 24px;border-radius:8px;background:#111111;color:#ffffff;font-size:16px;font-weight:500;text-decoration:none">${esc(button.label)}</a></p>
+${code ? `<p style="margin:24px 0;font-size:40px;line-height:1.2;font-weight:600;letter-spacing:0.08em;font-variant-numeric:tabular-nums">${esc(code)}</p>` : ''}${button ? `<p style="margin:24px 0"><a href="${esc(button.url)}" style="display:inline-block;padding:12px 24px;border-radius:8px;background:#111111;color:#ffffff;font-size:16px;font-weight:500;text-decoration:none">${esc(button.label)}</a></p>` : ''}
 ${small.map((line) => p(line, 'font-size:14px;line-height:1.5;color:#4b5563')).join('\n')}
-<p style="margin:0;font-size:14px;line-height:1.5;color:#4b5563">If the button does not open, copy this address into your browser:<br><span style="word-break:break-all">${esc(button.url)}</span></p></td></tr>
+${button ? `<p style="margin:0;font-size:14px;line-height:1.5;color:#4b5563">If the button does not open, copy this address into your browser:<br><span style="word-break:break-all">${esc(button.url)}</span></p>` : ''}</td></tr>
 <tr><td style="border-top:1px solid #e5e7eb;padding:16px 0 0">${foot.map((line) => p(line, 'font-size:13px;line-height:1.5;color:#4b5563')).join('\n')}</td></tr>
 </table></td></tr></table></body></html>`;
 }
 
-const asText = ({ title, lines, button, small = [] }: Letter, name: string, foot: string[]) =>
-  [name, title, ...lines, `${button.label}: ${button.url}`, ...small, '--', ...foot].join('\n\n');
+const asText = ({ title, lines, code, button, small = [] }: Letter, name: string, foot: string[]) =>
+  [name, title, ...lines, ...(code ? [code] : []), ...(button ? [`${button.label}: ${button.url}`] : []), ...small, '--', ...foot].join('\n\n');
 
 /**
  * Without a key: log the link and carry on, except in production, where that would make a mail look sent.
@@ -83,7 +85,7 @@ function sendingIsOff(devLog: string): boolean {
 /** Rejects when the letter did not go out. The library itself never throws: it hands back the error. */
 async function deliver(letter: Letter): Promise<void> {
   if (letter.forClient && (!letter.firm || letter.firm.held)) throw new Error('A firm can write to its clients once its name is approved.');
-  if (sendingIsOff(`[DEV MODE] ${letter.log}: ${letter.button.url}`)) return;
+  if (sendingIsOff(`[DEV MODE] ${letter.log}: ${letter.code ?? letter.button?.url}`)) return;
 
   const look = letter.firm?.held ? undefined : letter.firm;
   const name = look?.name ?? 'HPX Eigen';
@@ -155,6 +157,16 @@ export class EmailService {
       to, firm, subject: 'Your password was changed', title: 'Your password was changed', log: `Password changed notice for ${to}`,
       lines: [`The password of your account was changed on ${day(now)} at ${time(now)} (India time).`, 'If that was not you, choose a new one now and tell your administrator.'],
       button: { label: 'Choose a new password', url: `${site()}/forgot-password` },
+    });
+  }
+
+  /** The code stays out of the subject: a locked phone shows that to anyone. */
+  async sendSignInCodeEmail(to: string, code: string, firm?: Firm): Promise<void> {
+    await deliver({
+      to, firm, subject: 'Your sign-in code', title: 'Your sign-in code', log: 'Sign-in code',
+      lines: ['Type this code on the new device to finish signing in.'],
+      code: `${code.slice(0, 3)} ${code.slice(3)}`,
+      small: ['The code works once, for 10 minutes.', 'Not signing in right now? Then someone knows your password. Do not share this code, and choose a new password.'],
     });
   }
 

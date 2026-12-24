@@ -26,9 +26,11 @@ const BCRYPT_COST = parseInt(process.env.BCRYPT_COST ?? '12', 10);
 // the unconditional <=15m assertion in reg#9, >= 7 days AFTER the G2 (unified refreshing client)
 // deploy.
 const ACCESS_TOKEN_TTL_SECONDS = 604800; // 7 days
-// Session-row / refresh lifetime — matches the live login & signup/accept-invite behavior (7d).
-// Distinct from ACCESS_TOKEN_TTL_SECONDS: this is how long the Session row (and thus the refresh token) lives.
-const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+// How long someone stays signed in: the Session row, and with it the refresh token. authMiddleware reads the row on every
+// request, so a session ends on time although an access token lives longer. With "Keep me signed in" 30 days; without it
+// 12 hours, a working day and never a night on a shared computer.
+const HOUR_MS = 60 * 60 * 1000;
+const sessionLifetimeMs = (keep: boolean) => (keep ? 30 * 24 : 12) * HOUR_MS;
 
 // The statuses a session can still be USED from — exactly what authMiddleware and refresh()
 // accept. Single source of truth so a bulk invalidation can never silently miss a status that
@@ -66,7 +68,8 @@ export class AuthService {
   async createSession(
     userId: string,
     tenantId: string,
-    from: { ip?: string; userAgent?: string } = {}
+    from: { ip?: string; userAgent?: string } = {},
+    keep = false
   ): Promise<{ sessionId: string; refreshToken: string }> {
     const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { status: true } });
     if (user && DISABLED_USER_STATUSES.includes(user.status)) throw new AccountDisabledError();
@@ -82,7 +85,7 @@ export class AuthService {
         refreshTokenHash,
         ipAddress: from.ip,
         userAgent: from.userAgent?.slice(0, 300),
-        expiresAt: new Date(Date.now() + SESSION_LIFETIME_MS),
+        expiresAt: new Date(Date.now() + sessionLifetimeMs(keep)),
       },
     });
 

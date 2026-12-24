@@ -2,15 +2,15 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
 import { authMiddleware, AuthenticatedRequest, firmIsClosed } from '../middleware/auth.middleware';
 import { AuthService, DISABLED_USER_STATUSES } from '../services/auth.service';
-import { AppException, AuthenticationFailedError, FirmClosedError, ValidationError, InvitationAlreadyAcceptedError, RetryTag } from '../types/exceptions';
+import { AccountDisabledError, AppException, AuthenticationFailedError, FirmClosedError, ValidationError, InvitationAlreadyAcceptedError, RetryTag } from '../types/exceptions';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import jwt from 'jsonwebtoken';
 import { emailService } from '../services/email.service';
 import { PermissionService } from '../services/permission.service';
 import { TokenService } from '../services/auth/TokenService';
 import { checkInviteTokenLookup, checkAcceptAttempts, tries } from '../services/auth/RateLimitService';
 import { addressOf, gate, mayWriteTo } from '../services/auth/gate';
+import { checkCode, codeGone, codesAreOn, isKnownDevice, namedOwner, readToken, sendCode, tokenFor, wrongCode } from '../services/auth/device';
 import { accountsOf, readSignupForm, SignupService } from '../services/signup.service';
 import { check, parse, splitName } from '../domain/identity';
 import { validatePasswordStrength } from '../domain/password-policy';
@@ -59,14 +59,17 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   const firms = new FirmService(prisma);
   const signups = new SignupService(prisma);
 
-  /** Opens a session and returns everything the website starts with. The caller has checked who it is. */
-  async function openSession(req: Request, userId: string, tenantId: string, eventType: string, payload: Record<string, unknown> = {}) {
+  /**
+   * Opens a session and returns everything the website starts with. The caller has checked who it is.
+   * `proven`: this device showed that the person reads their mail, by a code or a link, now or earlier. It is not asked again.
+   */
+  async function openSession(req: Request, userId: string, tenantId: string, eventType: string, { keep = false, proven = true, payload = {} }: { keep?: boolean; proven?: boolean; payload?: Record<string, unknown> } = {}) {
     const from = { ip: req.ip, userAgent: req.headers['user-agent'] };
     const [user, permissions] = await Promise.all([
-      prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { id: true, email: true, tenantId: true, tenant: { select: { id: true, name: true } } } }),
+      prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { id: true, email: true, tenantId: true, password: true, tenant: { select: { id: true, name: true } } } }),
       permissionService.getPermissionManifest(userId, tenantId).catch(() => ({})),
     ]);
-    const { sessionId, refreshToken } = await authService.createSession(userId, tenantId, from);
+    const { sessionId, refreshToken } = await authService.createSession(userId, tenantId, from, keep);
     await auditService.log({
       tenantId, eventType, entityType: 'Session', entityId: sessionId, actorUserId: userId, actorIp: from.ip, actorUserAgent: from.userAgent,
       operation: 'CREATE', payload: { ...payload, sessionId },
@@ -78,8 +81,42 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       organization: { id: user.tenant!.id, name: user.tenant!.name },
       permissions,
       sessionId,
+      ...(proven && { device: tokenFor(user, 'device') }),
     };
   }
+
+  const withFirm = { tenant: { select: { status: true, isActive: true, deletedAt: true } } } as const;
+  type Entrant = Prisma.UserGetPayload<{ include: typeof withFirm }>;
+
+  /** The right password is not enough when the firm is closed or the account is disabled. */
+  function mayEnter(user: Entrant): void {
+    if (firmIsClosed(user.tenant)) throw new FirmClosedError();
+    if (DISABLED_USER_STATUSES.includes(user.status)) throw new AccountDisabledError();
+  }
+
+  /** The person whom /login gave this token for its next step, as their account is now. */
+  async function waitingFor(step: 'code' | 'details', token: unknown) {
+    const id = namedOwner(token);
+    const user = id ? await prisma.user.findFirst({ where: { id, deletedAt: null }, include: withFirm }) : null;
+    const claims = user && readToken(token, user, step);
+    return user && claims ? { user, claims } : null;
+  }
+
+  /** The last step of every sign-in with a password: ask for the details an older account lacks, or open the session. */
+  async function letIn(req: Request, res: Response, user: Entrant, { keep, proven, newDevice }: { keep: boolean; proven: boolean; newDevice: boolean }, canAsk: boolean) {
+    const missing = canAsk ? missingDetails(user) : [];
+    res.json({
+      success: true,
+      data: missing.length
+        ? { missing, token: tokenFor(user, 'details', { keep, proven, newDevice }), firm: publicFirm(await firms.get(user.tenantId)) }
+        : await openSession(req, user.id, user.tenantId, 'USER_LOGIN', { keep, proven, payload: { newDevice } }),
+    });
+  }
+
+  const noteCode = (req: Request, user: Entrant, eventType: string, payload: Record<string, unknown> = {}) => auditService.log({
+    tenantId: user.tenantId, eventType, entityType: 'User', entityId: user.id, actorUserId: user.id, actorIp: req.ip, actorUserAgent: req.headers['user-agent'],
+    operation: 'SIGN_IN', payload,
+  });
 
   /** The address on a "send me a letter" form, or null when it has had its three letters this hour. */
   async function askedFor(req: Request, letter: 'reset' | 'confirm'): Promise<string | null> {
@@ -218,31 +255,49 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     ], { askFirst: underAttack });
 
     const [id] = await accountsOf(prisma, email);
-    const user = id ? await prisma.user.findUnique({ where: { id }, include: { tenant: { select: { status: true, isActive: true, deletedAt: true } } } }) : null;
+    const user = id ? await prisma.user.findUnique({ where: { id }, include: withFirm }) : null;
     const right = await bcrypt.compare(password, user?.password || NOBODY);
     if (!user || !right) return void res.status(401).json(invalidCredentials);
     await Promise.all([undo(), tries.undo(account)]);
 
-    if (firmIsClosed(user.tenant)) throw new FirmClosedError();
+    mayEnter(user);
     if (!user.emailVerified) {
       return void res.status(403).json({ success: false, code: 'EMAIL_NOT_VERIFIED', message: 'Email address not verified. Check your inbox or request resend.', email: user.email, resendAvailable: true });
     }
-    const missing = missingDetails(user);
-    if (missing.length && req.body.asks === true && !DISABLED_USER_STATUSES.includes(user.status)) {
-      const token = jwt.sign({}, process.env.JWT_SECRET!, { subject: user.id, audience: 'details', expiresIn: 600 });
-      return void res.json({ success: true, data: { missing, token, firm: publicFirm(await firms.get(user.tenantId)) } });
+    const canAsk = req.body.asks === true; // the website of this release says so; the one before knows neither of the steps below
+    const known = isKnownDevice(user, req.body.devices);
+    if (known || !codesAreOn()) return void await letIn(req, res, user, { keep: req.body.keep === true, proven: known, newDevice: !known }, canAsk);
+    if (!canAsk) throw new AppException('CODE_NEEDED', 'Reload this page, then sign in again. We send a code to your email on every new device.', RetryTag.USER_ACTION_REQUIRED, 403);
+    const token = await sendCode(user, await firms.get(user.tenantId));
+    await noteCode(req, user, 'SIGN_IN_CODE_SENT');
+    res.json({ success: true, data: { codeSent: true, token } });
+  });
+
+  // ─── POST /api/auth/login/code ────────────────────────────────────
+  // The second step on a device that is new to this person. Its token comes from /login and opens nothing else.
+  router.post('/login/code', async (req: Request, res: Response) => {
+    const typed = typeof req.body.code === 'string' ? req.body.code.replace(/\s/g, '') : '';
+    if (!/^[0-9]{6}$/.test(typed)) throw new ValidationError('Enter the 6 digits from the email.', { code: 'Enter the 6 digits from the email.' });
+    const waiting = await waitingFor('code', req.body.token);
+    if (!waiting) throw codeGone();
+    const { user, claims } = waiting;
+    mayEnter(user);
+    const answer = await checkCode(user, claims.jti!, typed);
+    if (answer !== 'right') {
+      await noteCode(req, user, 'SIGN_IN_CODE_REFUSED', { triesLeft: answer });
+      throw answer ? wrongCode(answer) : codeGone();
     }
-    res.json({ success: true, data: await openSession(req, user.id, user.tenantId, 'USER_LOGIN') });
+    await letIn(req, res, user, { keep: req.body.keep === true, proven: true, newDevice: true }, true);
   });
 
   // ─── POST /api/auth/complete-details ──────────────────────────────
   // The second half of a sign-in for an account that lacks a detail. Its token comes from /login and opens nothing else.
   router.post('/complete-details', async (req: Request, res: Response) => {
-    let userId: string;
-    try { userId = String((jwt.verify(req.body.token, process.env.JWT_SECRET!, { audience: 'details' }) as jwt.JwtPayload).sub); } catch { throw new AuthenticationFailedError(); }
-    const user = await prisma.user.findFirst({ where: { id: userId, deletedAt: null }, select: { id: true, tenantId: true, firstName: true, lastName: true, phone: true, age: true } });
-    const missing = user ? missingDetails(user) : [];
-    if (!user || !missing.length) throw new AuthenticationFailedError();
+    const waiting = await waitingFor('details', req.body.token);
+    const missing = waiting ? missingDetails(waiting.user) : [];
+    if (!waiting || !missing.length) throw new AuthenticationFailedError();
+    const { user, claims: { keep, proven, newDevice } } = waiting;
+    mayEnter(user);
     const details = readDetails(req.body, missing);
     await prisma.$transaction(async (tx) => {
       await tx.user.update({ where: { id: user.id }, data: forUser(details) });
@@ -251,7 +306,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         actorIp: req.ip, actorUserAgent: req.headers['user-agent'], operation: 'UPDATE', payload: { fields: missing },
       });
     });
-    res.json({ success: true, data: await openSession(req, user.id, user.tenantId, 'USER_LOGIN') });
+    res.json({ success: true, data: await openSession(req, user.id, user.tenantId, 'USER_LOGIN', { keep, proven, payload: { newDevice } }) });
   });
 
   // ─── POST /api/auth/verify-email ──────────────────────────────────
@@ -427,7 +482,8 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       actorIp: req.ip, actorUserAgent: req.headers['user-agent'], operation: 'PASSWORD_RESET', payload: { tokenId: resetToken.id, sessionsInvalidated },
     }).catch((err) => logger.error({ err }, '[AUDIT_DELIVERY_FAILURE]'));
 
-    res.json({ message: 'Password reset successfully. Please login.' });
+    // The link came by email, so this device has proved the mailbox and is not asked for a code at the sign-in that follows.
+    res.json({ message: 'Password reset successfully. Please login.', user: { id: userId }, device: tokenFor({ id: userId, password: hashedPassword }, 'device') });
   });
 
   // ─── POST /api/auth/change-password ────────────────────────────────
@@ -502,6 +558,9 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         success: true,
         message: 'Password changed successfully. Please sign in again.',
         sessionsInvalidated: invalidatedCount,
+        // A new password forgets every known device. This one just proved itself again.
+        user: { id: userId },
+        device: tokenFor({ id: userId, password: hashed }, 'device'),
       });
     } catch (err) {
       next(err);
@@ -760,7 +819,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         const weak = validatePasswordStrength(password, { email, ...who });
         return forUser(readDetails(req.body, given ? DETAILS : [], weak ? { password: weak } : {}));
       });
-      return res.status(200).json({ success: true, data: await openSession(req, userId, tenantId, 'INVITATION_SESSION_CREATED', { invitationId }) });
+      return res.status(200).json({ success: true, data: await openSession(req, userId, tenantId, 'INVITATION_SESSION_CREATED', { payload: { invitationId } }) });
     } catch (err) {
       if (err instanceof InvitationAlreadyAcceptedError) {
         return res.status(409).json({ code: err.code, message: err.message });

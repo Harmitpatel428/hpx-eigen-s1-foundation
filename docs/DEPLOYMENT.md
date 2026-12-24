@@ -133,6 +133,25 @@ created: at signup, or by the seed for an organisation that lacks it.
 - If an organisation has no full admin left, a seed run with `SEED_ADMIN_EMAILS`
   restores Organization Admin.
 
+## (h) Sign-in codes
+
+A device that is new to someone needs a 6-digit code from their email. The website of the release before cannot ask for
+one, so the first release goes like this:
+
+1. Render → Environment: set `SIGN_IN_CODES=off`. Then deploy the backend. Everyone signs in as before.
+2. Deploy the website and sign in once.
+3. Delete `SIGN_IN_CODES` (Render restarts the service). Sign in again from a private window: a letter "Your sign-in code"
+   must arrive. From now on everyone types one code on each device they use, once.
+
+Without step 1 nobody can sign in between the two deploys: the old website shows "Reload this page, then sign in again".
+
+- **Mail is down.** New devices get "We could not send the email with your code", known devices sign in as usual. If it
+  lasts, set `SIGN_IN_CODES=off` until mail works again. The server logs a warning at every start while it is off.
+- **What makes a device known.** The code itself, or a link that came by email (sign-up, invitation, new password). It
+  lasts a year from the last sign-in. A new password forgets all of them; "Log out from all devices" does not.
+- **How long a sign-in lasts.** 30 days with "Keep me signed in", otherwise 12 hours. Sessions from before keep their 7 days.
+- **Undo.** `SIGN_IN_CODES=off` is enough. Nothing is stored in the database.
+
 ## RESOLVED — production deploy path now runs the seed automatically
 
 `render-deploy.sh`, `render.yaml` (`startCommand`), and `Dockerfile` (`CMD`)

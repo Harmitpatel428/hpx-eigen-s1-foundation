@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import app from './app';
+import { codesAreOn } from './services/auth/device';
 import { logger } from './utils/logger';
 import { prisma } from './db';
 import { redisClose } from './redis';
@@ -33,6 +34,7 @@ server.on('listening', () => {
   logger.info({ storage: storageState }, `[HPX Eigen S1] storage provider: ${storageState}`);
   const scanState = virusScanService.isEnabled() ? 'enabled' : 'DISABLED';
   logger.info({ virusScan: scanState }, `[HPX Eigen S1] virus scanning: ${scanState}`);
+  if (!codesAreOn()) logger.warn('[HPX Eigen S1] SECURITY: SIGN_IN_CODES=off, so new devices sign in without a code. Remove it once the website asks for codes and mail works.');
   if (!virusScanService.isEnabled() && (process.env.NODE_ENV ?? 'development') === 'production') {
     logger.warn('[HPX Eigen S1] SECURITY: virus scanning is DISABLED in production — uploads are ACCEPTED UNSCANNED (policy bypass). Set VIRUS_SCAN_ENABLED=true to restore fail-closed scanning.');
   }

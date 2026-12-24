@@ -16,3 +16,7 @@ try { require('dotenv').config(); } catch (_) {}
 // and dotenv re-adds a DELETED key, turning Redis back on mid-run; a present-but-empty
 // key is left alone, so '' survives the re-import and keeps Redis off the whole run.
 process.env.REDIS_URL = '';
+
+// Suites sign in only to get a session. The code for a new device has a suite of its own, signin-code.test.ts,
+// which switches it on again.
+process.env.SIGN_IN_CODES = 'off';
