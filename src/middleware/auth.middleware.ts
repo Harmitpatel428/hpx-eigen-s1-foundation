@@ -155,15 +155,16 @@ export async function authMiddleware(
       touch,
     ]);
     // Suspension also revokes sessions; this covers one created while the suspension was being written.
-    if (userRecord && DISABLED_USER_STATUSES.includes(userRecord.status)) throw new SessionRevokedError();
-    if (userRecord?.tenant && firmIsClosed(userRecord.tenant)) throw new FirmClosedError();
+    // No record: the account was deleted, or it belongs to another firm than the token says.
+    if (!userRecord || DISABLED_USER_STATUSES.includes(userRecord.status)) throw new SessionRevokedError();
+    if (userRecord.tenant && firmIsClosed(userRecord.tenant)) throw new FirmClosedError();
 
     (req as AuthenticatedRequest).user = {
       userId,
       tenantId,
       sessionId,
-      teamId: userRecord?.teamId ?? null,
-      departmentId: userRecord?.departmentId ?? null,
+      teamId: userRecord.teamId ?? null,
+      departmentId: userRecord.departmentId ?? null,
       permissions,
       impersonatedByUserId: (session as any).impersonatedByUserId ?? null,
     };

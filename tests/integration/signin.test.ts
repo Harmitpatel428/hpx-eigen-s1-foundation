@@ -64,6 +64,13 @@ describe('signing in', () => {
     await w.prisma.tenant.update({ where: { id: closing.id }, data: { status: 'PROVISIONING' } }); // three real firms work in this state
     expect((await signIn(clerk.email)).status).toBe(200);
   });
+
+  it('ends for a person whose account was deleted, also in a session that is already open', async () => {
+    const clerk = await someone();
+    await w.prisma.user.update({ where: { id: clerk.id }, data: { deletedAt: new Date() } });
+    expect((await w.call('GET', '/users/me', { as: clerk })).status).toBe(401);
+    expect((await w.call('GET', '/sessions', { as: clerk })).status).toBe(401);
+  });
 });
 
 describe('guessing', () => {
