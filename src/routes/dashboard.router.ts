@@ -5,6 +5,7 @@ import { leadOwnerFilter } from '../utils/lead-scope.helper';
 import { buildAssigneeConjuncts } from '../utils/scope.helper';
 import { ValidationError } from '../types/exceptions';
 import { acceptedCase, dealWhere } from '../utils/deal.helper';
+import { clientLine } from '../services/client-line.service';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -90,6 +91,16 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
           pipelineByStage: byStage.map(g => ({ stage: g.stage, count: g._count._all, value: g._sum.expectedValue?.toNumber() ?? 0, avgDaysInStage: avgDaysInStage(g.stage) })),
         },
       });
+    } catch (err) { next(err); }
+  });
+
+  /**
+   * GET /api/v1/dashboard/line — the clients in progress and their overdue follow-ups, for the departments
+   * the caller can view (lead:view, doc:view, process:view; 403 with none), each in that department's own scope.
+   */
+  router.get('/line', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      res.json({ success: true, data: await clientLine(prisma, (req as AuthenticatedRequest).user) });
     } catch (err) { next(err); }
   });
 
