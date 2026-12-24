@@ -164,6 +164,17 @@ model Tenant {
   updatedAt          DateTime           @updatedAt
   deletedAt          DateTime?
 
+  // The firm's own face, shown to its clients.
+  casePrefix         String?            @db.VarChar(6) // letters in front of its Case IDs
+  brandColor         String?            @db.VarChar(7) // #RRGGBB; null = the default colour
+  contactEmail       String?
+  contactPhone       String?
+  contactAddress     String?
+  // Set when the name is that of a bank, a public body or HPX Eigen: portal, invites and client
+  // mail wait for scripts/review-firm-names.ts. A held rename waits in pendingName instead.
+  nameHeldAt         DateTime?
+  pendingName        String?
+
   roles            Role[]
   users            User[]
   userInvitations  UserInvitation[]
@@ -174,7 +185,9 @@ model Tenant {
   docPresets       DocPreset[]
   docCases         DocCase[]
 
-  settings TenantSettings?
+  settings        TenantSettings?
+  logo            TenantLogo?
+  portalAddresses PortalAddress[]
 
   @@index([status])
   @@index([deletedAt])
@@ -284,6 +297,7 @@ model User {
   firstName         String?
   lastName          String?
   phone             String?
+  age               Int? // asked to check for 18 or over; never in lists or exports
   avatarUrl         String?
   emailVerified     DateTime?
   verifiedAt        DateTime?
@@ -930,6 +944,7 @@ model Invoice {
   updatedAt       DateTime      @updatedAt
   deletedAt       DateTime?
   billingName     String?
+  issuerName      String? // the firm's name when it was sent; a later rename never changes it
   idempotencyKey  String?
 
   opportunity Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
@@ -1283,8 +1298,10 @@ model DocCase {
   id                String        @id @default(uuid()) @db.Uuid
   tenantId          String        @db.Uuid
   leadId            String        @db.Uuid
-  // Public case identifier shown to clients: HPX-XXXX-XXXX. Null until handoff confirm.
+  // Public case identifier shown to clients: V4UB-XXXX-XXXX. Null until handoff confirm.
   caseNumber        String?       @unique
+  // The 8 characters after the prefix. They never change, so an ID printed with an older prefix still finds the file.
+  caseCode          String?       @unique @db.VarChar(8)
   presetId          String?       @db.Uuid
   presetVersion     Int?
   assignedTo        String?       @db.Uuid
@@ -1439,6 +1456,7 @@ model PortalAuthAttempt {
   case DocCase? @relation(fields: [caseId], references: [id], onDelete: SetNull)
 
   @@index([caseNumber, ipAddress, attemptedAt])
+  @@index([ipAddress, attemptedAt])
   @@index([attemptedAt])
 }
 
@@ -1876,8 +1894,57 @@ model TenantSettings {
   // NULL = use frontend defaults (DEFAULT_TEMPLATE / "Team HPX Eigen").
   pendingReminderTemplate     String?
   pendingReminderOrgName      String?
+  // What clients see on the portal. Staff entered the expected date as an internal one, so firms
+  // that existed before 2026-12-24 have to switch it on themselves.
+  portalOpen            Boolean  @default(true)
+  portalShowExpected    Boolean  @default(false)
+  portalShowDocuments   Boolean  @default(true)
+  portalShowUpdates     Boolean  @default(true)
+  portalWelcome         String?
+  portalLanguage        String   @default("en") // 'en' | 'hi'
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+}
+
+// Where a firm's portal lives: "v4ub" is /p/v4ub, "track.v4ub.com" is a domain of its own.
+// Rows are never deleted and never move to another firm, so a printed link cannot come to point
+// at a stranger. One row per firm is current: "PortalAddress_one_current" (partial, migration only).
+model PortalAddress {
+  value     String   @id
+  tenantId  String   @db.Uuid
+  isCurrent Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+}
+
+// PNG or JPEG, 256 KB at most. In the database, so a restore brings the logo back with the firm.
+model TenantLogo {
+  tenantId    String   @id @db.Uuid
+  bytes       Bytes
+  contentType String
+  sha256      String   @db.Char(64) // also the public file name
+  updatedAt   DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([sha256])
+}
+
+// What someone typed at sign-up. No firm and no user exists until the mailed link is opened and a
+// password chosen. Expired rows are deleted by the next sign-up.
+model SignupRequest {
+  id        String    @id @default(uuid()) @db.Uuid
+  email     String
+  tokenHash String    @unique @db.Char(64)
+  data      Json
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([email])
 }
 
 // ═══════════════════════════════════════════════════════════════════

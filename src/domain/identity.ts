@@ -86,9 +86,15 @@ function slug(value: unknown): string | null {
   return RESERVED.has(text) || isHeldName(text) ? null : text;
 }
 
+/** One line that clients read, such as an address or a welcome. Any language and sign, but no tags and nothing invisible. */
+export function plainLine(value: unknown, longest: number): string | null {
+  const line = tidy(value);
+  return line && seen(line) <= longest && /^[\p{L}\p{M}\p{N}\p{P}\p{S}\u200c\u200d ]+$/u.test(line) && !/[<>]/.test(line) ? line : null;
+}
+
 export const parse = { companyName, name: personName, email, phone, age, color, casePrefix, slug };
 
-const SAY: Record<keyof typeof parse, string> = {
+export const SAY: Record<keyof typeof parse, string> = {
   companyName: 'Enter your company name: 2 to 100 letters or numbers, without a web link.',
   name: 'Enter your full name: letters only, up to 80.',
   email: 'Enter an email address like name@company.com.',

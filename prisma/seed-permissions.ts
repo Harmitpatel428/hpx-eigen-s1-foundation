@@ -76,6 +76,9 @@ const PERMISSIONS = [
   // PRESET_ROLES list). Resetting another member's password must not ride on user:manage, which
   // tenants routinely delegate to HR/Support/Dept managers (privilege-escalation vector onto admins).
   { slug: 'user:password:reset', module: 'Admin', description: "Admin-only: set/reset another member's password (Settings → Members)" },
+  // The firm's own name, mark and portal (Organization Admin only, through the all-permissions grant).
+  { slug: 'firm:manage', module: 'Admin', description: "Change the firm's name, colour, logo, contact details, Case ID prefix and what clients see" },
+  { slug: 'firm:export', module: 'Admin', description: "Download all of the firm's clients, files, invoices and payments" },
   // reg #10 (WP-1 PR-1): the admin-impersonation permission was removed with the feature (V10).
   // Anti-resurrection guard: tests/unit/impersonation-removed.test.ts fails if the slug returns.
   // Departments & Teams

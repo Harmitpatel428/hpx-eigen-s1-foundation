@@ -1,7 +1,7 @@
 import type { BulkAssignRejection } from '../domain/bulk-assign';
 
 /** Optional structured part of an error response. Sent only when an exception sets it. */
-export type ErrorDetails = { items: BulkAssignRejection[] };
+export type ErrorDetails = { items: BulkAssignRejection[] } | { fields: Record<string, string> };
 
 export enum RetryTag {
   RETRYABLE = 'RETRYABLE',
@@ -24,8 +24,10 @@ export class AppException extends Error {
 }
 
 export class ValidationError extends AppException {
-  constructor(message: string) {
+  /** `fields`: what is wrong, by field, in words for the person who typed it. */
+  constructor(message: string, fields?: Record<string, string>) {
     super('VALIDATION_ERROR', message, RetryTag.NON_RETRYABLE, 400);
+    if (fields) this.details = { fields };
   }
 }
 
@@ -73,8 +75,9 @@ export class ResourceNotFoundError extends AppException {
 }
 
 export class DuplicateResourceError extends AppException {
-  constructor(message = 'Resource already exists.') {
+  constructor(message = 'Resource already exists.', fields?: Record<string, string>) {
     super('DUPLICATE_RESOURCE', message, RetryTag.NON_RETRYABLE, 409);
+    if (fields) this.details = { fields };
   }
 }
 

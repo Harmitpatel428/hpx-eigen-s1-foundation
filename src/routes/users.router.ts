@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { UserService } from '../services/user.service';
+import { FirmService } from '../services/firm.service';
 import { InvitationService } from '../services/invitation.service';
 import { AdminLockoutService } from '../services/admin-lockout.service';
 import { ValidationError, BusinessRuleViolationError, DuplicateResourceError } from '../types/exceptions';
@@ -17,6 +18,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export function createUsersRouter(prisma: PrismaClient): Router {
   const router = Router();
   const userService = new UserService(prisma);
+  const firms = new FirmService(prisma);
   const invitationService = new InvitationService(prisma);
   const adminLockoutService = new AdminLockoutService(prisma);
   const auditService = new AuditService(prisma);
@@ -77,6 +79,7 @@ export function createUsersRouter(prisma: PrismaClient): Router {
         roles: user.userRoles.map((ur: any) => ur.role.name),
         isImpersonated: !!impersonatedByUserId,
         impersonatedByUserId: impersonatedByUserId ?? null,
+        firm: await firms.get(tenantId),
       };
 
       res.json({

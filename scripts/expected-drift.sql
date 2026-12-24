@@ -20,6 +20,8 @@
 -- index (WHERE "caseTypeId" IS NULL) for the tenant-wide row. Verified against
 -- a scratch DB: migrate diff emits NOTHING for it (Prisma ignores partial
 -- indexes it cannot model), so no statement is added below.
+-- The same holds for "PortalAddress_one_current" (20261224000000_firm_identity), which allows a
+-- firm one current portal address.
 
 -- CreateIndex
 CREATE INDEX "LeadPhone_phoneNormalized_tenantId_idx" ON "LeadPhone"("phoneNormalized", "tenantId");

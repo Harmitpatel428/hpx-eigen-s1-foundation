@@ -1,0 +1,89 @@
+/**
+ * The real app on a free port, and firms with staff to try things on.
+ *
+ *   const w = await openWorld();
+ *   const v4ub = await w.firm('V4UB Solutions');
+ *   const owner = await w.staff(v4ub, 'admin');
+ *   const res = await w.call('PATCH', '/firm', { as: owner, body: { name: 'New name' } });
+ *   await w.close();
+ */
+import * as http from 'http';
+import * as crypto from 'crypto';
+import * as bcrypt from 'bcryptjs';
+import { AddressInfo } from 'net';
+import { PrismaClient, ScopeType, Tenant } from '@prisma/client';
+import app from '../../src/app';
+import { AuthService } from '../../src/services/auth.service';
+
+export const PASSWORD = 'Correct-Horse-9-Battery';
+export type Person = { id: string; email: string; tenantId: string; token: string; refreshToken: string; sessionId: string };
+type Options = { as?: { token: string } | null; body?: unknown; headers?: Record<string, string> };
+export type Reply = { status: number; body: any; headers: Headers; text: string };
+
+export async function openWorld() {
+  const prisma = new PrismaClient();
+  const auth = new AuthService(prisma);
+  const firms: string[] = [];
+  const server = http.createServer(app);
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const passwordHash = bcrypt.hashSync(PASSWORD, 4);
+
+  return {
+    prisma,
+    base,
+
+    async call(method: string, path: string, { as, body, headers }: Options = {}): Promise<Reply> {
+      const res = await fetch(`${base}${path.startsWith('/api') || path === '/health' ? '' : '/api/v1'}${path}`, {
+        method, redirect: 'manual',
+        headers: { ...(body !== undefined && { 'content-type': 'application/json' }), ...(as && { authorization: `Bearer ${as.token}` }), ...headers },
+        body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+      });
+      const text = await res.text();
+      let parsed: unknown = null;
+      try { parsed = JSON.parse(text); } catch { /* not JSON */ }
+      return { status: res.status, body: parsed, headers: res.headers, text };
+    },
+
+    async firm(name: string, data: Record<string, unknown> = {}): Promise<Tenant> {
+      const firm = await prisma.tenant.create({ data: { name, status: 'ACTIVE', ...data } });
+      firms.push(firm.id);
+      return firm;
+    },
+    /** Remember a firm that the product itself created, so close() removes it. */
+    track(id: string) { firms.push(id); },
+
+    /** Someone who is signed in. 'admin' has every permission; otherwise exactly the listed ones. */
+    async staff(firm: { id: string }, can: 'admin' | string[], data: Record<string, unknown> = {}, scope: ScopeType = 'ORGANIZATION'): Promise<Person> {
+      const user = await prisma.user.create({
+        data: { tenantId: firm.id, email: `u-${crypto.randomUUID()}@firm.test`, firstName: 'Asha', lastName: 'Rao', phone: '+919825010001', age: 34, password: passwordHash, status: 'ACTIVE', emailVerified: new Date(), ...data },
+      });
+      const permissions = await prisma.permission.findMany({ where: can === 'admin' ? {} : { slug: { in: can } }, select: { id: true } });
+      if (can !== 'admin' && permissions.length !== can.length) throw new Error(`a permission is not seeded: ${can.join(', ')}`);
+      const role = await prisma.role.create({
+        data: { tenantId: firm.id, name: can === 'admin' ? `Organization Admin ${crypto.randomUUID().slice(0, 8)}` : `Role ${crypto.randomUUID().slice(0, 8)}`, isSystem: can === 'admin', permissions: { create: permissions.map((p) => ({ permissionId: p.id })) } },
+      });
+      await prisma.userRole.create({ data: { userId: user.id, roleId: role.id, scopeType: scope } });
+      const { refreshToken, sessionId } = await auth.createSession(user.id, firm.id);
+      const token = auth.signAccessToken({ userId: user.id, tenantId: firm.id, sessionId });
+      return { id: user.id, email: user.email, tenantId: firm.id, token, refreshToken, sessionId };
+    },
+
+    async close() {
+      await new Promise<void>((done) => server.close(() => done()));
+      // Delete every row of these firms. Tables that others still point to wait for the next round.
+      const tables = await prisma.$queryRaw<{ t: string }[]>`SELECT table_name AS t FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'tenantId' AND data_type = 'uuid'`;
+      const ids = firms.map((id) => `'${id}'::uuid`).join(',');
+      let left = firms.length ? [...tables.map(({ t }) => `DELETE FROM "${t}" WHERE "tenantId" IN (${ids})`), `DELETE FROM "Tenant" WHERE id IN (${ids})`] : [];
+      for (let before = Infinity; left.length && left.length < before;) {
+        before = left.length;
+        const blocked: string[] = [];
+        for (const sql of left) await prisma.$executeRawUnsafe(sql).catch(() => blocked.push(sql));
+        left = blocked;
+      }
+      if (left.length) console.warn('world.close() could not delete:', left);
+      await prisma.$disconnect();
+    },
+  };
+}
+export type World = Awaited<ReturnType<typeof openWorld>>;

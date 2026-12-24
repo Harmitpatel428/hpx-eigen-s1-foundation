@@ -1,0 +1,240 @@
+/**
+ * Who a firm is: the only place that reads or changes its name, mark, contact details, portal
+ * address and what its clients may see. Every query names the tenant; the ID never comes from a body.
+ */
+import * as crypto from 'crypto';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { AuditService } from './audit.service';
+import { isHeldName, parse, plainLine, prefixFrom, SAY, slugsFrom } from '../domain/identity';
+import { readImage } from '../domain/image';
+import { BusinessRuleViolationError, DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
+
+type Db = PrismaClient | Prisma.TransactionClient;
+export type Actor = { tenantId: string; userId: string; ip?: string; userAgent?: string };
+
+const SELECT = {
+  id: true, name: true, status: true, isActive: true, deletedAt: true, casePrefix: true, brandColor: true,
+  contactEmail: true, contactPhone: true, contactAddress: true, nameHeldAt: true, pendingName: true,
+  logo: { select: { sha256: true } },
+  portalAddresses: { where: { isCurrent: true }, select: { value: true } },
+  settings: { select: { portalOpen: true, portalShowExpected: true, portalShowDocuments: true, portalShowUpdates: true, portalWelcome: true, portalLanguage: true } },
+} satisfies Prisma.TenantSelect;
+type Row = Prisma.TenantGetPayload<{ select: typeof SELECT }>;
+
+const describeFirm = (row: Row) => {
+  const address = row.portalAddresses[0]?.value;
+  return {
+    id: row.id,
+    name: row.name,
+    color: row.brandColor,
+    logoUrl: row.logo ? `/api/v1/portal/logo/${row.logo.sha256}` : null,
+    casePrefix: row.casePrefix ?? prefixFrom(row.name),
+    portalUrl: !address ? null : address.includes('.') ? `https://${address}/` : `/p/${address}`,
+    /** The name waits for a review: no portal, no invites, no mail to clients. */
+    held: row.nameHeldAt !== null,
+    pendingName: row.pendingName,
+    /** Closed by HPX Eigen. PROVISIONING is not closed: such firms are in daily use. */
+    closed: !row.isActive || row.deletedAt !== null || row.status === 'SUSPENDED' || row.status === 'ARCHIVED',
+    contact: { email: row.contactEmail, phone: row.contactPhone, address: row.contactAddress },
+    portal: {
+      open: row.settings?.portalOpen ?? true,
+      showExpected: row.settings?.portalShowExpected ?? false,
+      showDocuments: row.settings?.portalShowDocuments ?? true,
+      showUpdates: row.settings?.portalShowUpdates ?? true,
+      welcome: row.settings?.portalWelcome ?? null,
+      language: row.settings?.portalLanguage === 'hi' ? ('hi' as const) : ('en' as const),
+    },
+  };
+};
+export type Firm = ReturnType<typeof describeFirm>;
+
+/** All that a stranger on the portal page may know. No IDs, no counts. */
+export const publicFirm = (firm: Firm) => ({
+  name: firm.name,
+  color: firm.color,
+  logoUrl: firm.logoUrl,
+  open: firm.portal.open && !firm.closed,
+  language: firm.portal.language,
+  welcome: firm.closed ? null : firm.portal.welcome,
+  contact: firm.closed ? { email: null, phone: null, address: null } : firm.contact,
+});
+
+/** Read on every portal visit and every sign-in, so kept for a minute. Another server process sees a change within that minute. */
+const KEEP_MS = 60_000;
+const kept = new Map<string, { firm: Firm; until: number }>();
+export const forgetFirm = (tenantId: string) => { kept.delete(tenantId); };
+
+const UNMISTAKABLE = 'abcdefghjkmnpqrstuvwxyz23456789';
+const randomTail = () => Array.from({ length: 6 }, () => UNMISTAKABLE[crypto.randomInt(UNMISTAKABLE.length)]).join('');
+const ADDRESSES_PER_FIRM = 5;
+
+/** The first free address for this name. ON CONFLICT DO NOTHING decides, so two firms asking at once cannot get the same one. */
+async function claimAddress(db: Db, tenantId: string, name: string): Promise<void> {
+  const best = slugsFrom(name);
+  const stem = (best[0] ?? 'firm').slice(0, 33).replace(/-+$/, '');
+  const numbered = best.length ? [2, 3, 4, 5, 6, 7, 8, 9].map((n) => `${stem}-${n}`) : [];
+  for (const value of [...best, ...numbered, ...[1, 2, 3].map(() => `${stem}-${randomTail()}`)]) {
+    const { count } = await db.portalAddress.createMany({ data: [{ value, tenantId }], skipDuplicates: true });
+    if (count || await db.portalAddress.findFirst({ where: { tenantId, isCurrent: true }, select: { value: true } })) return;
+  }
+  throw new Error('no free portal address');
+}
+
+/** For a firm that has just been created, or that existed before firms had letters and an address. */
+export async function settleFirm(db: Db, firm: { id: string; name: string; held: boolean }): Promise<void> {
+  await db.tenant.updateMany({ where: { id: firm.id, casePrefix: null }, data: { casePrefix: prefixFrom(firm.name) } });
+  if (!firm.held) await claimAddress(db, firm.id, firm.name);
+}
+
+export class FirmService {
+  private readonly audit: AuditService;
+
+  constructor(private readonly prisma: PrismaClient) {
+    this.audit = new AuditService(prisma);
+  }
+
+  async get(tenantId: string): Promise<Firm> {
+    const known = kept.get(tenantId);
+    return known && known.until > Date.now() ? known.firm : this.read(tenantId);
+  }
+
+  private async read(tenantId: string): Promise<Firm> {
+    const find = () => this.prisma.tenant.findUnique({ where: { id: tenantId }, select: SELECT });
+    let row = await find();
+    if (!row) throw new ResourceNotFoundError();
+    if (!row.casePrefix || (!row.portalAddresses.length && !row.nameHeldAt)) {
+      await settleFirm(this.prisma, { id: row.id, name: row.name, held: row.nameHeldAt !== null });
+      row = (await find())!;
+    }
+    const firm = describeFirm(row);
+    kept.set(tenantId, { firm, until: Date.now() + KEEP_MS });
+    return firm;
+  }
+
+  /** The firm behind a portal address ("v4ub", or "track.v4ub.com"). Unknown and held are the same "not found". */
+  async atAddress(address: unknown): Promise<Firm> {
+    const value = typeof address === 'string' && /^[a-z0-9.-]{1,253}$/i.test(address) ? address.toLowerCase() : null;
+    const found = value && await this.prisma.portalAddress.findUnique({ where: { value }, select: { tenantId: true } });
+    const firm = found ? await this.get(found.tenantId) : null;
+    if (!firm || firm.held) throw new ResourceNotFoundError();
+    return firm;
+  }
+
+  /** Changes only the fields that were sent, so two people editing different fields cannot undo each other. */
+  async update(who: Actor, body: unknown): Promise<Firm> {
+    const sent = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const wrong: Record<string, string> = {};
+    const read = <T>(field: string, rule: (value: unknown) => T | null, say: string, mayBeEmpty = false): T | null | undefined => {
+      if (sent[field] === undefined) return undefined;
+      if (mayBeEmpty && (sent[field] === null || sent[field] === '')) return null;
+      const value = rule(sent[field]);
+      if (value === null) wrong[field] = say;
+      return value;
+    };
+    const yesOrNo = (field: string) => read(field, (v) => (typeof v === 'boolean' ? v : null), 'Choose on or off.') ?? undefined;
+
+    const name = read('name', parse.companyName, SAY.companyName) ?? undefined;
+    const address = read('address', parse.slug, SAY.slug) ?? undefined;
+    const firm = {
+      brandColor: read('color', parse.color, SAY.color, true),
+      casePrefix: read('casePrefix', parse.casePrefix, SAY.casePrefix) ?? undefined,
+      contactEmail: read('contactEmail', parse.email, SAY.email, true),
+      contactPhone: read('contactPhone', parse.phone, SAY.phone, true),
+      contactAddress: read('contactAddress', (v) => plainLine(v, 200), 'Use up to 200 characters, without < or >.', true),
+    };
+    const settings = {
+      portalOpen: yesOrNo('open'),
+      portalShowExpected: yesOrNo('showExpected'),
+      portalShowDocuments: yesOrNo('showDocuments'),
+      portalShowUpdates: yesOrNo('showUpdates'),
+      portalWelcome: read('welcome', (v) => plainLine(v, 160), 'Use up to 160 characters, without < or >.', true),
+      portalLanguage: read('language', (v) => (v === 'en' || v === 'hi' ? v : null), 'Choose English or Hindi.') ?? undefined,
+    };
+    if (Object.keys(wrong).length) throw new ValidationError('Please check the marked fields.', wrong);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT 1 FROM "Tenant" WHERE "id" = ${who.tenantId}::uuid FOR UPDATE`;
+      const before = await tx.tenant.findUniqueOrThrow({ where: { id: who.tenantId }, select: SELECT });
+
+      const rename: Prisma.TenantUpdateInput = {};
+      if (name !== undefined && name === before.name) rename.pendingName = null;
+      else if (name !== undefined && isHeldName(name) && !before.nameHeldAt) rename.pendingName = name;
+      else if (name !== undefined) Object.assign(rename, { name, pendingName: null, nameHeldAt: isHeldName(name) ? before.nameHeldAt : null });
+
+      const was = { ...before, ...before.settings } as Record<string, unknown>;
+      const changed = (next: object) => Object.fromEntries(Object.entries(next).filter(([key, value]) => value !== undefined && value !== (was[key] ?? null)));
+      const [newName, newFirm, newSettings] = [changed(rename), changed(firm), changed(settings)];
+
+      if (Object.keys({ ...newName, ...newFirm }).length) await tx.tenant.update({ where: { id: who.tenantId }, data: { ...newName, ...newFirm } });
+      if (Object.keys(newSettings).length) await tx.tenantSettings.upsert({ where: { tenantId: who.tenantId }, create: { tenantId: who.tenantId, ...newSettings }, update: newSettings });
+      if (newName.name) {
+        await tx.tenantSettings.updateMany({ where: { tenantId: who.tenantId, pendingReminderOrgName: before.name }, data: { pendingReminderOrgName: name } });
+        if (before.nameHeldAt && !isHeldName(name!)) await claimAddress(tx, who.tenantId, name!);
+      }
+      const moved = address !== undefined && address !== before.portalAddresses[0]?.value;
+      if (moved) await this.moveTo(tx, who.tenantId, address);
+
+      if (newName.name || newName.pendingName) {
+        await this.log(tx, who, newName.name ? 'FIRM_RENAMED' : 'FIRM_RENAME_HELD', { from: before.name, to: name! });
+      }
+      const rest = { ...newFirm, ...newSettings, ...(moved && { portalAddress: address }) };
+      if (Object.keys(rest).length) {
+        await this.log(tx, who, 'FIRM_UPDATED', rest, Object.fromEntries(Object.keys(rest).map((key) => [key, key === 'portalAddress' ? before.portalAddresses[0]?.value ?? null : was[key] ?? null])));
+      }
+    }, { maxWait: 5000, timeout: 15_000 });
+    return this.read(who.tenantId);
+  }
+
+  /** The old address keeps working. Nobody else can take it, because its row stays. */
+  private async moveTo(tx: Prisma.TransactionClient, tenantId: string, value: string): Promise<void> {
+    const taken = new DuplicateResourceError('Another firm uses that address.', { address: 'Another firm uses that address.' });
+    const existing = await tx.portalAddress.findUnique({ where: { value } });
+    if (existing && existing.tenantId !== tenantId) throw taken;
+    if (!existing && await tx.portalAddress.count({ where: { tenantId } }) >= ADDRESSES_PER_FIRM) {
+      throw new BusinessRuleViolationError(`A firm can have ${ADDRESSES_PER_FIRM} portal addresses. You can go back to one you used before.`);
+    }
+    await tx.portalAddress.updateMany({ where: { tenantId, isCurrent: true }, data: { isCurrent: false } });
+    if (existing) await tx.portalAddress.update({ where: { value }, data: { isCurrent: true } });
+    else if (!(await tx.portalAddress.createMany({ data: [{ value, tenantId }], skipDuplicates: true })).count) throw taken;
+  }
+
+  /** PNG or JPEG up to 256 KB. The size is read from the bytes, so a small file cannot unfold into a huge picture. */
+  async setLogo(who: Actor, image: unknown): Promise<Firm> {
+    const text = typeof image === 'string' && image.length <= 350_000 && /^[A-Za-z0-9+/]+={0,2}$/.test(image) ? image : '';
+    const bytes = Buffer.from(text, 'base64');
+    const read = readImage(bytes);
+    if (!read || bytes.length > 256 * 1024 || Math.min(read.width, read.height) < 16 || Math.max(read.width, read.height) > 2000) {
+      const say = 'Use a PNG or JPEG picture, 16 to 2000 pixels wide and up to 256 KB.';
+      throw new ValidationError(say, { image: say });
+    }
+    const logo = { bytes, contentType: read.contentType, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+    await this.prisma.$transaction(async (tx) => {
+      const before = await tx.tenantLogo.findUnique({ where: { tenantId: who.tenantId }, select: { sha256: true } });
+      if (before?.sha256 === logo.sha256) return;
+      await tx.tenantLogo.upsert({ where: { tenantId: who.tenantId }, create: { tenantId: who.tenantId, ...logo }, update: logo });
+      await this.log(tx, who, 'FIRM_LOGO_CHANGED', { sha256: logo.sha256, bytes: bytes.length }, { sha256: before?.sha256 ?? null });
+    });
+    return this.read(who.tenantId);
+  }
+
+  async removeLogo(who: Actor): Promise<Firm> {
+    await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.tenantLogo.deleteMany({ where: { tenantId: who.tenantId } });
+      if (count) await this.log(tx, who, 'FIRM_LOGO_REMOVED', {});
+    });
+    return this.read(who.tenantId);
+  }
+
+  async logo(sha256: string): Promise<{ bytes: Buffer; contentType: string }> {
+    const found = /^[a-f0-9]{64}$/.test(sha256) ? await this.prisma.tenantLogo.findFirst({ where: { sha256 }, select: { bytes: true, contentType: true } }) : null;
+    if (!found) throw new ResourceNotFoundError();
+    return found;
+  }
+
+  private log(tx: Prisma.TransactionClient, who: Actor, eventType: string, payload: Record<string, unknown>, beforeState?: Record<string, unknown>) {
+    return this.audit.appendInTx(tx, {
+      tenantId: who.tenantId, eventType, entityType: 'Tenant', entityId: who.tenantId, operation: 'UPDATE',
+      actorUserId: who.userId, actorIp: who.ip, actorUserAgent: who.userAgent, payload, beforeState,
+    });
+  }
+}

@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { PortalService, PortalVerificationFailed } from '../services/portal.service';
+import { FirmService, publicFirm } from '../services/firm.service';
 import { PORTAL_VERIFICATION_FAILED, PORTAL_HTTP_STATUS } from '../domain/portal';
 import { logger } from '../utils/logger';
 import { ValidationError } from '../types/exceptions';
@@ -23,6 +24,24 @@ import { ValidationError } from '../types/exceptions';
 export function createPortalRouter(prisma: PrismaClient): Router {
   const router = Router();
   const portal = new PortalService(prisma);
+  const firms = new FirmService(prisma);
+
+  /** GET /api/v1/portal/firm?at=v4ub — whose page this is. Name, look and contact details only. */
+  router.get('/firm', async (req: Request, res: Response) => {
+    const firm = publicFirm(await firms.atAddress(req.query.at));
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.json(firm);
+  });
+
+  /** GET /api/v1/portal/logo/<sha256>. The name is the content, so it can be kept for ever. */
+  router.get('/logo/:sha256', async (req: Request, res: Response) => {
+    const logo = await firms.logo(req.params.sha256 as string);
+    res.setHeader('Content-Type', logo.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox"); // opened directly it stays a picture
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin'); // mail programs and a firm's own domain
+    res.end(logo.bytes);
+  });
 
   const fail = (res: Response, err: PortalVerificationFailed, path: string) => {
     logger.warn({ internalReason: err.internalReason, path }, 'Portal verification failed');

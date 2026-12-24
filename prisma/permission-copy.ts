@@ -166,6 +166,16 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     when_off: 'The audit log is hidden from them.',
     example: 'An admin checks the audit log to see who deleted a lead last week.',
   },
+  'firm:manage': {
+    when_on: 'Can change the firm\'s name, logo, colour, contact details and Case ID letters, and choose what clients see on the portal.',
+    when_off: 'They can see the firm\'s name and portal link but cannot change them.',
+    example: 'After a rebrand, the owner uploads the new logo and clients see it on their portal within a minute.',
+  },
+  'firm:export': {
+    when_on: 'Can download all clients, files, invoices and payments of the firm as spreadsheets.',
+    when_off: 'The full export in Settings is hidden from them. Smaller exports on single pages keep their own rules.',
+    example: 'At the end of each month the owner downloads a copy of the records for the accountant.',
+  },
   'user:view': {
     when_on: 'Can see the list of people in the organisation, as used on the Members screen and when reassigning leads.',
     when_off: 'The member list is hidden, including the people picker used when reassigning leads.',
