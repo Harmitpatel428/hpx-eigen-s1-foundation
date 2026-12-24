@@ -11,6 +11,10 @@ import {
   ValidationError,
   ResourceNotFoundError,
   BusinessRuleViolationError,
+  AppException,
+  CaseClosedError,
+  RetryTag,
+  SessionExpiredError,
 } from '../types/exceptions';
 import { caseCodeOf, fileWithCode, phoneLast4, normalisePhone } from '../domain/caseNumber';
 import {
@@ -19,6 +23,7 @@ import {
   hashSessionToken,
   sessionExpiry,
   safeCompareDigits,
+  samePhone,
   isPortalAccessible,
   isPortalEligibleStatus,
   PORTAL_CLOSED_STATUSES,
@@ -27,7 +32,39 @@ import {
   progressStageFor,
   PORTAL_PROGRESS_STAGES,
 } from '../domain/portal';
+import { clientFile } from '../domain/client-file';
+import type { AuthenticatedRequest } from '../middleware/auth.middleware';
+import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
+import { leadOwnerFilter } from '../utils/lead-scope.helper';
+import { handedToProcessWhere, processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import { CASE, caseMoves, LIFECYCLE, standing } from './client-journeys.service';
+import { lineAccess } from './client-line.service';
 import type { TenantContext } from './documentation.service';
+import { FirmService, publicFirm, type Firm } from './firm.service';
+
+/** All that a file tells its client, and what decides it. Documents the firm hides are read too: "Nothing is needed from you" must never be a lie. */
+const FILE = {
+  ...CASE, tenantId: true, dueDate: true, portalEnabledAt: true, portalPhoneSnapshot: true,
+  timeline: { select: { targetDate: true } },
+  documents: { where: { deletedAt: null }, orderBy: { displayOrder: 'asc' }, select: { name: true, status: true, clientVisible: true } },
+  caseNotes: { where: { deletedAt: null, clientVisible: true }, orderBy: { createdAt: 'desc' }, take: 50, select: { content: true, createdAt: true } },
+  mandateRequests: { orderBy: { createdAt: 'asc' }, select: { mandateType: true, status: true } },
+  events: { where: { eventType: { in: LIFECYCLE } }, orderBy: { createdAt: 'asc' }, select: { eventType: true, createdAt: true } },
+} as const satisfies Prisma.DocCaseSelect;
+type FileRow = Prisma.DocCaseGetPayload<{ select: typeof FILE }>;
+
+const NOBODY = '00000000-0000-0000-0000-000000000000';
+const VISIT_NOTED_EVERY_MS = 5 * 60_000;
+
+const describe = (c: FileRow, firm: Firm) => clientFile(c, standing(c), caseMoves(c, c.events), firm.portal, new Date());
+const isOpen = (firm: Firm) => firm.portal.open && !firm.closed && !firm.held;
+
+/** One refusal for everything a stranger can try: unknown ID, wrong number, another firm's file, a file its client cannot see. */
+export class WrongDetailsError extends AppException {
+  constructor() {
+    super('VERIFICATION_FAILED', 'These details don’t match a file.', RetryTag.USER_ACTION_REQUIRED, 401);
+  }
+}
 
 /**
  * Thrown for EVERY portal verification failure. The router maps this to one
@@ -64,9 +101,89 @@ export interface PortalCaseView {
 
 export class PortalService {
   private readonly audit: AuditService;
+  private readonly firms: FirmService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.audit = new AuditService(prisma);
+    this.firms = new FirmService(prisma);
+  }
+
+  // ─── The client's file ─────────────────────────────────────────────────────
+
+  /**
+   * The file that this Case ID and phone number open. `page` is the firm whose page asks: null for an address nobody
+   * has, undefined for the page that belongs to no firm. Known or not, it takes the same queries, so the time says nothing.
+   */
+  async identify(code: string, phone: unknown, page: { id: string } | null | undefined, ip: string) {
+    const file = await this.prisma.docCase.findFirst({
+      where: { OR: fileWithCode(code), deletedAt: null },
+      select: { id: true, tenantId: true, leadId: true, status: true, portalEnabledAt: true, portalPhoneSnapshot: true },
+    });
+    const client = await this.prisma.lead.findFirst({ where: { id: file?.leadId ?? NOBODY }, select: { phone: true } });
+    const right = samePhone(file?.portalPhoneSnapshot ?? client?.phone, phone);
+    const opens = file && right && (page === undefined || page?.id === file.tenantId) && (file.portalEnabledAt || !isPortalEligibleStatus(file.status));
+    await this.prisma.portalAuthAttempt.create({ data: { caseNumber: code, ipAddress: ip, succeeded: !!opens, caseId: file?.id, tenantId: file?.tenantId } });
+    if (!opens) throw new WrongDetailsError();
+    return file;
+  }
+
+  /** Only after identify(): whoever gets here may know that the firm's page or the file is closed. */
+  async open({ id, tenantId, status }: Awaited<ReturnType<PortalService['identify']>>, ip: string, userAgent?: string) {
+    await this.openFirm(tenantId);
+    if (!isPortalEligibleStatus(status)) throw new CaseClosedError('This file is closed.');
+    const token = generateSessionToken();
+    const now = new Date();
+    await this.prisma.portalSession.create({
+      data: { tenantId, caseId: id, tokenHash: hashSessionToken(token), expiresAt: sessionExpiry(now), lastSeenAt: now, ipAddress: ip, userAgent: userAgent?.slice(0, 300) },
+    });
+    return { token, ...await this.read(token) };
+  }
+
+  /** The file behind a session, as it is now. 401 once the session is over, for whatever reason. */
+  async read(token: string) {
+    const session = await this.liveSession(token);
+    const c = session && await this.prisma.docCase.findFirst({
+      where: { id: session.caseId, deletedAt: null, portalEnabledAt: { not: null }, status: { notIn: PORTAL_CLOSED_STATUSES } }, select: FILE,
+    });
+    if (!c) throw new SessionExpiredError();
+    const firm = await this.openFirm(c.tenantId);
+    return { endsAt: session.expiresAt.toISOString(), firm: publicFirm(firm), file: describe(c, firm) };
+  }
+
+  private async openFirm(tenantId: string): Promise<Firm> {
+    const firm = await this.firms.get(tenantId);
+    if (!isOpen(firm)) throw new AppException('PORTAL_CLOSED', 'This page is not open right now.', RetryTag.RETRYABLE, 403);
+    return firm;
+  }
+
+  /** Exactly what the client gets, for staff who can open the file in their own department anyway. */
+  async preview(user: AuthenticatedRequest['user'], caseNumber: string) {
+    const { tenantId, userId } = user;
+    const { sees, docUser, processUser, leadScope } = lineAccess(user);
+    const own = sees.Sales ? await leadOwnerFilter({ ...user, scope: leadScope.scope }, this.prisma) : null;
+    const ways: Prisma.DocCaseWhereInput[] = [
+      ...(sees.Documentation ? [docCaseVisibilityWhere(docUser)] : []),
+      ...(sees.Process ? [{ AND: [processCaseVisibilityWhere(processUser), handedToProcessWhere] }] : []),
+      ...(own ? [Object.keys(own).length ? { lead: own } : {}] : []),
+    ];
+    // An empty way means "every file", but Prisma would drop it out of an OR and leave only the others.
+    const reach = ways.some((way) => !Object.keys(way).length) ? {} : { OR: ways };
+    const code = caseCodeOf(caseNumber);
+    const found = await this.prisma.docCase.findFirst({
+      where: { tenantId, deletedAt: null, AND: [{ OR: [{ caseNumber }, ...(code ? fileWithCode(code) : [])] }, reach] },
+      select: { ...FILE, lead: { select: { phone: true } } },
+    });
+    if (!found) throw new ResourceNotFoundError();
+    await this.recordPreviewAccess({ tenantId, userId }, found.id);
+    const firm = await this.firms.get(tenantId);
+    const closed = !isPortalEligibleStatus(found.status);
+    return {
+      firm: publicFirm(firm),
+      file: closed ? null : describe(found, firm),
+      /** Can the client open it at this moment? */
+      live: !closed && found.portalEnabledAt !== null && isOpen(firm),
+      phoneEnds: phoneLast4(found.portalPhoneSnapshot ?? found.lead.phone ?? '') || null,
+    };
   }
 
   // ─── Verification ──────────────────────────────────────────────────────────
@@ -163,20 +280,18 @@ export class PortalService {
 
   /** Resolve a bearer token to a live session, or throw the generic failure. */
   async resolveSession(token: string) {
-    if (!token) throw new PortalVerificationFailed('missing_token');
+    const session = await this.liveSession(token);
+    if (!session) throw new PortalVerificationFailed('session_invalid');
+    return session;
+  }
 
-    const session = await this.prisma.portalSession.findUnique({
-      where: { tokenHash: hashSessionToken(token) },
-    });
-
-    if (!session || session.revokedAt || session.expiresAt <= new Date())
-      throw new PortalVerificationFailed('session_invalid');
-
-    await this.prisma.portalSession.update({
-      where: { id: session.id },
-      data: { lastSeenAt: new Date() },
-    });
-
+  private async liveSession(token: string) {
+    const session = token ? await this.prisma.portalSession.findUnique({ where: { tokenHash: hashSessionToken(token) } }) : null;
+    const now = Date.now();
+    if (!session || session.revokedAt || +session.expiresAt <= now) return null;
+    // An open page asks every minute; the visit is worth a write now and then.
+    if (now - +(session.lastSeenAt ?? 0) >= VISIT_NOTED_EVERY_MS)
+      await this.prisma.portalSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date(now) } });
     return session;
   }
 

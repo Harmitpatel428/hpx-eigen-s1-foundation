@@ -189,6 +189,17 @@ export async function redisUncount(key: string): Promise<void> {
   }
 }
 
+/** Forget a counter altogether. */
+export async function redisDrop(key: string): Promise<void> {
+  if (!checkCircuit()) return;
+  try {
+    await getClient()?.del(key);
+    recordSuccess();
+  } catch (err) {
+    recordFailure(err);
+  }
+}
+
 /**
  * Key helpers — canonical Redis key schema.
  *

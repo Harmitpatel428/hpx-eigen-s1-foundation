@@ -3,6 +3,18 @@ import { CaptchaRequiredError, TooManyTriesError } from '../../types/exceptions'
 import { logger } from '../../utils/logger';
 import { tries } from './RateLimitService';
 
+/**
+ * Whose tries these are. One IPv6 connection has a whole network (/64) of addresses to itself, so those count
+ * as one visitor. For the limits only: the logs keep the full address.
+ */
+export function addressOf(req: Request): string {
+  const ip = (req.ip ?? 'unknown').replace(/^::ffff:(?=\d+\.)/i, '');
+  if (!ip.includes(':')) return ip;
+  const [front, back] = ip.split('%')[0].split('::').map((half) => half.split(':').filter(Boolean));
+  const groups = back ? [...front, ...Array(Math.max(0, 8 - front.length - back.length)).fill('0'), ...back] : front;
+  return `${groups.slice(0, 4).map((group) => parseInt(group, 16).toString(16)).join(':')}::/64`;
+}
+
 /** Cloudflare Turnstile. 'off': no key is set. 'down': it did not answer, or our own key is wrong. */
 async function askCloudflare(token: unknown, ip: string): Promise<'off' | 'pass' | 'fail' | 'absent' | 'down'> {
   const secret = process.env.TURNSTILE_SECRET_KEY;

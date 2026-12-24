@@ -15,7 +15,7 @@ function tidy(value: unknown): string | null {
 }
 
 /** Digits of any script as 0-9: a Hindi keyboard types ९८२५०. Every script keeps its ten digits in one run. */
-const asciiDigits = (text: string) => text.replace(/\p{Nd}/gu, (digit) => {
+export const asciiDigits = (text: string) => text.replace(/\p{Nd}/gu, (digit) => {
   let steps = 0;
   while (steps < 9 && /\p{Nd}/u.test(String.fromCodePoint(digit.codePointAt(0)! - steps - 1))) steps++;
   return String(steps);

@@ -6,6 +6,7 @@
  */
 import crypto from 'crypto';
 import { DocCaseStatus } from '@prisma/client';
+import { asciiDigits } from './identity';
 
 // ─── Auth policy ─────────────────────────────────────────────────────────────
 
@@ -56,6 +57,20 @@ export function safeCompareDigits(a: string, b: string): boolean {
   const ha = crypto.createHash('sha256').update(a).digest();
   const hb = crypto.createHash('sha256').update(b).digest();
   return crypto.timingSafeEqual(ha, hb);
+}
+
+/** Digits as they are dialled inside or outside the country: no spaces, no leading zeros. */
+const dialled = (phone: unknown) => (typeof phone === 'string' && phone.length <= 40 ? asciiDigits(phone).replace(/\D/g, '').replace(/^0+/, '') : '');
+
+/**
+ * Is this the registered number? The last 10 digits decide where both have that many, so that a country code
+ * may be there or not; shorter numbers must be equal. Too few digits never match.
+ */
+export function samePhone(registered: unknown, typed: unknown): boolean {
+  const [a, b] = [dialled(registered), dialled(typed)];
+  const enough = a.length >= 7 && b.length >= 7;
+  const same = a.length >= 10 && b.length >= 10 ? safeCompareDigits(a.slice(-10), b.slice(-10)) : safeCompareDigits(a, b);
+  return same && enough;
 }
 
 // ─── Activation ──────────────────────────────────────────────────────────────

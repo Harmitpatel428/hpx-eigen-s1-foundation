@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { prisma } from './db';
-import { AppException, ValidationError, TooManyTriesError } from './types/exceptions';
+import { AppException, RetryTag, ValidationError, TooManyTriesError } from './types/exceptions';
 import { correlationMiddleware } from './middleware/correlation.middleware';
 import { authMiddleware } from './middleware/auth.middleware';
 import { logger } from './utils/logger';
@@ -103,10 +103,15 @@ const allowedOrigins = [
   'https://www.hpxeigen.com'                // Custom production domain (www)
 ];
 
-const corsOptions = {
-  origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-    if (!origin || allowedOrigins.includes(origin) || (origin && /^https:\/\/hpx-eigen-frontend[^.]*\.vercel\.app$/.test(origin))) { callback(null, true); }
-    else { callback(new Error('CORS: origin not allowed')); }
+// The client portal also runs at the firms' own web addresses, where the browser sends an Origin nobody listed here.
+// It calls the server through its own address, so it needs no CORS header, and without one no other site can read the reply.
+const AT_ANY_ADDRESS = /^\/api\/v1\/(portal\/(open|file|sign-out|firm|logo)|mandate\/(upload-url|confirm-upload))(\/|$)/;
+
+const corsOptions = (req: Request, done: (err: Error | null, options?: cors.CorsOptions) => void) => done(null, {
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin) || /^https:\/\/hpx-eigen-frontend[^.]*\.vercel\.app$/.test(origin)) callback(null, true);
+    else if (AT_ANY_ADDRESS.test(req.path)) callback(null, false);
+    else callback(new AppException('ORIGIN_NOT_ALLOWED', 'This web address may not use the server.', RetryTag.NON_RETRYABLE, 403));
   },
   // HEAD: the document-content endpoint exposes it for a metadata-only read (cheaper than GET,
   // no R2 egress). Range: a ranged content GET carries Authorization, which forces a preflight,
@@ -115,7 +120,7 @@ const corsOptions = {
   allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Range', 'x-tenant-id', 'x-department-id', 'x-department-context', 'x-correlation-id'],
   credentials: true,
   optionsSuccessStatus: 204
-};
+});
 
 app.use(cors(corsOptions));
 

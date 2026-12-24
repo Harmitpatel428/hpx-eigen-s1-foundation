@@ -10,7 +10,7 @@ import { emailService } from '../services/email.service';
 import { PermissionService } from '../services/permission.service';
 import { TokenService } from '../services/auth/TokenService';
 import { checkInviteTokenLookup, checkAcceptAttempts, tries } from '../services/auth/RateLimitService';
-import { gate, mayWriteTo } from '../services/auth/gate';
+import { addressOf, gate, mayWriteTo } from '../services/auth/gate';
 import { accountsOf, readSignupForm, SignupService } from '../services/signup.service';
 import { check, parse, splitName } from '../domain/identity';
 import { validatePasswordStrength } from '../domain/password-policy';
@@ -25,7 +25,6 @@ const HOUR = 3600;
 /** Compared against when there is no such account, so that the reply takes as long as for a wrong password. */
 const NOBODY = '$2b$12$fzFmlSyH9wEDvjRU48J9tOzdkIp4QV1tpUw8cV8EBL.kGUiSxFEpq';
 const invalidCredentials = { success: false, code: 'INVALID_CREDENTIALS', message: 'Invalid email or password.' };
-const addressOf = (req: Request) => req.ip ?? 'unknown';
 
 /** A visitor's address and password as text. An object here would reach the database as a search. */
 function readCredentials(body: { email?: unknown; password?: unknown } | undefined): { email: string; password: string } | null {
@@ -670,8 +669,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         throw new ValidationError('refreshToken is required.');
       }
 
-      const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-      const result = await authService.refresh(refreshToken, ip);
+      const result = await authService.refresh(refreshToken, addressOf(req));
       res.json(result);
     } catch (err) {
       next(err);
@@ -697,8 +695,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   // Rate limited to prevent token enumeration.
   router.get('/invite/:token', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-      await checkInviteTokenLookup(ip);
+      await checkInviteTokenLookup(addressOf(req));
 
       const rawToken = req.params['token'];
       if (!rawToken || typeof rawToken !== 'string') {
@@ -752,8 +749,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   // Public — accepts invitation, creates user if new, creates session.
   router.post('/accept-invite', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-      await checkAcceptAttempts(ip);
+      await checkAcceptAttempts(addressOf(req));
 
       const { token, password } = req.body as { token?: string; password?: string };
       if (!token || typeof token !== 'string') throw new ValidationError('token is required.');

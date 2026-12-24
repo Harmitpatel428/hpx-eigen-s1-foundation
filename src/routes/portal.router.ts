@@ -1,12 +1,19 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
-import { PortalService, PortalVerificationFailed } from '../services/portal.service';
+import { PortalService, PortalVerificationFailed, WrongDetailsError } from '../services/portal.service';
 import { FirmService, publicFirm } from '../services/firm.service';
-import { PORTAL_VERIFICATION_FAILED, PORTAL_HTTP_STATUS } from '../domain/portal';
+import { PORTAL_AUTH, PORTAL_VERIFICATION_FAILED, PORTAL_HTTP_STATUS } from '../domain/portal';
 import { caseCodeOf, fileWithCode } from '../domain/caseNumber';
 import { logger } from '../utils/logger';
-import { ValidationError } from '../types/exceptions';
+import { addressOf, gate } from '../services/auth/gate';
+import { tries } from '../services/auth/RateLimitService';
+import { ResourceNotFoundError, TooManyTriesError, ValidationError } from '../types/exceptions';
+
+const HOUR = 3600;
+const HALF_HOUR = PORTAL_AUTH.LOCKOUT_MINUTES * 60;
+/** This many wrong tries on one file, from anywhere, and the next ones need a CAPTCHA. A stranger can cause that, but never lock the client out. */
+const SUSPICIOUS = 10;
 
 /**
  * PUBLIC router — no authMiddleware on the client-facing routes.
@@ -57,7 +64,53 @@ export function createPortalRouter(prisma: PrismaClient): Router {
   // a client-supplied header would let an attacker rotate the lockout key.
   const clientIp = (req: Request): string => req.ip || 'unknown';
 
-  /** POST /api/v1/portal/verify — Case number + last 4 phone digits. No OTP. */
+  const bearer = (req: Request) => req.headers.authorization?.match(/^Bearer (\S{1,200})$/)?.[1] ?? '';
+
+  /**
+   * POST /api/v1/portal/open {at, caseId, phone, captcha?} — `at`: the address of the firm's page, null on the page that belongs to no firm.
+   *
+   * Five wrong numbers for one file from one address, then a wait that nothing lifts. A right one makes good the mistakes before it.
+   */
+  router.post('/open', async (req: Request, res: Response) => {
+    const { at, caseId, phone } = req.body as Record<string, unknown>;
+    const ip = clientIp(req);
+    const code = caseCodeOf(caseId);
+    const [here, file] = [`portal:${code}:${addressOf(req)}`, `portal:${code}`];
+
+    if (code) {
+      const { count, until } = await tries.add(here, HALF_HOUR);
+      if (count > PORTAL_AUTH.MAX_ATTEMPTS) throw new TooManyTriesError(until);
+    }
+    const askFirst = !!code && (await tries.add(file, HALF_HOUR)).count > SUSPICIOUS;
+    const { undo } = await gate(req, [{ key: `portal:from:${addressOf(req)}`, most: 60, seconds: HOUR }], { askFirst }).catch(async (err) => {
+      if (code) await tries.undo(here); // nobody looked at it, so it was not a wrong try
+      throw err;
+    });
+    if (!code) throw new WrongDetailsError();
+
+    const page = at === undefined || at === null ? undefined : await firms.atAddress(at).catch((err) => {
+      if (err instanceof ResourceNotFoundError) return null;
+      throw err;
+    });
+    const found = await portal.identify(code, phone, page, ip);
+    await Promise.all([undo(), tries.undo(file), tries.clear(here)]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await portal.open(found, ip, req.headers['user-agent']));
+  });
+
+  /** GET /api/v1/portal/file — the open file as it is now. The page asks once a minute while someone looks at it. */
+  router.get('/file', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await portal.read(bearer(req)));
+  });
+
+  /** GET /api/v1/portal/file/V4UB-7K3M-92QD — the same for staff, without a client session. */
+  router.get('/file/:caseNumber', authMiddleware, permissionMiddleware('portal:preview'), async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await portal.preview((req as AuthenticatedRequest).user, req.params.caseNumber as string));
+  });
+
+  /** POST /api/v1/portal/verify — Case number + last 4 phone digits. No OTP. Until every open page is a new one (step 3.5). */
   router.post('/verify', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { caseNumber, phoneLast4 } = (req.body ?? {}) as { caseNumber?: unknown; phoneLast4?: unknown };

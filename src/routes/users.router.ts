@@ -10,6 +10,7 @@ import { AuditService } from '../services/audit.service';
 import { NotificationService } from '../services/notification.service';
 import { emailService } from '../services/email.service';
 import { checkInviteCreation } from '../services/auth/RateLimitService';
+import { addressOf } from '../services/auth/gate';
 
 // Same guard as documentation.router.ts: a non-UUID :id reaches Prisma's uuid column and
 // throws P2023 ("Inconsistent column data"), surfacing as a 500. Reject it as a 400 instead.
@@ -161,8 +162,7 @@ export function createUsersRouter(prisma: PrismaClient): Router {
       if (!email || !roleId) throw new ValidationError('email and roleId are required.');
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) throw new ValidationError('Invalid email address.');
 
-      const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-      await checkInviteCreation(userId, tenantId, ip);
+      await checkInviteCreation(userId, tenantId, addressOf(req));
 
       let result;
       try {

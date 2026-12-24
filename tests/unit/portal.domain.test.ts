@@ -4,6 +4,7 @@ import {
   hashSessionToken,
   sessionExpiry,
   safeCompareDigits,
+  samePhone,
   isPortalAccessible,
   toClientDocStatus,
   progressStageFor,
@@ -93,6 +94,18 @@ describe('safeCompareDigits', () => {
     expect(safeCompareDigits('3210', '321')).toBe(false);
     expect(safeCompareDigits('', '3210')).toBe(false);
   });
+});
+
+describe('samePhone', () => {
+  it.each([
+    ['+919825022001', '98250 22001'], ['+919825022001', '098250-22001'], ['+919825022001', '0091 98250 22001'], ['+919825022001', '९८२५०२२००१'],
+    ['98250 22001', '+91 98250 22001'], ['+45 20 12 34 56', '0045 20123456'], ['+677 12345', '00677 12345'],
+  ])('%s is %s', (registered, typed) => expect(samePhone(registered, typed)).toBe(true));
+
+  it.each<[unknown, unknown]>([
+    ['+919825022001', '9825022002'], ['+919825022001', '2001'], ['+919825022001', '825022001'], ['+919825022001', ''], ['', ''], [null, null], ['', '0'],
+    ['+677 12345', '12345'], ['+919825022001', 9825022001], ['+919825022001', ['+919825022001']], ['+919825022001', { contains: '9' }], ['+919825022001', '1'.repeat(500) + '9825022001'],
+  ])('%s is not %s', (registered, typed) => expect(samePhone(registered, typed)).toBe(false));
 });
 
 // Override 11.

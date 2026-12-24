@@ -1,5 +1,5 @@
 import * as crypto from 'crypto';
-import { redisCount, redisExpire, redisIncr, redisUncount } from '../../redis';
+import { redisCount, redisDrop, redisExpire, redisIncr, redisUncount } from '../../redis';
 import { RateLimitExceededError, TemporaryServiceError } from '../../types/exceptions';
 
 /**
@@ -33,6 +33,12 @@ export const tries = {
     await redisUncount(`tries:${key}`);
     const entry = inMemory.get(key);
     if (entry && entry.count > 0) entry.count--;
+  },
+  /** Start from nothing again. Only for a counter that nobody else shares. */
+  async clear(name: string): Promise<void> {
+    const key = short(name);
+    await redisDrop(`tries:${key}`);
+    inMemory.delete(key);
   },
 };
 

@@ -35,9 +35,9 @@ const EVENTS = {
   PROCESS_REVIEW_REQUESTED: 'PENDING_PROCESS_REVIEW', PROCESS_HANDOFF_ACCEPTED: 'TRANSFERRED_TO_PROCESS', PROCESS_HANDOFF_RETURNED: 'RETURNED_TO_DOCUMENTATION',
   PROCESS_CASE_COMPLETED: 'COMPLETED',
 } as const satisfies Partial<Record<DocEventType, string>>;
-const LIFECYCLE = Object.keys(EVENTS) as (keyof typeof EVENTS)[];
+export const LIFECYCLE = Object.keys(EVENTS) as (keyof typeof EVENTS)[];
 
-const CASE = {
+export const CASE = {
   id: true, leadId: true, caseNumber: true, status: true, handoffState: true, processHandoffState: true, createdAt: true, handoffAt: true, acceptedAt: true, returnedAt: true,
   transferredAt: true, processAcceptedAt: true, processReturnedAt: true, processCompletedAt: true, closedAt: true,
 } as const satisfies Prisma.DocCaseSelect;
@@ -56,12 +56,12 @@ const ENDS = ['WON', 'WITH_PROCESS', 'LEFT', 'COMPLETED', 'CLOSED', 'DISQUALIFIE
 type Move = { at: Date; to: string; from?: string };
 
 /** Where the case stands now, in station terms. RETURNED: back in Sales. */
-const standing = (c: Case) =>
+export const standing = (c: Case) =>
   c.closedAt || c.status === DocCaseStatus.CLOSED || c.status === DocCaseStatus.CANCELLED || c.status === DocCaseStatus.CLOSED_NO_DOCS ? 'CLOSED'
     : c.status === DocCaseStatus.TRANSFERRED_TO_PROCESS && c.processHandoffState === ProcessHandoffState.COMPLETED ? 'COMPLETED' : c.status;
 
 /** The case's moves: its events, plus the date columns of cases older than the events. */
-function caseMoves(c: Case, events: { eventType: DocEventType; createdAt: Date }[]): Move[] {
+export function caseMoves(c: Case, events: { eventType: DocEventType; createdAt: Date }[]): Move[] {
   const has = new Set(events.map(e => e.eventType));
   const column: [keyof typeof EVENTS, Date | null][] = [
     ['HANDOFF_CREATED', c.handoffAt], ['HANDOFF_ACCEPTED', c.acceptedAt], ['CASE_RETURNED', c.status === DocCaseStatus.RETURNED ? c.returnedAt : null],
