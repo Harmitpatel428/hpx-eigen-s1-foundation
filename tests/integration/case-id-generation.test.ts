@@ -1,7 +1,7 @@
 /**
  * Case ID generation — integration tests.
  *
- * Tests the generateCaseNumber domain function (format + uniqueness),
+ * Tests that an ID is made once,
  * the POST /cases/:caseId/generate-case-id endpoint (idempotency, RBAC, tenant
  * isolation), and that confirmHandoff auto-assigns a case number.
  */
@@ -14,7 +14,6 @@ import express, { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 
-import { generateCaseNumber } from '../../src/domain/caseNumber';
 import { createCasesRouter } from '../../src/routes/handoff.router';
 import { HandoffService } from '../../src/services/handoff.service';
 import { AuditService } from '../../src/services/audit.service';
@@ -151,17 +150,6 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await cleanupTestData();
   await prisma.$disconnect();
-});
-
-describe('generateCaseNumber — format and uniqueness', () => {
-  it('1a. generates 100 unique IDs all matching HPX-XXXX-XXXX format', () => {
-    const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    const re = new RegExp(`^HPX-[${ALPHABET}]{4}-[${ALPHABET}]{4}$`);
-    const ids = Array.from({ length: 100 }, () => generateCaseNumber());
-    for (const id of ids) expect(id).toMatch(re);
-    const unique = new Set(ids);
-    expect(unique.size).toBe(100);
-  });
 });
 
 describe('POST /cases/:caseId/generate-case-id', () => {

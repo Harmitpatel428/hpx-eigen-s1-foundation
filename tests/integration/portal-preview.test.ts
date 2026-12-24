@@ -14,7 +14,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import { PrismaClient, ScopeType, UserStatus, DocCaseStatus, DocDocumentStatus } from '@prisma/client';
 
 import { createPortalRouter } from '../../src/routes/portal.router';
-import { generateCaseNumber } from '../../src/domain/caseNumber';
+import { newCaseCode, writeCaseNumber } from '../../src/domain/caseNumber';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
@@ -53,7 +53,7 @@ async function grant(tId: string, slugs: string[]) {
 }
 async function makeCase(tId: string, opts: { active: boolean; company?: string } = { active: true }) {
   const lead = await prisma.lead.create({ data: { tenantId: tId, firstName: 'Prev', lastName: 'Client', company: opts.company ?? 'Preview Co', email: `pp-${uid()}@test.invalid` } });
-  const caseNumber = generateCaseNumber();
+  const caseNumber = writeCaseNumber('HPX', newCaseCode());
   const c = await prisma.docCase.create({ data: {
     tenantId: tId, leadId: lead.id, caseNumber, status: DocCaseStatus.DOCUMENTATION_READY, createdBy: uid(),
     portalEnabledAt: opts.active ? new Date() : null,

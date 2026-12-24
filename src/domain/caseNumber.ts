@@ -1,41 +1,28 @@
 /**
- * Public case identifier: HPX-XXXX-XXXX.
+ * The ID a client types to find a file: the firm's letters, then 8 characters, as in V4UB-7K3M-92QD.
+ * Only the 8 characters count. A firm may change its letters, so any letters in front find the file.
  *
- * The alphabet deliberately omits I, O, 0, 1 so a client reading the ID off a
- * screen or over the phone cannot produce an ambiguous transcription.
+ * The alphabet leaves out I, O, 0 and 1, which people confuse when they read an ID aloud.
  */
 import crypto from 'crypto';
 
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 chars — no I, O, 0, 1
-const CASE_NUMBER_REGEX = /^HPX-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CODE = /^[A-HJ-NP-Z2-9]{8}$/;
 
-export function isValidCaseNumber(value: string): boolean {
-  return CASE_NUMBER_REGEX.test(value.toUpperCase());
+/** The 8 characters, out of whatever was typed or pasted. null when there are none. */
+export function caseCodeOf(typed: unknown): string | null {
+  if (typeof typed !== 'string' || typed.length > 200) return null;
+  const code = typed.normalize('NFKC').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(-8);
+  return CODE.test(code) ? code : null;
 }
 
-/** Normalise loose user input (lowercase, missing dashes, spaces) to canonical form. */
-export function normaliseCaseNumber(raw: string): string {
-  const stripped = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const body = stripped.startsWith('HPX') ? stripped.slice(3) : stripped;
-  const seg1 = body.slice(0, 4);
-  const seg2 = body.slice(4, 8);
-  if (!seg1) return 'HPX';
-  if (!seg2) return `HPX-${seg1}`;
-  return `HPX-${seg1}-${seg2}`;
-}
+export const writeCaseNumber = (letters: string, code: string) => `${letters}-${code.slice(0, 4)}-${code.slice(4)}`;
 
-/**
- * Generate a case number using a CSPRNG with rejection sampling.
- *
- * `crypto.randomInt(0, 32)` is uniform over the alphabet — using `% 32` on a
- * byte would bias the first 8 characters, which matters here because the ID is
- * one of two authentication factors for the client portal.
- */
-export function generateCaseNumber(): string {
-  const seg = (n: number) =>
-    Array.from({ length: n }, () => ALPHABET[crypto.randomInt(0, ALPHABET.length)]).join('');
-  return `HPX-${seg(4)}-${seg(4)}`;
-}
+/** randomInt is uniform, which matters: this code is half of what opens a file in the client portal. */
+export const newCaseCode = () => Array.from({ length: 8 }, () => ALPHABET[crypto.randomInt(ALPHABET.length)]).join('');
+
+/** For a query. The second half finds a file made by the previous release while this one was being installed: it has no code yet. */
+export const fileWithCode = (code: string) => [{ caseCode: code }, { caseNumber: writeCaseNumber('HPX', code) }];
 
 /** Digits-only last 4 of a phone number, for portal verification. */
 export function phoneLast4(phone: string): string {

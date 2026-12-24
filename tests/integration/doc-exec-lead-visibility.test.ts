@@ -22,7 +22,7 @@ import * as jwt from 'jsonwebtoken';
 import app from '../../src/app';
 import { prisma as appPrisma } from '../../src/db';
 import { buildOwnerFilter, ScopeType as Scope } from '../../src/utils/scope.helper';
-import { generateCaseNumber } from '../../src/domain/caseNumber';
+import { newCaseCode, writeCaseNumber } from '../../src/domain/caseNumber';
 
 const prisma = new PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
@@ -265,7 +265,7 @@ describe('GET /cases/search — knowing a case number is not access', () => {
     const w = await world(me);
     const num: Record<string, string> = {};
     for (const id of [w.ownCase, w.foreignCase, w.claimedCase]) {
-      num[id] = generateCaseNumber();
+      num[id] = writeCaseNumber('HPX', newCaseCode());
       await prisma.docCase.update({ where: { id }, data: { caseNumber: num[id] } });
     }
     const find = async (id: string, token: string) => {

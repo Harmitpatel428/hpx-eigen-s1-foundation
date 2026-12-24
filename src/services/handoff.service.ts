@@ -15,7 +15,8 @@ import {
   ResourceNotFoundError,
   BusinessRuleViolationError,
 } from '../types/exceptions';
-import { generateCaseNumber, isValidCaseNumber, normalisePhone, phoneLast4 } from '../domain/caseNumber';
+import { caseCodeOf, fileWithCode, normalisePhone, phoneLast4 } from '../domain/caseNumber';
+import { newCaseNumber } from './case-id.service';
 import {
   canTransition,
   checkResendAllowed,
@@ -66,13 +67,14 @@ export class HandoffService {
           existing?.handoffState ?? HandoffState.NONE, false),
       );
 
-      const caseNumber = await this.mintCaseNumber(tx);
+      const number = await newCaseNumber(tx, ctx.tenantId);
+      const { caseNumber } = number;
       const now = new Date();
       const phone = lead.phone ?? null;
       const last4 = phone ? phoneLast4(phone) : null;
 
       const data = {
-        caseNumber,
+        ...number,
         status: DocCaseStatus.INCOMING,
         handoffState: HandoffState.HANDED_OFF,
         handoffAt: now,
@@ -349,11 +351,12 @@ export class HandoffService {
   /** Lookup by public case number — powers staff Case ID search. */
   /** Knowing a case number is not access: callers without doc:case:view-all get only cases they can see. */
   async findByCaseNumber(ctx: TenantContext, caseNumber: string, opts: { restrictToUserId?: string } = {}) {
-    if (!isValidCaseNumber(caseNumber)) throw new ValidationError('Invalid case number format.');
+    const code = caseCodeOf(caseNumber);
+    if (!code) throw new ValidationError('Invalid case number format.');
     return this.prisma.docCase.findFirst({
       where: {
-        tenantId: ctx.tenantId, caseNumber: caseNumber.toUpperCase(), deletedAt: null,
-        AND: [docCaseVisibilityWhere(opts.restrictToUserId)],
+        tenantId: ctx.tenantId, deletedAt: null,
+        AND: [{ OR: fileWithCode(code) }, docCaseVisibilityWhere(opts.restrictToUserId)],
       },
       include: { lead: { select: { id: true, firstName: true, lastName: true, company: true, phone: true } } },
     });
@@ -388,19 +391,5 @@ export class HandoffService {
         payload: payload as Prisma.InputJsonValue,
       },
     });
-  }
-
-  /**
-   * Mint a unique case number. The alphabet gives 32^8 ≈ 1.1e12 possibilities,
-   * so a collision is vanishingly unlikely — but the column is UNIQUE and this
-   * is an auth factor, so retry rather than trusting the odds.
-   */
-  private async mintCaseNumber(tx: Prisma.TransactionClient): Promise<string> {
-    for (let i = 0; i < 5; i++) {
-      const candidate = generateCaseNumber();
-      const clash = await tx.docCase.findUnique({ where: { caseNumber: candidate } });
-      if (!clash) return candidate;
-    }
-    throw new BusinessRuleViolationError('Could not allocate a case number. Please retry.');
   }
 }

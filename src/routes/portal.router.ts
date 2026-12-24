@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { PortalService, PortalVerificationFailed } from '../services/portal.service';
 import { FirmService, publicFirm } from '../services/firm.service';
 import { PORTAL_VERIFICATION_FAILED, PORTAL_HTTP_STATUS } from '../domain/portal';
+import { caseCodeOf, fileWithCode } from '../domain/caseNumber';
 import { logger } from '../utils/logger';
 import { ValidationError } from '../types/exceptions';
 
@@ -108,11 +109,13 @@ export function createPortalRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
-        // The preview URL carries a CASE NUMBER (HPX-XXXX-XXXX), not the internal UUID — resolve by caseNumber,
+        // The preview URL carries a CASE NUMBER (V4UB-7K3M-92QD), not the internal UUID — resolve by caseNumber,
         // tenant-scoped (permission alone does not authorise reading another tenant's case). Resolving by `id`
         // would throw P2023 on the non-UUID input and surface as a generic 500.
+        const caseNumber = req.params.caseId as string;
+        const code = caseCodeOf(caseNumber);
         const owned = await prisma.docCase.findFirst({
-          where: { caseNumber: req.params.caseId, tenantId, deletedAt: null },
+          where: { OR: [{ caseNumber }, ...(code ? fileWithCode(code) : [])], tenantId, deletedAt: null },
           select: { id: true },
         });
         if (!owned) { res.status(404).json({ code: 'RESOURCE_NOT_FOUND', message: 'Case not found.' }); return; }

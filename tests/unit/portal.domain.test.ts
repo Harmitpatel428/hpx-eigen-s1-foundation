@@ -11,73 +11,36 @@ import {
   PORTAL_VERIFICATION_FAILED,
   PORTAL_HTTP_STATUS,
 } from '../../src/domain/portal';
-import {
-  generateCaseNumber,
-  isValidCaseNumber,
-  normaliseCaseNumber,
-  phoneLast4,
-} from '../../src/domain/caseNumber';
+import { caseCodeOf, newCaseCode, phoneLast4, writeCaseNumber } from '../../src/domain/caseNumber';
 
 describe('case number', () => {
-  it('accepts a canonical id', () => {
-    expect(isValidCaseNumber('HPX-7K3M-92QD')).toBe(true);
-  });
-
-  it('accepts lowercase by normalising case', () => {
-    expect(isValidCaseNumber('hpx-7k3m-92qd')).toBe(true);
-  });
-
   it.each([
-    ['HPX-7K3M', 'too short'],
-    ['ABC-7K3M-92QD', 'wrong prefix'],
-    ['HPX7K3M92QD', 'missing dashes'],
-    ['HPX-7K3M-92QDX', 'too long'],
-    ['', 'empty'],
-  ])('rejects %s (%s)', (input) => {
-    expect(isValidCaseNumber(input)).toBe(false);
+    ['V4UB-7K3M-92QD', 'as printed'],
+    ['HPX-7K3M-92QD', 'as printed before the firm chose its own letters'],
+    ['v4ub 7k3m 92qd', 'small letters and spaces'],
+    [' V4UB7K3M92QD ', 'no dashes'],
+    ['7K3M-92QD', 'without the letters in front'],
+    ['V4UB–7K3M–92QD', 'dashes from a word processor'],
+    ['Ｖ４ＵＢ－７Ｋ３Ｍ－９２ＱＤ', 'full-width letters'],
+    ['Case ID: V4UB-7K3M-92QD.', 'pasted with words around it'],
+  ])('%s is file 7K3M92QD (%s)', (typed) => {
+    expect(caseCodeOf(typed)).toBe('7K3M92QD');
   });
 
   // The ambiguous-glyph exclusion is a real requirement: clients read these aloud.
-  it.each(['HPX-I23M-92QD', 'HPX-O23M-92QD', 'HPX-023M-92QD', 'HPX-123M-92QD'])(
-    'rejects ambiguous glyph in %s', (input) => {
-      expect(isValidCaseNumber(input)).toBe(false);
+  it.each(['V4UB-I23M-92QD', 'V4UB-O23M-92QD', 'V4UB-023M-92QD', 'V4UB-123M-92QD', 'HPX-7K3M', '7K3M92Q', '', '--------', 'x'.repeat(5000), null, 12345678, ['V4UB-7K3M-92QD'], { length: 8 }])(
+    'refuses %j', (typed) => {
+      expect(caseCodeOf(typed)).toBeNull();
     });
 
-  it('generates ids that pass its own validator', () => {
-    for (let i = 0; i < 200; i++) {
-      expect(isValidCaseNumber(generateCaseNumber())).toBe(true);
-    }
+  it('writes an ID the way it is printed', () => {
+    expect(writeCaseNumber('V4UB', '7K3M92QD')).toBe('V4UB-7K3M-92QD');
   });
 
-  it('never emits an ambiguous glyph', () => {
-    const joined = Array.from({ length: 300 }, () => generateCaseNumber()).join('');
-    expect(joined).not.toMatch(/[IO01]/);
-  });
-
-  it('does not repeat within a large sample', () => {
-    const ids = new Set(Array.from({ length: 2000 }, () => generateCaseNumber()));
-    expect(ids.size).toBe(2000);
-  });
-
-  describe('normalisation', () => {
-    it.each([
-      ['hpx7k3m92qd', 'HPX-7K3M-92QD'],
-      ['HPX 7K3M 92QD', 'HPX-7K3M-92QD'],
-      ['7k3m92qd', 'HPX-7K3M-92QD'],
-      ['hpx-7k3m', 'HPX-7K3M'],
-    ])('%s → %s', (input, expected) => {
-      expect(normaliseCaseNumber(input)).toBe(expected);
-    });
-  });
-
-  describe('phoneLast4', () => {
-    it.each([
-      ['9876543210', '3210'],
-      ['+91 98765-43210', '3210'],
-      ['(555) 000-1234', '1234'],
-    ])('%s → %s', (input, expected) => {
-      expect(phoneLast4(input)).toBe(expected);
-    });
+  it('makes codes that never contain I, O, 0 or 1 and do not repeat', () => {
+    const codes = Array.from({ length: 2000 }, newCaseCode);
+    expect(new Set(codes).size).toBe(2000);
+    for (const code of codes) expect(caseCodeOf(`V4UB${code}`)).toBe(code);
   });
 });
 

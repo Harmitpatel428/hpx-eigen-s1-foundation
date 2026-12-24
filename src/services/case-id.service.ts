@@ -1,21 +1,21 @@
 import { PrismaClient, Prisma } from '@prisma/client';
-import { generateCaseNumber } from '../domain/caseNumber';
+import { newCaseCode, writeCaseNumber } from '../domain/caseNumber';
 import { AuditService } from './audit.service';
 import { ResourceNotFoundError, BusinessRuleViolationError } from '../types/exceptions';
 import type { TenantContext } from './documentation.service';
 
-const CASE_ID_MAX_RETRIES = 5;
-
-async function mintUniqueCaseNumber(tx: Prisma.TransactionClient): Promise<string> {
-  for (let i = 0; i < CASE_ID_MAX_RETRIES; i++) {
-    const candidate = generateCaseNumber();
-    const exists = await tx.docCase.findUnique({
-      where: { caseNumber: candidate },
-      select: { id: true },
-    });
-    if (!exists) return candidate;
+/**
+ * An ID nobody has: the letters the firm chose, then 8 random characters. Both columns are unique,
+ * so the database has the last word; the look-up only spares someone an error once in a million years.
+ */
+export async function newCaseNumber(tx: Prisma.TransactionClient, tenantId: string): Promise<{ caseNumber: string; caseCode: string }> {
+  const { casePrefix } = await tx.tenant.findUniqueOrThrow({ where: { id: tenantId }, select: { casePrefix: true } });
+  for (let i = 0; i < 5; i++) {
+    const caseCode = newCaseCode();
+    if (await tx.docCase.findUnique({ where: { caseCode }, select: { id: true } })) continue;
+    return { caseNumber: writeCaseNumber(casePrefix ?? 'HPX', caseCode), caseCode };
   }
-  throw new BusinessRuleViolationError('Could not allocate a case number after maximum retries. Please retry.');
+  throw new BusinessRuleViolationError('Could not allocate a case number. Please retry.');
 }
 
 export class CaseIdService {
@@ -43,8 +43,9 @@ export class CaseIdService {
       return { caseNumber: docCase.caseNumber, alreadyGenerated: true };
     }
 
-    const caseNumber = await mintUniqueCaseNumber(tx);
-    await tx.docCase.update({ where: { id: docCaseId }, data: { caseNumber } });
+    const number = await newCaseNumber(tx, ctx.tenantId);
+    const { caseNumber } = number;
+    await tx.docCase.update({ where: { id: docCaseId }, data: number });
 
     await this.audit.appendInTx(tx, {
       tenantId: ctx.tenantId,

@@ -5,7 +5,7 @@
 import * as crypto from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { AuditService } from './audit.service';
-import { isHeldName, parse, plainLine, prefixFrom, SAY, slugsFrom } from '../domain/identity';
+import { isHeldName, parse, plainLine, SAY, slugsFrom } from '../domain/identity';
 import { readImage } from '../domain/image';
 import { BusinessRuleViolationError, DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 
@@ -28,7 +28,7 @@ const describeFirm = (row: Row) => {
     name: row.name,
     color: row.brandColor,
     logoUrl: row.logo ? `/api/v1/portal/logo/${row.logo.sha256}` : null,
-    casePrefix: row.casePrefix ?? prefixFrom(row.name),
+    casePrefix: row.casePrefix ?? 'HPX',
     portalUrl: !address ? null : address.includes('.') ? `https://${address}/` : `/p/${address}`,
     /** The name waits for a review: no portal, no invites, no mail to clients. */
     held: row.nameHeldAt !== null,
@@ -69,7 +69,7 @@ const randomTail = () => Array.from({ length: 6 }, () => UNMISTAKABLE[crypto.ran
 const ADDRESSES_PER_FIRM = 5;
 
 /** The first free address for this name. ON CONFLICT DO NOTHING decides, so two firms asking at once cannot get the same one. */
-async function claimAddress(db: Db, tenantId: string, name: string): Promise<void> {
+export async function claimAddress(db: Db, tenantId: string, name: string): Promise<void> {
   const best = slugsFrom(name);
   const stem = (best[0] ?? 'firm').slice(0, 33).replace(/-+$/, '');
   const numbered = best.length ? [2, 3, 4, 5, 6, 7, 8, 9].map((n) => `${stem}-${n}`) : [];
@@ -80,11 +80,9 @@ async function claimAddress(db: Db, tenantId: string, name: string): Promise<voi
   throw new Error('no free portal address');
 }
 
-/** For a firm that has just been created, or that existed before firms had letters and an address. */
-export async function settleFirm(db: Db, firm: { id: string; name: string; held: boolean }): Promise<void> {
-  await db.tenant.updateMany({ where: { id: firm.id, casePrefix: null }, data: { casePrefix: prefixFrom(firm.name) } });
-  if (!firm.held) await claimAddress(db, firm.id, firm.name);
-}
+/** IDs of the usual form that start with other letters. A few old test files have IDs of another form; those are left alone. */
+const withOtherLetters = (tenantId: string, casePrefix: string) => Prisma.sql`
+  "tenantId" = ${tenantId}::uuid AND "caseNumber" ~ '^[A-Z0-9]{2,6}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$' AND split_part("caseNumber", '-', 1) <> ${casePrefix}`;
 
 export class FirmService {
   private readonly audit: AuditService;
@@ -102,8 +100,8 @@ export class FirmService {
     const find = () => this.prisma.tenant.findUnique({ where: { id: tenantId }, select: SELECT });
     let row = await find();
     if (!row) throw new ResourceNotFoundError();
-    if (!row.casePrefix || (!row.portalAddresses.length && !row.nameHeldAt)) {
-      await settleFirm(this.prisma, { id: row.id, name: row.name, held: row.nameHeldAt !== null });
+    if (!row.portalAddresses.length && !row.nameHeldAt) { // a firm from before firms had an address
+      await claimAddress(this.prisma, row.id, row.name);
       row = (await find())!;
     }
     const firm = describeFirm(row);
@@ -223,6 +221,25 @@ export class FirmService {
       if (count) await this.log(tx, who, 'FIRM_LOGO_REMOVED', {});
     });
     return this.read(who.tenantId);
+  }
+
+  /** How many of the firm's files still carry other letters than the ones it uses now. */
+  async otherLetters(tenantId: string): Promise<{ casePrefix: string; others: number }> {
+    const { casePrefix } = await this.get(tenantId);
+    const [{ others }] = await this.prisma.$queryRaw<[{ others: number }]>`SELECT count(*)::int AS others FROM "DocCase" WHERE ${withOtherLetters(tenantId, casePrefix)}`;
+    return { casePrefix, others };
+  }
+
+  /** Puts the firm's letters on all its files. IDs already handed out keep working: the 8 characters after the letters never change. */
+  async applyLetters(who: Actor): Promise<{ casePrefix: string; changed: number }> {
+    return this.prisma.$transaction(async (tx) => {
+      const { casePrefix } = describeFirm(await tx.tenant.findUniqueOrThrow({ where: { id: who.tenantId }, select: SELECT }));
+      const changed = await tx.$executeRaw`
+        UPDATE "DocCase" SET "caseNumber" = ${casePrefix} || '-' || right("caseNumber", 9), "caseCode" = replace(right("caseNumber", 9), '-', '')
+        WHERE ${withOtherLetters(who.tenantId, casePrefix)}`;
+      if (changed) await this.log(tx, who, 'CASE_PREFIX_APPLIED', { casePrefix, changed });
+      return { casePrefix, changed };
+    }, { maxWait: 5000, timeout: 30_000 });
   }
 
   async logo(sha256: string): Promise<{ bytes: Buffer; contentType: string }> {

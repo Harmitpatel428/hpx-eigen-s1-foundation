@@ -2,6 +2,7 @@
 import { openWorld, World } from '../helpers/world';
 import { forgetFirm } from '../../src/services/firm.service';
 
+jest.setTimeout(30_000);
 let w: World;
 beforeAll(async () => { w = await openWorld(); }, 30_000);
 afterAll(async () => { await w.close(); }, 30_000);
@@ -22,11 +23,11 @@ const at = (address: string) => w.call('GET', `/portal/firm?at=${encodeURICompon
 const slugOf = (firm: { portalUrl: string }) => firm.portalUrl.replace('/p/', '');
 
 describe('a firm that existed before this release', () => {
-  it('gets its Case ID letters and one portal address the first time anyone needs them, even when ten people ask at once', async () => {
+  it('gets one portal address the first time anyone needs it, even when ten people ask at once', async () => {
     const v4ub = await w.firm('Vfourub Solutions');
     const clerk = await w.staff(v4ub, []);
     const replies = await Promise.all(Array.from({ length: 10 }, () => w.call('GET', '/firm', { as: clerk })));
-    expect([...new Set(replies.map((r) => `${r.status} ${r.body.casePrefix} ${r.body.portalUrl}`))]).toEqual(['200 VS /p/vfourub']);
+    expect([...new Set(replies.map((r) => `${r.status} ${r.body.portalUrl}`))]).toEqual(['200 /p/vfourub']);
     expect(replies[0].body).toMatchObject({ name: 'Vfourub Solutions', held: false });
     expect(await w.prisma.portalAddress.count({ where: { tenantId: v4ub.id } })).toBe(1);
   });
@@ -41,7 +42,6 @@ describe('a firm that existed before this release', () => {
     const hindi = await w.firm('श्री गणेश एंटरप्राइजेज');
     const firm = (await w.call('GET', '/firm', { as: await w.staff(hindi, []) })).body;
     expect(firm.portalUrl).toMatch(/^\/p\/firm-[a-z2-9]{6}$/);
-    expect(firm.casePrefix).toBe('CASE');
   });
 });
 

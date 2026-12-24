@@ -22,6 +22,7 @@ import {
   ConflictError,
 } from '../types/exceptions';
 import { canTransition, checkReturnReason, precondition } from '../domain/process-handoff';
+import { caseCodeOf, fileWithCode } from '../domain/caseNumber';
 import { processCaseVisibilityWhere, handedToProcessWhere, PROCESS_QUEUE_STATUSES } from '../utils/process-case-visibility.helper';
 import { COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments } from '../utils/policy-assignment-shape';
 import { resolveProcessRecipients } from '../utils/process-notify.helper';
@@ -233,8 +234,10 @@ export class ProcessHandoffService {
     // go in an AND array so neither can clobber the other's keys (cf. listCases).
     const conjuncts: Prisma.DocCaseWhereInput[] = [processCaseVisibilityWhere(opts.restrictToUserId)];
     if (opts.search) {
+      const code = caseCodeOf(opts.search); // an ID with the firm's older letters still finds its file
       conjuncts.push({
         OR: [
+          ...(code ? fileWithCode(code) : []),
           { caseNumber: { contains: opts.search, mode: 'insensitive' } },
           { lead: { is: { OR: [
             { firstName: { contains: opts.search, mode: 'insensitive' } },

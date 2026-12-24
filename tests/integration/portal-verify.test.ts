@@ -17,7 +17,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import { createPortalRouter } from '../../src/routes/portal.router';
 import { AppException } from '../../src/types/exceptions';
 import { hashSessionToken } from '../../src/domain/portal';
-import { generateCaseNumber } from '../../src/domain/caseNumber';
+import { caseCodeOf, newCaseCode, writeCaseNumber } from '../../src/domain/caseNumber';
 import { DocumentationService } from '../../src/services/documentation.service';
 
 const prisma = new PrismaClient();
@@ -53,8 +53,8 @@ async function createCase(overrides: Partial<{
     data: { tenantId: TENANT_ID, firstName: 'Test', lastName: 'Client', company: 'Acme Industries Pvt Ltd', email: `lead-${crypto.randomUUID()}@example.com` },
   });
   // Use the production generator: the case-number alphabet omits 0/1/I/O, so a
-  // hex slice of a UUID would often be rejected by isValidCaseNumber.
-  const caseNumber = generateCaseNumber();
+  // hex slice of a UUID would often be refused.
+  const caseNumber = writeCaseNumber('HPX', newCaseCode());
   const c = await prisma.docCase.create({
     data: {
       tenantId: TENANT_ID,
@@ -161,15 +161,15 @@ describe('POST /portal/verify', () => {
 
   it('malformed body (missing phoneLast4) → 400 and records NO attempt', async () => {
     const c = await createCase();
-    const before = await prisma.portalAuthAttempt.count({ where: { caseNumber: c.caseNumber } });
+    const before = await prisma.portalAuthAttempt.count({ where: { caseNumber: caseCodeOf(c.caseNumber)! } });
     const r = await post('/api/v1/portal/verify', { caseNumber: c.caseNumber });
     expect(r.status).toBe(400);
-    const after = await prisma.portalAuthAttempt.count({ where: { caseNumber: c.caseNumber } });
+    const after = await prisma.portalAuthAttempt.count({ where: { caseNumber: caseCodeOf(c.caseNumber)! } });
     expect(after).toBe(before); // malformed requests must not count toward lockout
   });
 
   it('non-existent / foreign case number → generic 401, NOT a 429 oracle', async () => {
-    const r = await post('/api/v1/portal/verify', { caseNumber: generateCaseNumber(), phoneLast4: '1234' });
+    const r = await post('/api/v1/portal/verify', { caseNumber: writeCaseNumber('HPX', newCaseCode()), phoneLast4: '1234' });
     expect(r.status).toBe(401);
     expect(r.body.error).toBe('VERIFICATION_FAILED');
   });
@@ -181,7 +181,7 @@ describe('POST /portal/verify', () => {
     }
     const ok = await post('/api/v1/portal/verify', { caseNumber: c.caseNumber, phoneLast4: '1234' });
     expect(ok.status).toBe(200);
-    const remainingFailures = await prisma.portalAuthAttempt.count({ where: { caseNumber: c.caseNumber, succeeded: false } });
+    const remainingFailures = await prisma.portalAuthAttempt.count({ where: { caseNumber: caseCodeOf(c.caseNumber)!, succeeded: false } });
     expect(remainingFailures).toBe(0); // a success resets the lockout counter
   });
 
@@ -190,10 +190,11 @@ describe('POST /portal/verify', () => {
     for (let i = 0; i < 5; i++) {
       await post('/api/v1/portal/verify', { caseNumber: c.caseNumber, phoneLast4: '0000' });
     }
-    const before = await prisma.portalAuthAttempt.count({ where: { caseNumber: c.caseNumber } });
+    const before = await prisma.portalAuthAttempt.count({ where: { caseNumber: caseCodeOf(c.caseNumber)! } });
+    expect(before).toBe(5);
     const locked = await post('/api/v1/portal/verify', { caseNumber: c.caseNumber, phoneLast4: '1234' });
     expect(locked.status).toBe(429);
-    const after = await prisma.portalAuthAttempt.count({ where: { caseNumber: c.caseNumber } });
+    const after = await prisma.portalAuthAttempt.count({ where: { caseNumber: caseCodeOf(c.caseNumber)! } });
     expect(after).toBe(before); // a locked retry must not extend the window
   });
 
@@ -203,10 +204,11 @@ describe('POST /portal/verify', () => {
       await post('/api/v1/portal/verify', { caseNumber: c.caseNumber, phoneLast4: '0000' });
     }
     // Age the recorded failures out of the sliding window.
-    await prisma.portalAuthAttempt.updateMany({
-      where: { caseNumber: c.caseNumber, succeeded: false },
+    const { count } = await prisma.portalAuthAttempt.updateMany({
+      where: { caseNumber: caseCodeOf(c.caseNumber)!, succeeded: false },
       data: { attemptedAt: new Date(Date.now() - 31 * 60_000) },
     });
+    expect(count).toBe(5);
     const ok = await post('/api/v1/portal/verify', { caseNumber: c.caseNumber, phoneLast4: '1234' });
     expect(ok.status).toBe(200);
   });

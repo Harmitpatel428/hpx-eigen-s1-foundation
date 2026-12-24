@@ -12,7 +12,7 @@ import {
   ResourceNotFoundError,
   BusinessRuleViolationError,
 } from '../types/exceptions';
-import { isValidCaseNumber, phoneLast4, normalisePhone } from '../domain/caseNumber';
+import { caseCodeOf, fileWithCode, phoneLast4, normalisePhone } from '../domain/caseNumber';
 import {
   PORTAL_AUTH,
   generateSessionToken,
@@ -78,7 +78,9 @@ export class PortalService {
    * for the server log only. The reason never reaches the client.
    */
   async verify(caseNumberRaw: string, phoneDigits: string, ip: string, userAgent?: string) {
-    const caseNumber = (caseNumberRaw ?? '').toUpperCase().trim();
+    // Tries are counted on the 8 characters that name the file, so other letters in front give no fresh tries.
+    const code = caseCodeOf(caseNumberRaw);
+    const caseNumber = code ?? '';
     const digits = (phoneDigits ?? '').replace(/\D/g, '');
 
     // Record the attempt regardless of outcome so lockout counts malformed
@@ -89,7 +91,7 @@ export class PortalService {
       });
     };
 
-    if (!isValidCaseNumber(caseNumber) || digits.length !== 4) {
+    if (!code || digits.length !== 4) {
       await record(false, null, null);
       throw new PortalVerificationFailed('malformed_input');
     }
@@ -102,7 +104,7 @@ export class PortalService {
     }
 
     const docCase = await this.prisma.docCase.findFirst({
-      where: { caseNumber, deletedAt: null },
+      where: { OR: fileWithCode(code), deletedAt: null },
       include: { lead: { select: { firstName: true, lastName: true } } },
     });
 
