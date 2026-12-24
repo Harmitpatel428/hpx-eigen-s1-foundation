@@ -55,9 +55,9 @@ describe('a client with the right details', () => {
     const { status, body } = await open(f.caseNumber);
     expect(status).toBe(200);
     expect(body).toMatchObject({ token: expect.any(String), firm: { contact: { email: 'office@vayu.test' }, open: true }, file: { caseNumber: f.caseNumber, state: 'IN_REVIEW', done: 1, needed: 0 } });
-    expect(+new Date(body.endsAt) - Date.now()).toBeGreaterThan(14 * MINUTE);
-    expect(+new Date(body.endsAt) - Date.now()).toBeLessThanOrEqual(15 * MINUTE);
-    expect((await read(body.token)).body).toEqual({ endsAt: body.endsAt, firm: body.firm, file: body.file });
+    expect(body.endsIn).toBeGreaterThan(14 * 60); // seconds, so a phone with a wrong clock counts them right
+    expect(body.endsIn).toBeLessThanOrEqual(15 * 60);
+    expect((await read(body.token)).body).toEqual({ endsIn: expect.any(Number), firm: body.firm, file: body.file });
   });
 
   it('may write both in any usual way', async () => {

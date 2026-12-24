@@ -139,7 +139,7 @@ export class PortalService {
     return { token, ...await this.read(token) };
   }
 
-  /** The file behind a session, as it is now. 401 once the session is over, for whatever reason. */
+  /** The file behind a session, as it is now, and the seconds until it is hidden again. 401 once the session is over, for whatever reason. */
   async read(token: string) {
     const session = await this.liveSession(token);
     const c = session && await this.prisma.docCase.findFirst({
@@ -147,7 +147,7 @@ export class PortalService {
     });
     if (!c) throw new SessionExpiredError();
     const firm = await this.openFirm(c.tenantId);
-    return { endsAt: session.expiresAt.toISOString(), firm: publicFirm(firm), file: describe(c, firm) };
+    return { endsIn: Math.max(0, Math.round((+session.expiresAt - Date.now()) / 1000)), firm: publicFirm(firm), file: describe(c, firm) };
   }
 
   private async openFirm(tenantId: string): Promise<Firm> {
