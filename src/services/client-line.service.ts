@@ -36,9 +36,9 @@ interface Next { subject: string; due: Date; dateOnly: boolean }
 /** `value`: the open deal's expected value; 0 when none is entered, it is not an open deal, or the caller may not see sales figures. */
 interface Client { id: string; name: string; dept: LineDept; stage: string | null; caseId: string | null; late: number; next: Next | null; value: number; arrived: number }
 
-type Person = { id: string; company: string | null; firstName: string | null; lastName: string | null };
-const PERSON = { id: true, company: true, firstName: true, lastName: true } as const;
-const nameOf = (p: Person, fallback?: string | null) =>
+export type Person = { id: string; company: string | null; firstName: string | null; lastName: string | null };
+export const PERSON = { id: true, company: true, firstName: true, lastName: true } as const;
+export const nameOf = (p: Person, fallback?: string | null) =>
   p.company?.trim() || [p.firstName, p.lastName].filter(Boolean).join(' ').trim() || fallback || 'Unnamed client';
 
 const firstPending = {
@@ -54,19 +54,27 @@ const CASE_SELECT = {
 const daysLate = (due: Date, now: Date) =>
   Math.max(1, Math.round((Date.parse(businessDay(now)) - Date.parse(businessDay(due))) / 86_400_000));
 
-export async function clientLine(prisma: PrismaClient, user: AuthenticatedRequest['user'], now = new Date()) {
+/** Which departments the caller sees, and how much of each. 403 with none. The journeys use the same answer. */
+export function lineAccess(user: AuthenticatedRequest['user']) {
   const decision = (slug: string) => {
     const v = user.permissions[slug] as string | { allowed: boolean; effectiveScope: string } | undefined;
     return typeof v === 'string' ? v : v?.allowed ? v.effectiveScope : undefined;
   };
   const sees: Record<LineDept, boolean> = { Sales: !!decision('lead:view'), Documentation: !!decision('doc:view'), Process: !!decision('process:view') };
   if (!DEPTS.some(d => sees[d])) throw new AuthorizationError();
+  return {
+    sees,
+    docUser: decision('doc:case:view-all') ? undefined : user.userId,
+    processUser: decision('process:case:view-all') ? undefined : user.userId,
+    leadScope: { scope: (decision('lead:view') ?? 'OWN') as ActivityScopeContext['scope'], teamId: user.teamId ?? null, departmentId: user.departmentId ?? null },
+    seesValue: !!decision('opportunity:view'), // what the pipeline figures themselves need
+  };
+}
 
+export async function clientLine(prisma: PrismaClient, user: AuthenticatedRequest['user'], now = new Date()) {
+  const { sees, docUser, processUser, leadScope, seesValue } = lineAccess(user);
   const { tenantId, userId } = user;
   const ctx = { tenantId, userId };
-  const docUser = decision('doc:case:view-all') ? undefined : userId;
-  const processUser = decision('process:case:view-all') ? undefined : userId;
-  const leadScope = { scope: (decision('lead:view') ?? 'OWN') as ActivityScopeContext['scope'], teamId: user.teamId ?? null, departmentId: user.departmentId ?? null };
 
   const [leads, docCases, processCases, salesLate, docLate, processLate] = await Promise.all([
     sees.Sales ? prisma.lead.findMany({
@@ -87,7 +95,6 @@ export async function clientLine(prisma: PrismaClient, user: AuthenticatedReques
     sees.Process ? new ProcessActivitiesService(prisma).listGlobal(ctx, processUser, 'OVERDUE', 1, ALL_ROWS) : null,
   ]);
 
-  const seesValue = !!decision('opportunity:view'); // what the pipeline figures themselves need
   const clients = new Map<string, Client>();
   const next = (dateOnly: boolean, a?: { subject: string; scheduledAt: Date | null }): Next | null => a?.scheduledAt ? { subject: a.subject, due: a.scheduledAt, dateOnly } : null;
 

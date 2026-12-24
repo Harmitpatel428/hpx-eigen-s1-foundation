@@ -13,7 +13,7 @@ export const DEAL_FILTERS = ['open', 'no_value', 'won', 'lost', 'closed'] as con
 export type DealFilter = (typeof DEAL_FILTERS)[number];
 
 /** won, lost and closed cover this many days. */
-const DEAL_WINDOW_DAYS = 90;
+export const DEAL_WINDOW_DAYS = 90;
 
 /** The handoff that makes a lead a won deal. */
 export const acceptedCase = { deletedAt: null, handoffState: HandoffState.ACCEPTED } satisfies Prisma.DocCaseWhereInput;

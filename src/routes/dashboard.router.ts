@@ -5,6 +5,7 @@ import { leadOwnerFilter } from '../utils/lead-scope.helper';
 import { buildAssigneeConjuncts } from '../utils/scope.helper';
 import { ValidationError } from '../types/exceptions';
 import { acceptedCase, dealWhere } from '../utils/deal.helper';
+import { clientJourneys } from '../services/client-journeys.service';
 import { clientLine } from '../services/client-line.service';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -101,6 +102,13 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
   router.get('/line', async (req: Request, res: Response, next: NextFunction) => {
     try {
       res.json({ success: true, data: await clientLine(prisma, (req as AuthenticatedRequest).user) });
+    } catch (err) { next(err); }
+  });
+
+  /** GET /api/v1/dashboard/journeys — how those clients got there over the last 90 days. Same departments, scopes and 403. */
+  router.get('/journeys', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      res.json({ success: true, data: await clientJourneys(prisma, (req as AuthenticatedRequest).user) });
     } catch (err) { next(err); }
   });
 
