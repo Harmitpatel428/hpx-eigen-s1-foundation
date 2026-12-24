@@ -48,6 +48,11 @@ const describeFirm = (row: Row) => {
 };
 export type Firm = ReturnType<typeof describeFirm>;
 
+/** A firm whose name waits for a review can use the CRM, but nobody outside it hears from it yet. */
+export function assertNameApproved(firm: Firm): void {
+  if (firm.held) throw new BusinessRuleViolationError('Your firm’s name is being reviewed. You can write to clients and invite people once it is approved.');
+}
+
 /** All that a stranger on the portal page may know. No IDs, no counts. */
 export const publicFirm = (firm: Firm) => ({
   name: firm.name,

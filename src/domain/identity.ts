@@ -92,6 +92,9 @@ export function plainLine(value: unknown, longest: number): string | null {
   return line && seen(line) <= longest && /^[\p{L}\p{M}\p{N}\p{P}\p{S}\u200c\u200d ]+$/u.test(line) && !/[<>]/.test(line) ? line : null;
 }
 
+/** +919825010001 as people read it: +91 98250 10001. Other countries group their digits in their own ways, so those stay as they are. */
+export const showPhone = (phone: string) => phone.replace(/^\+91(\d{5})(\d{5})$/, '+91 $1 $2');
+
 export const parse = { companyName, name: personName, email, phone, age, color, casePrefix, slug };
 
 export const SAY: Record<keyof typeof parse, string> = {

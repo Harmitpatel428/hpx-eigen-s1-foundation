@@ -1,207 +1,189 @@
 import { Resend } from 'resend';
+import type { Firm } from './firm.service';
+import { showPhone } from '../domain/identity';
+import { BUSINESS_TZ } from '../utils/follow-up.helper';
 
 const resend = new Resend(process.env.RESEND_API_KEY || 're_placeholder');
 
 // Sends happen wherever a working API key is configured — local included.
-// Without a key we log the action link instead, so the auth flow still works
-// end-to-end on a fresh checkout. (The old NODE_ENV gate silently disabled
-// all mail outside production and made local verification impossible.)
-// Read at call time so config changes/tests don't require a process restart.
-const canSend = () => (process.env.RESEND_API_KEY ?? '').startsWith('re_');
+// Without a key we log the action link instead, so the auth flow still works end-to-end
+// on a fresh checkout. Read at call time so config changes/tests don't require a restart.
+export const emailCanSend = () => (process.env.RESEND_API_KEY ?? '').startsWith('re_');
 
-// Callers that must distinguish "sent" from "skipped" (invitation flow tracks
-// emailStatus) use this instead of relying on NODE_ENV.
-export const emailCanSend = canSend;
+const site = () => process.env.FRONTEND_URL || 'http://localhost:5173';
+const WAIT_MS = 5000;
+
+/** One letter. Every field is plain text and gets escaped here, so nothing a person typed can become markup or a header. */
+type Letter = {
+  to: string;
+  subject: string;
+  title: string;
+  lines: string[];
+  button: { label: string; url: string };
+  small?: string[];
+  /** Whose letter it is. None, or a name that still waits for its review: HPX Eigen. */
+  firm?: Firm;
+  /** Clients see their firm only, and an answer goes to the firm. */
+  forClient?: boolean;
+  /** What the link is called in the log of a computer without a mail key. */
+  log: string;
+};
+
+const esc = (text: string) => text.replace(/[&<>"']/g, (sign) => `&#${sign.charCodeAt(0)};`);
+/** For a sender's name or a subject: one line, no quotes or brackets, no signs that turn text around. */
+const header = (text: string) => text.replace(/[\p{Cc}\p{Zl}\p{Zp}"\\<>\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu, ' ').replace(/ +/g, ' ').trim();
+const day = (date: Date) => new Intl.DateTimeFormat('en-GB', { timeZone: BUSINESS_TZ, dateStyle: 'short' }).format(date);
+const time = (date: Date) => new Intl.DateTimeFormat('en-GB', { timeZone: BUSINESS_TZ, timeStyle: 'short' }).format(date);
+
+function contactLines({ name, contact: { phone, email, address } }: Firm): string[] {
+  const ways = [phone && `call ${showPhone(phone)}`, email && 'reply to this email'].filter(Boolean).join(' or ');
+  return [...(ways ? [`Questions? ${ways[0].toUpperCase()}${ways.slice(1)}.`] : []), address ? `${name}, ${address}` : name];
+}
+
+function asHtml({ title, lines, button, small = [] }: Letter, name: string, foot: string[], look: Firm | undefined): string {
+  const p = (text: string, style: string) => `<p style="margin:0 0 12px;${style}">${esc(text)}</p>`;
+  const top = look?.logoUrl
+    ? `<img src="${esc(site() + look.logoUrl)}" height="32" alt="${esc(name)}" style="display:block;height:32px;width:auto;max-width:240px;border:0;font-size:16px;font-weight:600;color:#111111">`
+    : `<span style="font-size:16px;font-weight:600">${esc(name)}</span>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title></head>
+<body style="margin:0;padding:0;background:#ffffff">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" style="padding:32px 16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px;text-align:left;color:#111111;font-family:Inter,-apple-system,'Segoe UI',Roboto,Arial,sans-serif">
+<tr><td style="border-top:2px solid ${esc(look?.color ?? '#111111')};padding:16px 0 32px">${top}</td></tr>
+<tr><td style="padding:0 0 32px"><h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;font-weight:600;letter-spacing:-0.02em">${esc(title)}</h1>
+${lines.map((line) => p(line, 'font-size:16px;line-height:1.5')).join('\n')}
+<p style="margin:24px 0"><a href="${esc(button.url)}" style="display:inline-block;padding:12px 24px;border-radius:8px;background:#111111;color:#ffffff;font-size:16px;font-weight:500;text-decoration:none">${esc(button.label)}</a></p>
+${small.map((line) => p(line, 'font-size:14px;line-height:1.5;color:#4b5563')).join('\n')}
+<p style="margin:0;font-size:14px;line-height:1.5;color:#4b5563">If the button does not open, copy this address into your browser:<br><span style="word-break:break-all">${esc(button.url)}</span></p></td></tr>
+<tr><td style="border-top:1px solid #e5e7eb;padding:16px 0 0">${foot.map((line) => p(line, 'font-size:13px;line-height:1.5;color:#4b5563')).join('\n')}</td></tr>
+</table></td></tr></table></body></html>`;
+}
+
+const asText = ({ title, lines, button, small = [] }: Letter, name: string, foot: string[]) =>
+  [name, title, ...lines, `${button.label}: ${button.url}`, ...small, '--', ...foot].join('\n\n');
+
+/**
+ * Without a key: log the link and carry on, except in production, where that would make a mail look sent.
+ * Ops alerting keys off the [EMAIL_CONFIG_ERROR] marker. Do not soften or remove it.
+ */
+function sendingIsOff(devLog: string): boolean {
+  if (emailCanSend()) return false;
+  if ((process.env.NODE_ENV ?? '') === 'production') {
+    console.error(
+      '[EMAIL_CONFIG_ERROR] RESEND_API_KEY is missing or invalid in production — ' +
+      'password-reset / verification / invitation emails are NOT being delivered. ' +
+      'Set a valid re_… key and verify the sender domain (SPF/DKIM) in the Resend dashboard.',
+    );
+    throw new Error('Mail is not set up on this server.');
+  }
+  console.log(`\n${devLog}\n`);
+  return true;
+}
+
+/** Rejects when the letter did not go out. The library itself never throws: it hands back the error. */
+async function deliver(letter: Letter): Promise<void> {
+  if (letter.forClient && (!letter.firm || letter.firm.held)) throw new Error('A firm can write to its clients once its name is approved.');
+  if (sendingIsOff(`[DEV MODE] ${letter.log}: ${letter.button.url}`)) return;
+
+  const look = letter.firm?.held ? undefined : letter.firm;
+  const name = look?.name ?? 'HPX Eigen';
+  const foot = letter.forClient ? contactLines(look!) : [look ? `${name} uses HPX Eigen.` : 'HPX Eigen'];
+  let timer: NodeJS.Timeout | undefined;
+  const tooSlow = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('The mail service did not answer within 5 seconds.')), WAIT_MS); });
+  try {
+    const { error } = await Promise.race([tooSlow, resend.emails.send({
+      from: `"${header(name)}" <${process.env.MAIL_FROM || 'noreply@hpxeigen.com'}>`,
+      to: letter.to,
+      subject: header(letter.subject),
+      html: asHtml(letter, name, foot, look),
+      text: asText(letter, name, foot),
+      ...(letter.forClient && look?.contact.email && { replyTo: look.contact.email }),
+    })]);
+    if (error) throw new Error(`The mail service refused the letter: ${error.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type MandateLetter = { clientName?: string; mandateType: string; uploadUrl: string; expiresAt: Date; firm: Firm };
+const hello = (clientName?: string) => (clientName ? `Hello ${clientName},` : 'Hello,');
+const uploadRules = (expiresAt: Date) => ['PDF, JPEG or PNG, up to 5 MB.', `The link works until ${day(expiresAt)}.`];
 
 export class EmailService {
-  /**
-   * Decide whether to skip the real Resend call, centralising the old per-method
-   * `if (!canSend()) { log; return }` blocks. Issue 4 fix: in PRODUCTION an unconfigured
-   * key is a loud, greppable error — never a silent "DEV MODE" skip that makes
-   * forgot-password look like it worked while no mail is ever delivered.
-   *
-   * Returns true when the caller should skip sending. Does NOT throw: every caller
-   * treats mail as best-effort, so we surface the misconfig without failing the request.
-   */
-  private skipSend(devLog: string): boolean {
-    if (canSend()) return false;
-    if ((process.env.NODE_ENV ?? '') === 'production') {
-      // Ops alerting keys off this marker. Do not soften or remove.
-      console.error(
-        '[EMAIL_CONFIG_ERROR] RESEND_API_KEY is missing or invalid in production — ' +
-        'password-reset / verification / invitation emails are NOT being delivered. ' +
-        'Set a valid re_… key and verify the sender domain (SPF/DKIM) in the Resend dashboard.',
-      );
-      return true;
-    }
-    console.log(`\n${devLog}\n`);
-    return true;
-  }
-
-  async sendVerificationEmail(email: string, token: string): Promise<void> {
-    const verifyUrl = `${process.env.FRONTEND_URL || 'http://localhost:5173'}/verify-email?token=${token}`;
-
-    if (this.skipSend(`[DEV MODE] Verification URL: ${verifyUrl}`)) return;
-
-    await resend.emails.send({
-      from: 'HPX Eigen <noreply@hpxeigen.com>',
-      to: email,
-      subject: 'Verify your HPX Eigen account',
-      html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #0f172a; line-height: 1.6;">
-          <div style="max-width: 600px; margin: 0 auto; padding: 32px;">
-            <h2 style="margin: 0 0 24px 0; font-size: 28px; font-weight: 700;">Welcome to HPX Eigen CRM</h2>
-            <p style="margin: 0 0 24px 0; color: #334155; font-size: 16px;">Click the link below to verify your email and activate your account:</p>
-            <a href="${verifyUrl}" style="display: inline-block; background: #0f172a; color: white; padding: 12px 32px; text-decoration: none; border-radius: 8px; font-weight: 600; margin: 24px 0;">Verify Email</a>
-            <p style="margin: 24px 0 0 0; color: #64748b; font-size: 14px;">This link expires in 15 minutes.</p>
-            <hr style="margin: 32px 0; border: none; border-top: 1px solid #e2e8f0;" />
-            <p style="margin: 0; color: #94a3b8; font-size: 12px;">HPX Eigen CRM — Relationship Intelligence for the Modern Enterprise</p>
-          </div>
-        </div>
-      `
+  /** Carries nothing the visitor typed, so the form cannot be used to send a stranger someone else's words. */
+  async sendSignupEmail(to: string, token: string): Promise<void> {
+    await deliver({
+      to, subject: 'Confirm your email', title: 'Confirm your email', log: 'Sign-up URL',
+      lines: ['Open this link to choose a password. Your firm’s account opens right after.'],
+      button: { label: 'Confirm email', url: `${site()}/verify-email?token=${token}` },
+      small: ['The link works for 24 hours, on any device.', 'If you did not ask for this, ignore it. Nothing is created until a password is chosen.'],
     });
   }
 
-  async sendPasswordResetEmail(email: string, token: string): Promise<void> {
-    const resetUrl = `${process.env.FRONTEND_URL || 'http://localhost:5173'}/reset-password?token=${token}`;
-
-    if (this.skipSend(`[DEV MODE] Password Reset URL: ${resetUrl}`)) return;
-
-    await resend.emails.send({
-      from: 'HPX Eigen <noreply@hpxeigen.com>',
-      to: email,
-      subject: 'Reset your HPX Eigen password',
-      html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #0f172a; line-height: 1.6;">
-          <div style="max-width: 600px; margin: 0 auto; padding: 32px;">
-            <h2 style="margin: 0 0 24px 0; font-size: 28px; font-weight: 700;">Password Reset Request</h2>
-            <p style="margin: 0 0 24px 0; color: #334155; font-size: 16px;">Click the link below to reset your password. This link expires in 15 minutes.</p>
-            <a href="${resetUrl}" style="display: inline-block; background: #0f172a; color: white; padding: 12px 32px; text-decoration: none; border-radius: 8px; font-weight: 600; margin: 24px 0;">Reset Password</a>
-            <p style="margin: 24px 0 0 0; color: #64748b; font-size: 14px;">If you did not request this, you can safely ignore this email.</p>
-            <hr style="margin: 32px 0; border: none; border-top: 1px solid #e2e8f0;" />
-            <p style="margin: 0; color: #94a3b8; font-size: 12px;">HPX Eigen CRM — Relationship Intelligence for the Modern Enterprise</p>
-          </div>
-        </div>
-      `
+  /** The sign-up form answers the same for a new and a known address. Only the owner of the address learns the difference. */
+  async sendAccountExistsEmail(to: string): Promise<void> {
+    await deliver({
+      to, subject: 'You already have an account', title: 'You already have an account', log: 'Sign-in URL',
+      lines: ['Someone, probably you, used this address to sign up. It already has an account, so nothing was changed.'],
+      button: { label: 'Sign in', url: `${site()}/login` },
+      small: ['Forgot the password? Choose “Forgot password?” on that page.', 'If this was not you, ignore this email.'],
     });
   }
 
-  async sendPasswordChangedEmail(email: string): Promise<void> {
-    if (this.skipSend(`[DEV MODE] Password changed notification would be sent to: ${email}`)) return;
-
-    const timestamp = new Date().toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
-
-    await resend.emails.send({
-      from: 'HPX Eigen <noreply@hpxeigen.com>',
-      to: email,
-      subject: 'Your HPX Eigen password was changed',
-      html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #0f172a; line-height: 1.6;">
-          <div style="max-width: 600px; margin: 0 auto; padding: 32px;">
-            <h2 style="margin: 0 0 24px 0; font-size: 28px; font-weight: 700;">Password Changed</h2>
-            <p style="margin: 0 0 16px 0; color: #334155; font-size: 16px;">Your HPX Eigen CRM password was successfully changed on ${timestamp}.</p>
-            <p style="margin: 0 0 24px 0; color: #334155; font-size: 16px;">If you did not make this change, please contact your administrator immediately and reset your password.</p>
-            <hr style="margin: 32px 0; border: none; border-top: 1px solid #e2e8f0;" />
-            <p style="margin: 0; color: #94a3b8; font-size: 12px;">HPX Eigen CRM — Relationship Intelligence for the Modern Enterprise</p>
-          </div>
-        </div>
-      `
+  /** For an account that exists but whose address was never confirmed. */
+  async sendVerificationEmail(to: string, token: string): Promise<void> {
+    await deliver({
+      to, subject: 'Confirm your email', title: 'Confirm your email', log: 'Verification URL',
+      lines: ['Open this link to confirm your address and use your account.'],
+      button: { label: 'Confirm email', url: `${site()}/verify-email?token=${token}` },
+      small: ['The link works for 24 hours, on any device.', 'If you did not ask for this, ignore it.'],
     });
   }
 
-  // acceptUrl contains the raw token — logged only when sending is unconfigured
-  // (mirrors verify/reset flows); never returned in an API response once SENT.
-  async sendInvitationEmail(to: string, acceptUrl: string, roleName: string, expiresAt: Date): Promise<void> {
-    if (this.skipSend(`[DEV MODE] Invitation URL: ${acceptUrl}`)) return;
-
-    const expiryStr = expiresAt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
-
-    // throws on Resend error — caller wraps in try/catch and sets emailStatus = FAILED
-    await resend.emails.send({
-      from: 'HPX Eigen <noreply@hpxeigen.com>',
-      to,
-      subject: `You've been invited to join HPX Eigen CRM`,
-      html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #0f172a; line-height: 1.6;">
-          <div style="max-width: 600px; margin: 0 auto; padding: 32px;">
-            <h2 style="margin: 0 0 24px 0; font-size: 28px; font-weight: 700;">You've been invited</h2>
-            <p style="margin: 0 0 24px 0; color: #334155; font-size: 16px;">
-              You've been invited to join HPX Eigen CRM as <strong>${roleName}</strong>.
-            </p>
-            <a href="${acceptUrl}" style="display: inline-block; background: #0f172a; color: white; padding: 12px 32px; text-decoration: none; border-radius: 8px; font-weight: 600; margin: 24px 0;">Accept Invitation</a>
-            <p style="margin: 24px 0 0 0; color: #64748b; font-size: 14px;">This invitation expires on ${expiryStr}.</p>
-            <hr style="margin: 32px 0; border: none; border-top: 1px solid #e2e8f0;" />
-            <p style="margin: 0; color: #94a3b8; font-size: 12px;">HPX Eigen CRM — Relationship Intelligence for the Modern Enterprise</p>
-          </div>
-        </div>
-      `
-    });
-  }
-  async sendMandateUploadEmail(
-    email: string,
-    opts: { clientName?: string; mandateType: string; uploadUrl: string; expiresAt: Date; orgName?: string },
-  ): Promise<void> {
-    if (this.skipSend(`[DEV MODE] Mandate upload URL: ${opts.uploadUrl}`)) return;
-
-    const expiryStr = opts.expiresAt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
-    const greeting = opts.clientName ? `Dear ${opts.clientName},` : 'Hello,';
-    const org = opts.orgName || 'HPX Eigen';
-
-    await resend.emails.send({
-      from: 'HPX Eigen <noreply@hpxeigen.com>',
-      to: email,
-      subject: `Action required: Upload your ${opts.mandateType}`,
-      html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #0f172a; line-height: 1.6;">
-          <div style="max-width: 600px; margin: 0 auto; padding: 32px;">
-            <h2 style="margin: 0 0 24px 0; font-size: 28px; font-weight: 700;">Document Upload Required</h2>
-            <p style="margin: 0 0 16px 0; color: #334155; font-size: 16px;">${greeting}</p>
-            <p style="margin: 0 0 16px 0; color: #334155; font-size: 16px;">
-              ${org} requires you to upload a signed <strong>${opts.mandateType}</strong>.
-            </p>
-            <p style="margin: 0 0 8px 0; color: #334155; font-size: 14px;">Accepted formats: PDF, JPEG, PNG. Maximum size: <strong>5 MB</strong>.</p>
-            <a href="${opts.uploadUrl}" style="display: inline-block; background: #0f172a; color: white; padding: 12px 32px; text-decoration: none; border-radius: 8px; font-weight: 600; margin: 24px 0;">Upload Document</a>
-            <p style="margin: 24px 0 0 0; color: #64748b; font-size: 14px;">This link expires on ${expiryStr}.</p>
-            <hr style="margin: 32px 0; border: none; border-top: 1px solid #e2e8f0;" />
-            <p style="margin: 0; color: #94a3b8; font-size: 12px;">HPX Eigen CRM</p>
-          </div>
-        </div>
-      `
+  async sendPasswordResetEmail(to: string, token: string, firm?: Firm): Promise<void> {
+    await deliver({
+      to, firm, subject: 'Choose a new password', title: 'Choose a new password', log: 'Password Reset URL',
+      lines: ['Open this link to choose a new password for your account.'],
+      button: { label: 'Choose a new password', url: `${site()}/reset-password?token=${token}` },
+      small: ['The link works for 15 minutes.', 'If you did not ask for this, ignore it. Your password stays the same.'],
     });
   }
 
-  async sendMandateRejectedEmail(
-    email: string,
-    opts: { clientName?: string; mandateType: string; reason: string; uploadUrl: string; expiresAt: Date },
-  ): Promise<void> {
-    if (this.skipSend(`[DEV MODE] Mandate rejected — new upload URL: ${opts.uploadUrl}`)) return;
+  async sendPasswordChangedEmail(to: string, firm?: Firm): Promise<void> {
+    const now = new Date();
+    await deliver({
+      to, firm, subject: 'Your password was changed', title: 'Your password was changed', log: `Password changed notice for ${to}`,
+      lines: [`The password of your account was changed on ${day(now)} at ${time(now)} (India time).`, 'If that was not you, choose a new one now and tell your administrator.'],
+      button: { label: 'Choose a new password', url: `${site()}/forgot-password` },
+    });
+  }
 
-    const expiryStr = opts.expiresAt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
-    const greeting = opts.clientName ? `Dear ${opts.clientName},` : 'Hello,';
+  // acceptUrl holds the raw token: logged only where no mail key is set, never returned by the API once sent.
+  async sendInvitationEmail(to: string, acceptUrl: string, roleName: string, expiresAt: Date, firm?: Firm): Promise<void> {
+    const team = firm?.name ?? 'HPX Eigen';
+    await deliver({
+      to, firm, subject: `Join ${team}`, title: `Join ${team}`, log: 'Invitation URL',
+      lines: [`You are invited to work with ${team} as ${roleName}.`],
+      button: { label: 'Accept invitation', url: acceptUrl },
+      small: [`The invitation ends on ${day(expiresAt)}.`, `If you do not know ${team}, ignore this email.`],
+    });
+  }
 
-    await resend.emails.send({
-      from: 'HPX Eigen <noreply@hpxeigen.com>',
-      to: email,
-      subject: `Re-upload required: ${opts.mandateType}`,
-      html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #0f172a; line-height: 1.6;">
-          <div style="max-width: 600px; margin: 0 auto; padding: 32px;">
-            <h2 style="margin: 0 0 24px 0; font-size: 28px; font-weight: 700;">Re-upload Required</h2>
-            <p style="margin: 0 0 16px 0; color: #334155; font-size: 16px;">${greeting}</p>
-            <p style="margin: 0 0 16px 0; color: #334155; font-size: 16px;">
-              Your uploaded <strong>${opts.mandateType}</strong> could not be accepted.
-            </p>
-            <div style="background: #fef2f2; border-left: 4px solid #ef4444; padding: 12px 16px; margin: 0 0 24px 0; border-radius: 0 4px 4px 0;">
-              <p style="margin: 0; color: #991b1b; font-size: 14px;"><strong>Reason:</strong> ${opts.reason}</p>
-            </div>
-            <p style="margin: 0 0 8px 0; color: #334155; font-size: 14px;">Please upload a corrected document. Accepted formats: PDF, JPEG, PNG. Maximum size: <strong>5 MB</strong>.</p>
-            <a href="${opts.uploadUrl}" style="display: inline-block; background: #0f172a; color: white; padding: 12px 32px; text-decoration: none; border-radius: 8px; font-weight: 600; margin: 24px 0;">Upload New Document</a>
-            <p style="margin: 24px 0 0 0; color: #64748b; font-size: 14px;">This link expires on ${expiryStr}.</p>
-            <hr style="margin: 32px 0; border: none; border-top: 1px solid #e2e8f0;" />
-            <p style="margin: 0; color: #94a3b8; font-size: 12px;">HPX Eigen CRM</p>
-          </div>
-        </div>
-      `
+  async sendMandateUploadEmail(to: string, { clientName, mandateType, uploadUrl, expiresAt, firm }: MandateLetter): Promise<void> {
+    await deliver({
+      to, firm, forClient: true, subject: `${firm.name} needs your ${mandateType}`, title: `Please send your ${mandateType}`, log: 'Mandate upload URL',
+      lines: [hello(clientName), `${firm.name} needs your signed ${mandateType} to go on with your file.`],
+      button: { label: 'Upload the document', url: uploadUrl },
+      small: uploadRules(expiresAt),
+    });
+  }
+
+  async sendMandateRejectedEmail(to: string, { clientName, mandateType, reason, uploadUrl, expiresAt, firm }: MandateLetter & { reason: string }): Promise<void> {
+    await deliver({
+      to, firm, forClient: true, subject: `Please send your ${mandateType} again`, title: `Please send your ${mandateType} again`, log: 'Mandate upload URL',
+      lines: [hello(clientName), `${firm.name} could not accept the ${mandateType} you sent.`, `Reason: ${reason}`],
+      button: { label: 'Upload the document', url: uploadUrl },
+      small: uploadRules(expiresAt),
     });
   }
 }

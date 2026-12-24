@@ -12,6 +12,7 @@ import crypto from 'crypto';
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
 import { emailService } from './email.service';
+import { assertNameApproved, Firm, FirmService } from './firm.service';
 import { storageService } from './storage.service';
 import { virusScanService } from './virus-scan.service';
 import { logger } from '../utils/logger';
@@ -55,10 +56,26 @@ const OPEN_CASE_STATUSES: DocCaseStatus[] = [
 export class MandateService {
   private readonly audit: AuditService;
   private readonly notifications: NotificationService;
+  private readonly firms: FirmService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.audit = new AuditService(prisma);
     this.notifications = new NotificationService(prisma);
+    this.firms = new FirmService(prisma);
+  }
+
+  /** On the firm's own web address when it has one. */
+  private uploadLink(firm: Firm, rawToken: string): string {
+    const page = firm.portalUrl?.startsWith('https://') ? `${firm.portalUrl}mandate/upload` : process.env.MANDATE_UPLOAD_BASE_URL || 'http://localhost:5173/mandate/upload';
+    return `${page}?token=${rawToken}`;
+  }
+
+  /** The link exists either way, so a letter that failed is reported instead of undoing the request. */
+  private async wentOut(letter: Promise<void>, mandateRequestId: string): Promise<boolean> {
+    try { await letter; return true; } catch (err) {
+      logger.error({ err, mandateRequestId }, 'Mandate email was not delivered');
+      return false;
+    }
   }
 
   // ─── 7a. sendMandateRequest ────────────────────────────────────────────────
@@ -68,6 +85,8 @@ export class MandateService {
     caseId: string,
     input: { mandateType: string; description?: string; sendEmail?: boolean },
   ) {
+    const firm = await this.firms.get(ctx.tenantId);
+    assertNameApproved(firm);
     const rawToken = generateUploadToken();
     const uploadTokenHash = hashUploadToken(rawToken);
     const expiresAt = tokenExpiry();
@@ -139,18 +158,19 @@ export class MandateService {
       return { request, docCase };
     });
 
-    // After tx: send email if requested
+    // After tx: send email if requested. null: there was no letter to send.
+    let emailSent: boolean | null = null;
     if (input.sendEmail !== false && result.docCase.lead?.email) {
-      const uploadUrl = `${process.env.MANDATE_UPLOAD_BASE_URL || 'http://localhost:5173/mandate/upload'}?token=${rawToken}`;
-      await emailService.sendMandateUploadEmail(result.docCase.lead.email, {
+      emailSent = await this.wentOut(emailService.sendMandateUploadEmail(result.docCase.lead.email, {
         clientName: result.docCase.lead.firstName ?? undefined,
         mandateType: input.mandateType,
-        uploadUrl,
+        uploadUrl: this.uploadLink(firm, rawToken),
         expiresAt,
-      }).catch(() => {});
+        firm,
+      }), result.request.id);
     }
 
-    return { mandateRequestId: result.request.id, uploadToken: rawToken, expiresAt };
+    return { mandateRequestId: result.request.id, uploadToken: rawToken, expiresAt, emailSent };
   }
 
   // ─── 7b. generateUploadUrl ─────────────────────────────────────────────────
@@ -714,6 +734,8 @@ export class MandateService {
   // ─── 7f. regenerateLink ────────────────────────────────────────────────────
 
   async regenerateLink(ctx: TenantContext, mandateRequestId: string) {
+    const firm = await this.firms.get(ctx.tenantId);
+    assertNameApproved(firm);
     const rawToken = generateUploadToken();
     const uploadTokenHash = hashUploadToken(rawToken);
     const expiresAt = tokenExpiry();
@@ -786,32 +808,25 @@ export class MandateService {
     });
 
     // A14: email client with new link; include rejection reason if old was REJECTED
+    let emailSent: boolean | null = null;
     if (result.sentToEmail) {
-      const uploadUrl = `${process.env.MANDATE_UPLOAD_BASE_URL || 'http://localhost:5173/mandate/upload'}?token=${rawToken}`;
       const docCase = await this.prisma.docCase.findUnique({
         where: { id: result.caseId },
         select: { lead: { select: { firstName: true } } },
       });
-
-      if (result.wasRejected && result.rejectionReason) {
-        await emailService.sendMandateRejectedEmail(result.sentToEmail, {
-          clientName: docCase?.lead?.firstName ?? undefined,
-          mandateType: result.newRequest.mandateType,
-          reason: result.rejectionReason,
-          uploadUrl,
-          expiresAt,
-        }).catch(() => {});
-      } else {
-        await emailService.sendMandateUploadEmail(result.sentToEmail, {
-          clientName: docCase?.lead?.firstName ?? undefined,
-          mandateType: result.newRequest.mandateType,
-          uploadUrl,
-          expiresAt,
-        }).catch(() => {});
-      }
+      const letter = {
+        clientName: docCase?.lead?.firstName ?? undefined,
+        mandateType: result.newRequest.mandateType,
+        uploadUrl: this.uploadLink(firm, rawToken),
+        expiresAt,
+        firm,
+      };
+      emailSent = await this.wentOut(result.wasRejected && result.rejectionReason
+        ? emailService.sendMandateRejectedEmail(result.sentToEmail, { ...letter, reason: result.rejectionReason })
+        : emailService.sendMandateUploadEmail(result.sentToEmail, letter), result.newRequest.id);
     }
 
-    return { mandateRequestId: result.newRequest.id, uploadToken: rawToken, expiresAt };
+    return { mandateRequestId: result.newRequest.id, uploadToken: rawToken, expiresAt, emailSent };
   }
 
   // ─── 7g. getViewUrl ────────────────────────────────────────────────────────

@@ -18,7 +18,7 @@ describe('EmailService production config guard (Issue 4)', () => {
     const err = jest.spyOn(console, 'error').mockImplementation(() => {});
     const log = jest.spyOn(console, 'log').mockImplementation(() => {});
 
-    await emailService.sendPasswordResetEmail('user@acme.test', 'tok-123');
+    await expect(emailService.sendPasswordResetEmail('user@acme.test', 'tok-123')).rejects.toThrow(/not set up/);
 
     expect(err).toHaveBeenCalledWith(expect.stringContaining('[EMAIL_CONFIG_ERROR]'));
     // The raw reset URL/token must NOT leak via the dev log path in production.

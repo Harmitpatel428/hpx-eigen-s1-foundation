@@ -87,3 +87,21 @@ export async function openWorld() {
   };
 }
 export type World = Awaited<ReturnType<typeof openWorld>>;
+
+export type Letter = { from: string; to: string; subject: string; html: string; text: string; reply_to?: string };
+/** Mail that leaves the app lands here instead of at the mail service. `state` decides how the service behaves. */
+export function openMailbox() {
+  const box = { sent: [] as Letter[], state: 'ok' as 'ok' | 'refuses', link: (letter: Letter) => letter.text.match(/https?:\/\/\S+/)![0], close: () => {} };
+  const real = globalThis.fetch;
+  const key = process.env.RESEND_API_KEY;
+  process.env.RESEND_API_KEY = 're_test';
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (!String(url).startsWith('https://api.resend.com')) return real(url, init);
+    const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    if (box.state === 'refuses') return json(403, { statusCode: 403, name: 'validation_error', message: 'The domain is not verified.' });
+    box.sent.push(JSON.parse(String(init!.body)));
+    return json(200, { id: 'letter' });
+  }) as typeof fetch;
+  box.close = () => { globalThis.fetch = real; if (key === undefined) delete process.env.RESEND_API_KEY; else process.env.RESEND_API_KEY = key; };
+  return box;
+}

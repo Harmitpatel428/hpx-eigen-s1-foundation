@@ -2,6 +2,7 @@ import { PrismaClient, InvitationStatus, InvitationEmailStatus } from '@prisma/c
 import bcrypt from 'bcryptjs';
 import { AuditService } from './audit.service';
 import { EmailService, emailCanSend } from './email.service';
+import { assertNameApproved, FirmService } from './firm.service';
 import { TokenService } from './auth/TokenService';
 import { PermissionService } from './permission.service';
 import { logger } from '../utils/logger';
@@ -18,11 +19,13 @@ export class InvitationService {
   private readonly auditService: AuditService;
   private readonly emailService: EmailService;
   private readonly tokenService: TokenService;
+  private readonly firms: FirmService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.auditService = new AuditService(prisma);
     this.emailService = new EmailService();
     this.tokenService = new TokenService(prisma);
+    this.firms = new FirmService(prisma);
   }
 
   async createInvitation(
@@ -31,6 +34,7 @@ export class InvitationService {
     roleId: string,
     invitedBy: string
   ): Promise<{ invitationId: string; emailStatus: InvitationEmailStatus; devInviteUrl: string | null }> {
+    assertNameApproved(await this.firms.get(tenantId));
     const normalizedEmail = email.toLowerCase().trim();
 
     // Role must belong to same tenant
@@ -144,7 +148,7 @@ export class InvitationService {
     }
 
     try {
-      await this.emailService.sendInvitationEmail(email, acceptUrl, roleName, expiresAt);
+      await this.emailService.sendInvitationEmail(email, acceptUrl, roleName, expiresAt, await this.firms.get(tenantId));
       await this.prisma.userInvitation.update({
         where: { id: invitationId },
         data: { emailStatus: InvitationEmailStatus.SENT }

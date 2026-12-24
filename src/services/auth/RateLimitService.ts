@@ -31,39 +31,19 @@ export const tries = {
   },
 };
 
-// 10/hr per actor, 50/hr per tenant, 20/hr per IP â€” all three must pass
+/** One more try on this key, or 429 when that is one too many. */
+async function allow(key: string, limit: number, windowSeconds: number): Promise<void> {
+  if ((await tries.add(key, windowSeconds)).count > limit) throw new RateLimitExceededError();
+}
+
 export async function checkInviteCreation(actorUserId: string, tenantId: string, ip: string): Promise<void> {
-  const hour = Math.floor(Date.now() / 3600000);
-  const keys = [
-    { key: `invite:actor:${actorUserId}:${hour}`, limit: 10 },
-    { key: `invite:tenant:${tenantId}:${hour}`, limit: 50 },
-    { key: `invite:ip:${ip}:${hour}`, limit: 20 }
-  ];
-  for (const { key, limit } of keys) {
-    const count = await redisIncr(key);
-    if (count === null) throw new TemporaryServiceError();
-    if (count === 1) await redisExpire(key, 3600);
-    if (count > limit) throw new RateLimitExceededError();
-  }
+  await allow(`invite:actor:${actorUserId}`, 10, 3600);
+  await allow(`invite:tenant:${tenantId}`, 50, 3600);
+  await allow(`invite:ip:${ip}`, 20, 3600);
 }
 
-// 5/min per IP â€” fail-open (GET is read-only; don't block legitimate access on Redis outage)
-export async function checkInviteTokenLookup(ip: string): Promise<void> {
-  const key = `invite:lookup:${ip}:${Math.floor(Date.now() / 60000)}`;
-  const count = await redisIncr(key);
-  if (count === null) return; // fail-open
-  if (count === 1) await redisExpire(key, 60);
-  if (count > 5) throw new RateLimitExceededError();
-}
-
-// 10/min per IP â€” fail-closed (brute-force protection on acceptance)
-export async function checkAcceptAttempts(ip: string): Promise<void> {
-  const key = `invite:accept:${ip}:${Math.floor(Date.now() / 60000)}`;
-  const count = await redisIncr(key);
-  if (count === null) throw new TemporaryServiceError();
-  if (count === 1) await redisExpire(key, 60);
-  if (count > 10) throw new RateLimitExceededError();
-}
+export const checkInviteTokenLookup = (ip: string) => allow(`invite:lookup:${ip}`, 5, 60);
+export const checkAcceptAttempts = (ip: string) => allow(`invite:accept:${ip}`, 10, 60);
 
 export async function checkResendLimit(email: string): Promise<number> {
   const key = `resend:${email}:${Math.floor(Date.now() / 3600000)}`;

@@ -251,7 +251,7 @@ export function createUsersRouter(prisma: PrismaClient): Router {
 
       // Security comms are best-effort and fire AFTER the password commit (mirrors
       // /api/auth/reset-password); a mail/notification hiccup must not fail the reset.
-      await emailService.sendPasswordChangedEmail(email).catch(e =>
+      await firms.get(tenantId).then((firm) => emailService.sendPasswordChangedEmail(email, firm)).catch(e =>
         console.error('[ADMIN_PASSWORD_RESET] Security email failed:', e),
       );
       await notificationService.create({

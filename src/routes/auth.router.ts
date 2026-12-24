@@ -13,6 +13,7 @@ import { InvitationService } from '../services/invitation.service';
 import { NotificationService } from '../services/notification.service';
 import { AuditService } from '../services/audit.service';
 import OrgInitService from '../services/OrgInitService';
+import { FirmService } from '../services/firm.service';
 
 export function createAuthRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -25,6 +26,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   const notificationService = new NotificationService(prisma);
   const auditService = new AuditService(prisma);
   const orgInitService = new OrgInitService(prisma);
+  const firms = new FirmService(prisma);
 
   // ─── POST /api/auth/signup ────────────────────────────────────────
   router.post('/signup', async (req: Request, res: Response, next: NextFunction) => {
@@ -391,7 +393,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
         }
       });
 
-      await emailService.sendPasswordResetEmail(user.email, resetToken).catch(e =>
+      await firms.get(user.tenantId).then((firm) => emailService.sendPasswordResetEmail(user.email, resetToken, firm)).catch(e =>
         console.error('[FORGOT-PASSWORD] Email send failed:', e)
       );
       res.json({ message: 'If email exists, reset link sent' });
@@ -428,7 +430,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       });
 
       // Security email + notification (best-effort, after commit)
-      await emailService.sendPasswordChangedEmail(resetToken.user.email).catch(e =>
+      await firms.get(resetToken.user.tenantId).then((firm) => emailService.sendPasswordChangedEmail(resetToken.user.email, firm)).catch(e =>
         console.error('[RESET-PASSWORD] Security email failed:', e)
       );
       await notificationService.create({
@@ -499,7 +501,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       });
 
       // Security email + notification (best-effort)
-      await emailService.sendPasswordChangedEmail(user.email).catch(e =>
+      await firms.get(user.tenantId).then((firm) => emailService.sendPasswordChangedEmail(user.email, firm)).catch(e =>
         console.error('[CHANGE-PASSWORD] Security email failed:', e)
       );
       await notificationService.create({
