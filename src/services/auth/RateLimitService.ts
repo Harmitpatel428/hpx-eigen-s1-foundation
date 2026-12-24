@@ -1,5 +1,35 @@
-import { redisIncr, redisExpire } from '../../redis';
+import { redisCount, redisExpire, redisIncr, redisUncount } from '../../redis';
 import { RateLimitExceededError, TemporaryServiceError } from '../../types/exceptions';
+
+/**
+ * One counter for every public form. A window starts with the first try. Redis when there is one,
+ * otherwise this process's memory, so the limits never simply switch off.
+ *
+ * Count first, then do the work, and undo() when the try turns out to be right. Counting afterwards
+ * would let a burst of simultaneous guesses all pass the same check.
+ */
+const inMemory = new Map<string, { count: number; until: number }>();
+const MOST_KEYS = 50_000;
+
+export const tries = {
+  async add(key: string, windowSeconds: number): Promise<{ count: number; until: Date }> {
+    const shared = await redisCount(`tries:${key}`, windowSeconds);
+    if (shared) return { count: shared.count, until: new Date(Date.now() + shared.msLeft) };
+    const now = Date.now();
+    const known = inMemory.get(key);
+    const entry = known && known.until > now ? known : { count: 0, until: now + windowSeconds * 1000 };
+    entry.count++;
+    inMemory.delete(key); // back to the end of the line, so a flood pushes out idle keys and not this one
+    inMemory.set(key, entry);
+    if (inMemory.size > MOST_KEYS) inMemory.delete(inMemory.keys().next().value!);
+    return { count: entry.count, until: new Date(entry.until) };
+  },
+  async undo(key: string): Promise<void> {
+    await redisUncount(`tries:${key}`);
+    const entry = inMemory.get(key);
+    if (entry && entry.count > 0) entry.count--;
+  },
+};
 
 // 10/hr per actor, 50/hr per tenant, 20/hr per IP â€” all three must pass
 export async function checkInviteCreation(actorUserId: string, tenantId: string, ip: string): Promise<void> {

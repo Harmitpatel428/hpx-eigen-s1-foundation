@@ -160,6 +160,36 @@ export async function redisIncr(key: string): Promise<number | null> {
 }
 
 /**
+ * Adds one to a counter whose window starts with its first count. SET NX EX comes first in the same
+ * transaction, so a crash can never leave a counter without an expiry (a lock that never ends).
+ */
+export async function redisCount(key: string, windowSeconds: number): Promise<{ count: number; msLeft: number } | null> {
+  if (!checkCircuit()) return null;
+  try {
+    const client = getClient();
+    if (!client) return null;
+    const replies = await client.multi().set(key, 0, 'EX', windowSeconds, 'NX').incr(key).pttl(key).exec();
+    const [, [, count], [, msLeft]] = replies as [unknown, [Error | null, number], [Error | null, number]];
+    recordSuccess();
+    return { count, msLeft: Math.max(0, msLeft) };
+  } catch (err) {
+    recordFailure(err);
+    return null;
+  }
+}
+
+/** Takes one off a counter that still exists. Never below zero, and never creates one. */
+export async function redisUncount(key: string): Promise<void> {
+  if (!checkCircuit()) return;
+  try {
+    await getClient()?.eval("if tonumber(redis.call('get', KEYS[1]) or '0') > 0 then redis.call('decr', KEYS[1]) end", 1, key);
+    recordSuccess();
+  } catch (err) {
+    recordFailure(err);
+  }
+}
+
+/**
  * Key helpers — canonical Redis key schema.
  *
  * tenant:{tenantId}:perm_version                      → Integer counter
