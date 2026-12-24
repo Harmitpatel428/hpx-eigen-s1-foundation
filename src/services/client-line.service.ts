@@ -33,7 +33,8 @@ const MAX_MARKS = 150;
 const ALL_ROWS = 10_000;
 
 interface Next { subject: string; due: Date; dateOnly: boolean }
-interface Client { id: string; name: string; dept: LineDept; stage: string | null; caseId: string | null; late: number; next: Next | null; arrived: number }
+/** `value`: the open deal's expected value; 0 when none is entered, it is not an open deal, or the caller may not see sales figures. */
+interface Client { id: string; name: string; dept: LineDept; stage: string | null; caseId: string | null; late: number; next: Next | null; value: number; arrived: number }
 
 type Person = { id: string; company: string | null; firstName: string | null; lastName: string | null };
 const PERSON = { id: true, company: true, firstName: true, lastName: true } as const;
@@ -70,7 +71,7 @@ export async function clientLine(prisma: PrismaClient, user: AuthenticatedReques
   const [leads, docCases, processCases, salesLate, docLate, processLate] = await Promise.all([
     sees.Sales ? prisma.lead.findMany({
       where: { tenantId, deletedAt: null, ...(await leadOwnerFilter({ ...user, scope: leadScope.scope }, prisma)), AND: [dealWhere('open', now)] },
-      select: { ...PERSON, stage: true, createdAt: true, followUpDate: true, leadActivities: { ...firstPending, where: { ...firstPending.where, state: LeadActivityState.PENDING } } },
+      select: { ...PERSON, stage: true, createdAt: true, followUpDate: true, expectedValue: true, leadActivities: { ...firstPending, where: { ...firstPending.where, state: LeadActivityState.PENDING } } },
     }) : [],
     sees.Documentation ? prisma.docCase.findMany({
       where: { tenantId, deletedAt: null, status: { in: STAGES.Documentation as DocCaseStatus[] }, AND: [docCaseVisibilityWhere(docUser)] }, select: CASE_SELECT,
@@ -86,23 +87,24 @@ export async function clientLine(prisma: PrismaClient, user: AuthenticatedReques
     sees.Process ? new ProcessActivitiesService(prisma).listGlobal(ctx, processUser, 'OVERDUE', 1, ALL_ROWS) : null,
   ]);
 
+  const seesValue = !!decision('opportunity:view'); // what the pipeline figures themselves need
   const clients = new Map<string, Client>();
   const next = (dateOnly: boolean, a?: { subject: string; scheduledAt: Date | null }): Next | null => a?.scheduledAt ? { subject: a.subject, due: a.scheduledAt, dateOnly } : null;
 
   for (const l of leads) {
     const task = next(true, l.leadActivities[0]);
     const planned = l.followUpDate && (!task || l.followUpDate < task.due) ? { subject: 'Follow-up', due: l.followUpDate, dateOnly: true } : task;
-    clients.set(l.id, { id: l.id, name: nameOf(l), dept: 'Sales', stage: l.stage, caseId: null, late: 0, next: planned, arrived: l.createdAt.getTime() });
+    clients.set(l.id, { id: l.id, name: nameOf(l), dept: 'Sales', stage: l.stage, caseId: null, late: 0, next: planned, value: seesValue ? l.expectedValue.toNumber() : 0, arrived: l.createdAt.getTime() });
   }
   for (const c of docCases) {
     // Handed over but not accepted yet: still an open deal in Sales, for those who can see it there.
     if (c.status === DocCaseStatus.INCOMING && clients.has(c.lead.id)) continue;
-    clients.set(c.lead.id, { id: c.lead.id, name: nameOf(c.lead, c.caseNumber), dept: 'Documentation', stage: c.status, caseId: c.id, late: 0, next: next(true, c.docActivities[0]), arrived: (c.acceptedAt ?? c.createdAt).getTime() });
+    clients.set(c.lead.id, { id: c.lead.id, name: nameOf(c.lead, c.caseNumber), dept: 'Documentation', stage: c.status, caseId: c.id, late: 0, next: next(true, c.docActivities[0]), value: 0, arrived: (c.acceptedAt ?? c.createdAt).getTime() });
   }
   for (const c of processCases) {
     // Waiting for Process to accept: still with Documentation, for those who can see it there.
     if (c.status === DocCaseStatus.PENDING_PROCESS_REVIEW && clients.get(c.lead.id)?.dept === 'Documentation') continue;
-    clients.set(c.lead.id, { id: c.lead.id, name: nameOf(c.lead, c.caseNumber), dept: 'Process', stage: c.status, caseId: c.id, late: 0, next: next(false, c.processActivities[0]), arrived: (c.processAcceptedAt ?? c.transferredAt ?? c.createdAt).getTime() });
+    clients.set(c.lead.id, { id: c.lead.id, name: nameOf(c.lead, c.caseNumber), dept: 'Process', stage: c.status, caseId: c.id, late: 0, next: next(false, c.processActivities[0]), value: 0, arrived: (c.processAcceptedAt ?? c.transferredAt ?? c.createdAt).getTime() });
   }
 
   const caseItem = (dept: LineDept, a: { id: string; subject: string; scheduledAt: Date | null; case: { id: string; caseNumber: string | null; lead: Person } }) => ({
@@ -122,7 +124,7 @@ export async function clientLine(prisma: PrismaClient, user: AuthenticatedReques
 
   for (const o of overdue) {
     let c = clients.get(o.clientId);
-    if (!c) clients.set(o.clientId, c = { id: o.clientId, name: nameOf(o.person, o.caseNumber), dept: o.dept, stage: o.stage, caseId: o.caseId, late: 0, next: null, arrived: 0 });
+    if (!c) clients.set(o.clientId, c = { id: o.clientId, name: nameOf(o.person, o.caseNumber), dept: o.dept, stage: o.stage, caseId: o.caseId, late: 0, next: null, value: 0, arrived: 0 });
     if (o.daysLate > c.late) { c.late = o.daysLate; c.next = { subject: o.subject, due: o.due, dateOnly: o.dateOnly }; }
   }
 
@@ -131,12 +133,13 @@ export async function clientLine(prisma: PrismaClient, user: AuthenticatedReques
   const late = ordered.filter(c => c.late > 0);
 
   const marks = ordered.length <= MAX_MARKS ? new Set(ordered) : new Set([...late].sort((a, b) => b.late - a.late).slice(0, MAX_MARKS));
-  const groups = new Map<number, { dept: LineDept; stage: string | null; at: number; count: number; late: number; weight: number }>();
+  const groups = new Map<number, { dept: LineDept; stage: string | null; at: number; count: number; late: number; weight: number; value: number }>();
   for (const c of ordered) {
     if (marks.has(c)) continue;
     // `at`: how many marks stand before the group, which follows the marks of its own stage.
-    const g = groups.get(rank(c)) ?? { dept: c.dept, stage: c.stage, at: [...marks].filter(m => rank(m) <= rank(c)).length, count: 0, late: 0, weight: 0 };
+    const g = groups.get(rank(c)) ?? { dept: c.dept, stage: c.stage, at: [...marks].filter(m => rank(m) <= rank(c)).length, count: 0, late: 0, weight: 0, value: 0 };
     g.count++;
+    g.value += c.value;
     if (c.late) { g.late++; g.weight += Math.log(1 + c.late); }
     groups.set(rank(c), g);
   }
@@ -149,6 +152,8 @@ export async function clientLine(prisma: PrismaClient, user: AuthenticatedReques
     departments: DEPTS.filter(d => sees[d]),
     total: ordered.length,
     late: late.length,
+    /** How much of the pipeline value is with overdue clients. */
+    valueLate: late.reduce((sum, c) => sum + c.value, 0),
     clients: ordered.filter(c => marks.has(c)).map(open),
     groups: [...groups.values()],
     nextUp: nextUp ? open(nextUp) : null,

@@ -66,14 +66,14 @@ beforeAll(async () => {
     mkActor(T, ['process:view', 'process:case:view-all']), mkActor(T, ['process:view', 'process:assignable']),
   ]);
 
-  await mkLead(T, 'Qualified', { stage: LeadStage.QUALIFIED, ownerId: sales.id });
+  await mkLead(T, 'Qualified', { stage: LeadStage.QUALIFIED, ownerId: sales.id, expectedValue: 250_000.5 });
   await mkLead(T, 'New', { stage: LeadStage.NEW });
-  await mkLead(T, 'Late', { stage: LeadStage.FOLLOW_UP, followUpDate: day(10), ownerId: sales.id });
+  await mkLead(T, 'Late', { stage: LeadStage.FOLLOW_UP, followUpDate: day(10), ownerId: sales.id, expectedValue: 700_000 });
   await mkLead(T, 'Tomorrow', { stage: LeadStage.FOLLOW_UP, followUpDate: day(-1) });
-  await mkLead(T, 'Disqualified', { stage: LeadStage.DISQUALIFIED });
+  await mkLead(T, 'Disqualified', { stage: LeadStage.DISQUALIFIED, expectedValue: 9_000_000 });
   await mkLead(T, 'Deleted', { stage: LeadStage.FOLLOW_UP, followUpDate: day(50), deletedAt: new Date() });
 
-  const active = await mkCase(T, (await mkLead(T, 'Collecting', { stage: LeadStage.QUALIFIED, ownerId: docs.id })).id, 'ACTIVE');
+  const active = await mkCase(T, (await mkLead(T, 'Collecting', { stage: LeadStage.QUALIFIED, ownerId: docs.id, expectedValue: 5_000_000 })).id, 'ACTIVE');
   await prisma.docActivity.create({ data: { tenantId: T, caseId: active.id, type: 'FOLLOW_UP', state: 'PENDING', subject: 'Collect statement', scheduledAt: day(4) } });
   await mkCase(T, (await mkLead(T, 'Waiting for Process', { stage: LeadStage.QUALIFIED })).id, 'PENDING_PROCESS_REVIEW', { processHandoffState: 'PENDING_REVIEW', transferredAt: day(1) });
   const running = await mkCase(T, (await mkLead(T, 'Running', { stage: LeadStage.QUALIFIED })).id, 'TRANSFERRED_TO_PROCESS', { processHandoffState: 'ACCEPTED', transferredAt: day(2), processAssignedTo: procOwn.id });
@@ -117,6 +117,19 @@ describe('one mark per client, where the client is now', () => {
     expect(count('Sales')).toBe(m.activeDeals);
     expect(count('Documentation')).toBe(k.activeCases + k.readyCases + k.pendingProcessReview + k.returnedToDocumentation);
     expect(count('Process')).toBe(p.processing);
+  });
+
+  it('carries the open deals\' value, adding up to the pipeline value, and says how much is with late clients', async () => {
+    const d = await line(admin);
+    expect(d.clients.filter((c: any) => c.value).map((c: any) => [c.name, c.value]).sort()).toEqual([['Late', 700_000], ['Qualified', 250_000.5]]);
+    expect(d.clients.reduce((n: number, c: any) => n + c.value, 0)).toBe((await call('/dashboard/metrics', admin.token)).body.data.pipelineValue);
+    expect(d.valueLate).toBe(700_000);
+  });
+
+  it('sends no value to someone who may not see sales figures', async () => {
+    const d = await line(await mkActor(T, ['lead:view', 'doc:view', 'doc:case:view-all'], true));
+    expect(d.clients.some((c: any) => c.name === 'Late')).toBe(true);
+    expect([d.valueLate, ...d.clients.map((c: any) => c.value)].every(v => v === 0)).toBe(true);
   });
 
   it('says what comes next, or that nothing is planned', async () => {
@@ -187,12 +200,13 @@ describe('above 150 clients', () => {
   it('sends the overdue marks and counts the rest by stage, losing no client and no weight', async () => {
     const t = await mkTenant();
     const a = await mkActor(t, ALL, true);
-    await prisma.lead.createMany({ data: Array.from({ length: 200 }, (_, i) => ({ tenantId: t, firstName: 'N', lastName: String(i), stage: i < 170 ? LeadStage.FOLLOW_UP : LeadStage.NEW, followUpDate: i < 170 ? day(i + 1) : null })) });
+    await prisma.lead.createMany({ data: Array.from({ length: 200 }, (_, i) => ({ tenantId: t, firstName: 'N', lastName: String(i), stage: i < 170 ? LeadStage.FOLLOW_UP : LeadStage.NEW, followUpDate: i < 170 ? day(i + 1) : null, expectedValue: 1000 })) });
     const d = await line(a);
     expect([d.total, d.late, d.overdue.total, d.clients.length]).toEqual([200, 170, 170, 150]);
     expect(Math.min(...d.clients.map((c: any) => c.late))).toBe(21); // the 150 longest waits
     expect(d.groups.map((g: any) => [g.stage, g.at, g.count, g.late])).toEqual([['NEW', 0, 30, 0], ['FOLLOW_UP', 150, 20, 20]]);
     const weight = Array.from({ length: 20 }, (_, i) => Math.log(2 + i)).reduce((x, y) => x + y, 0);
     expect(d.groups[1].weight).toBeCloseTo(weight, 1);
+    expect([d.groups.map((g: any) => g.value), d.valueLate]).toEqual([[30_000, 20_000], 170_000]);
   });
 });
