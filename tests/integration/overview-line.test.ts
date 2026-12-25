@@ -209,4 +209,36 @@ describe('above 150 clients', () => {
     expect(d.groups[1].weight).toBeCloseTo(weight, 1);
     expect([d.groups.map((g: any) => g.value), d.valueLate]).toEqual([[30_000, 20_000], 170_000]);
   });
+
+  it('with nothing overdue names only the client planned first, in the department holding it', async () => {
+    const t = await mkTenant();
+    const a = await mkActor(t, ALL, true);
+    await prisma.lead.createMany({ data: Array.from({ length: 160 }, (_, i) => ({ tenantId: t, firstName: 'N', lastName: String(i), stage: LeadStage.NEW })) });
+    expect((await line(a)).nextUp).toBeNull(); // nobody has a next step
+    await mkLead(t, 'In nine days', { stage: LeadStage.FOLLOW_UP, followUpDate: day(-9) });
+    const called = await mkLead(t, 'In four days', { stage: LeadStage.FOLLOW_UP, followUpDate: day(-8) });
+    await prisma.leadActivity.create({ data: { tenantId: t, leadId: called.id, type: 'MEETING_SCHEDULED', state: 'PENDING', subject: 'Meet', scheduledAt: day(-4) } });
+    // Handed over, not accepted: the client is still with Sales, so what Documentation plans for it does not lead the page.
+    const incoming = await mkCase(t, (await mkLead(t, 'Still in Sales', { stage: LeadStage.QUALIFIED })).id, 'INCOMING', { handoffState: HandoffState.HANDED_OFF, acceptedAt: null });
+    await prisma.docActivity.create({ data: { tenantId: t, caseId: incoming.id, type: 'FOLLOW_UP', state: 'PENDING', subject: 'Too early', scheduledAt: day(-1) } });
+    const sales = await line(a);
+    expect([sales.total, sales.clients, sales.groups.reduce((n: number, g: any) => n + g.count, 0)]).toEqual([163, [], 163]);
+    expect([sales.nextUp.name, sales.nextUp.dept, sales.nextUp.next.subject]).toEqual(['In four days', 'Sales', 'Meet']);
+    const active = await mkCase(t, (await mkLead(t, 'In two days', { stage: LeadStage.QUALIFIED })).id, 'ACTIVE');
+    await prisma.docActivity.create({ data: { tenantId: t, caseId: active.id, type: 'FOLLOW_UP', state: 'PENDING', subject: 'Collect statement', scheduledAt: day(-2) } });
+    const docs = (await line(a)).nextUp;
+    expect([docs.name, docs.dept, docs.caseId, docs.next.subject]).toEqual(['In two days', 'Documentation', active.id, 'Collect statement']);
+  });
+
+  it('says what every mark waits for, also behind a client with hundreds of older tasks', async () => {
+    const t = await mkTenant();
+    const a = await mkActor(t, ALL, true);
+    const busy = await mkLead(t, 'Busy', { stage: LeadStage.NEW });
+    await prisma.leadActivity.createMany({ data: Array.from({ length: 320 }, () => ({ tenantId: t, leadId: busy.id, type: 'MEETING_SCHEDULED' as const, state: 'PENDING' as const, subject: 'Old', scheduledAt: day(40) })) });
+    await prisma.lead.createMany({ data: Array.from({ length: 160 }, (_, i) => ({ tenantId: t, firstName: 'N', lastName: String(i), stage: LeadStage.FOLLOW_UP, followUpDate: day(1 + (i % 9)) })) });
+    const d = await line(a);
+    expect([d.clients.length, d.overdue.total, d.overdue.items.length]).toEqual([150, 480, 150]);
+    expect(d.clients.every((c: any) => c.next && c.late > 0)).toBe(true);
+    expect(d.clients.find((c: any) => c.name === 'Busy').next.subject).toBe('Old');
+  });
 });

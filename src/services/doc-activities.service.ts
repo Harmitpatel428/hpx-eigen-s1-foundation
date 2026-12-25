@@ -1,6 +1,7 @@
 import { PrismaClient, DocActivityState, DocActivityType, Prisma } from '@prisma/client';
 import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
+import { withClient } from '../utils/overdue.helper';
 
 export type DocActivityFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
 
@@ -21,7 +22,36 @@ export class DocActivitiesService {
     filter: DocActivityFilter = 'ALL',
     page = 1,
     pageSize = 50,
+    leadIds?: string[], // of these clients only
   ) {
+    const where = this.listWhere(ctx, restrictToUserId, filter);
+    if (leadIds) where.AND = { case: { leadId: { in: leadIds } } };
+    const skip = (page - 1) * pageSize;
+    const [rows, total] = await Promise.all([
+      this.prisma.docActivity.findMany({
+        where,
+        orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }], // equal dates keep their order from page to page
+        skip,
+        take: pageSize,
+        include: { case: { select: { id: true, caseNumber: true, leadId: true, lead: { select: { id: true, company: true, firstName: true, lastName: true } } } } },
+      }),
+      this.prisma.docActivity.count({ where }),
+    ]);
+
+    // Resolve actor names for the "by {actor}" row meta (DocActivity has no actor relation;
+    // same manual-map pattern leads use for owner). One query, in-tenant.
+    const actorIds = [...new Set(rows.map(r => r.actorUserId).filter(Boolean))] as string[];
+    const actors = actorIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: actorIds }, tenantId: ctx.tenantId }, select: { id: true, firstName: true, lastName: true } })
+      : [];
+    const actorMap = new Map(actors.map(a => [a.id, a]));
+    const data = rows.map(r => ({ ...r, actor: r.actorUserId ? actorMap.get(r.actorUserId) ?? null : null }));
+
+    return { data, total, page, pageSize };
+  }
+
+  /** What a list shows. */
+  private listWhere(ctx: DocActivityCtx, restrictToUserId: string | undefined, filter: DocActivityFilter) {
     const where: Prisma.DocActivityWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
@@ -47,28 +77,13 @@ export class DocActivitiesService {
       where.state = DocActivityState.PENDING;
     }
 
-    const skip = (page - 1) * pageSize;
-    const [rows, total] = await Promise.all([
-      this.prisma.docActivity.findMany({
-        where,
-        orderBy: { scheduledAt: 'asc' },
-        skip,
-        take: pageSize,
-        include: { case: { select: { id: true, caseNumber: true, leadId: true, lead: { select: { id: true, company: true, firstName: true, lastName: true } } } } },
-      }),
-      this.prisma.docActivity.count({ where }),
-    ]);
+    return where;
+  }
 
-    // Resolve actor names for the "by {actor}" row meta (DocActivity has no actor relation;
-    // same manual-map pattern leads use for owner). One query, in-tenant.
-    const actorIds = [...new Set(rows.map(r => r.actorUserId).filter(Boolean))] as string[];
-    const actors = actorIds.length
-      ? await this.prisma.user.findMany({ where: { id: { in: actorIds }, tenantId: ctx.tenantId }, select: { id: true, firstName: true, lastName: true } })
-      : [];
-    const actorMap = new Map(actors.map(a => [a.id, a]));
-    const data = rows.map(r => ({ ...r, actor: r.actorUserId ? actorMap.get(r.actorUserId) ?? null : null }));
-
-    return { data, total, page, pageSize };
+  /** Every case in the OVERDUE list with its client and the date of its oldest row there: the list without its rows. */
+  async overdueSince(ctx: DocActivityCtx, restrictToUserId: string | undefined): Promise<{ caseId: string; leadId: string; since: Date }[]> {
+    const rows = await this.prisma.docActivity.groupBy({ by: ['caseId'], where: this.listWhere(ctx, restrictToUserId, 'OVERDUE'), _min: { scheduledAt: true } });
+    return withClient(this.prisma, ctx.tenantId, rows);
   }
 
   async create(

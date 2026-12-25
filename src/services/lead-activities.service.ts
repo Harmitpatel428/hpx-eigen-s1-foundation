@@ -82,6 +82,7 @@ export class LeadActivitiesService {
     search?: string,
     ownerId?: string,
     roleId?: string,
+    leadIds?: string[], // of these leads only
   ) {
     const now = new Date();
 
@@ -113,6 +114,7 @@ export class LeadActivitiesService {
       // Through AND, never `leadFilter.OR =`: that replaced the OWN scope's own OR (ownerId | managerId).
       assigneeConjuncts.push({ OR: textConditions });
     }
+    if (leadIds) assigneeConjuncts.push({ id: { in: leadIds } });
     if (assigneeConjuncts.length > 0) leadFilter.AND = assigneeConjuncts;
 
     const skip = (page - 1) * pageSize;
@@ -169,15 +171,7 @@ export class LeadActivitiesService {
   private async listBucket(
     ctx: TenantContext, bucket: FollowUpBucket, skip: number, take: number, leadFilter: Prisma.LeadWhereInput, now: Date,
   ) {
-    const range = bucketRange(bucket, now);
-    const datedFollowUpLead: Prisma.LeadWhereInput = { followUpDate: { not: null }, stage: { in: FOLLOW_UP_STAGE_LIST } };
-    const leadWhere: Prisma.LeadWhereInput = {
-      AND: [leadFilter, { tenantId: ctx.tenantId, followUpDate: range, stage: { in: FOLLOW_UP_STAGE_LIST } }],
-    };
-    const taskWhere: Prisma.LeadActivityWhereInput = {
-      tenantId: ctx.tenantId, deletedAt: null, lead: leadFilter, state: 'PENDING', scheduledAt: range,
-      NOT: { type: { in: FOLLOW_UP_ACTIVITY_TYPES }, lead: datedFollowUpLead },
-    };
+    const { leadWhere, taskWhere } = this.bucketWhere(ctx, bucket, leadFilter, now);
     const want = skip + take;
     const [leads, leadTotal, tasks, taskTotal] = await Promise.all([
       this.prisma.lead.findMany({
@@ -213,6 +207,31 @@ export class LeadActivitiesService {
       merged.push(takeA ? a[i++]!.row : b[j++]!.row);
     }
     return { rows: merged.slice(skip, want), total: leadTotal + taskTotal };
+  }
+
+  /** The two streams of a bucket. */
+  private bucketWhere(ctx: TenantContext, bucket: FollowUpBucket, leadFilter: Prisma.LeadWhereInput, now: Date) {
+    const range = bucketRange(bucket, now);
+    const datedFollowUpLead: Prisma.LeadWhereInput = { followUpDate: { not: null }, stage: { in: FOLLOW_UP_STAGE_LIST } };
+    const leadWhere: Prisma.LeadWhereInput = {
+      AND: [leadFilter, { tenantId: ctx.tenantId, followUpDate: range, stage: { in: FOLLOW_UP_STAGE_LIST } }],
+    };
+    const taskWhere: Prisma.LeadActivityWhereInput = {
+      tenantId: ctx.tenantId, deletedAt: null, lead: leadFilter, state: 'PENDING', scheduledAt: range,
+      NOT: { type: { in: FOLLOW_UP_ACTIVITY_TYPES }, lead: datedFollowUpLead },
+    };
+    return { leadWhere, taskWhere };
+  }
+
+  /** Every lead in the OVERDUE list with the date of its oldest row there: the list without its rows. */
+  async overdueSince(ctx: TenantContext, scopeCtx: ActivityScopeContext): Promise<{ leadId: string; since: Date }[]> {
+    const owner = await buildOwnerFilter(scopeCtx.scope, ctx.userId, scopeCtx.teamId, scopeCtx.departmentId, this.prisma, true);
+    const { leadWhere, taskWhere } = this.bucketWhere(ctx, 'OVERDUE', { deletedAt: null, ...owner }, new Date());
+    const [leads, tasks] = await Promise.all([
+      this.prisma.lead.findMany({ where: leadWhere, select: { id: true, followUpDate: true } }),
+      this.prisma.leadActivity.groupBy({ by: ['leadId'], where: taskWhere, _min: { scheduledAt: true } }),
+    ]);
+    return [...leads.map(l => ({ leadId: l.id, since: l.followUpDate! })), ...tasks.map(t => ({ leadId: t.leadId, since: t._min.scheduledAt! }))];
   }
 
   async createActivity(ctx: TenantContext, input: {

@@ -5,13 +5,14 @@
  * Two moves leave no date: an import that overwrites a stage, and a case turning Ready (or back to Active).
  * Such a step is sent as `undated`: the client stood there by that time, and nobody recorded since when.
  */
-import { DocCaseStatus, DocEventType, LeadActivityType, LeadStage, Prisma, PrismaClient, ProcessHandoffState } from '@prisma/client';
+import { DocCaseStatus, LeadStage, Prisma, PrismaClient, ProcessHandoffState } from '@prisma/client';
 import type { AuthenticatedRequest } from '../middleware/auth.middleware';
 import { DEAL_WINDOW_DAYS, dealWhere, wonAt } from '../utils/deal.helper';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { leadOwnerFilter } from '../utils/lead-scope.helper';
 import { handedToProcessWhere, processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
-import { clientLine, lineAccess, nameOf, PERSON, type Person } from './client-line.service';
+import { caseFacts, EVENTS, leadFacts, LIFECYCLE, type Case, type CaseEvent, type Lead, type Move } from './client-facts';
+import { atProcess, lineAccess, nameOf, overdueClients, PERSON, placeClients } from './client-line.service';
 
 const DAY = 86_400_000;
 /** More journeys than this: only the clients marked on the line above keep their name, the rest are drawn without one. */
@@ -30,21 +31,6 @@ export interface Journey {
   path: Step[];
 }
 
-const EVENTS = {
-  HANDOFF_CREATED: 'INCOMING', HANDOFF_RESENT: 'INCOMING', HANDOFF_ACCEPTED: 'ACTIVE', CASE_RETURNED: 'RETURNED', MANAGER_OVERRIDE: 'DOCUMENTATION_READY',
-  PROCESS_REVIEW_REQUESTED: 'PENDING_PROCESS_REVIEW', PROCESS_HANDOFF_ACCEPTED: 'TRANSFERRED_TO_PROCESS', PROCESS_HANDOFF_RETURNED: 'RETURNED_TO_DOCUMENTATION',
-  PROCESS_CASE_COMPLETED: 'COMPLETED',
-} as const satisfies Partial<Record<DocEventType, string>>;
-export const LIFECYCLE = Object.keys(EVENTS) as (keyof typeof EVENTS)[];
-
-export const CASE = {
-  id: true, leadId: true, caseNumber: true, status: true, handoffState: true, processHandoffState: true, createdAt: true, handoffAt: true, acceptedAt: true, returnedAt: true,
-  transferredAt: true, processAcceptedAt: true, processReturnedAt: true, processCompletedAt: true, closedAt: true, reopenedAt: true,
-} as const satisfies Prisma.DocCaseSelect;
-type Case = Prisma.DocCaseGetPayload<{ select: typeof CASE }>;
-type Lead = Person & { stage: LeadStage; createdAt: Date; expectedValue: Prisma.Decimal };
-const LEAD = { ...PERSON, stage: true, createdAt: true, expectedValue: true } as const;
-
 const IN_DOCUMENTATION = new Set(['INCOMING', 'ACTIVE', 'DOCUMENTATION_READY']);
 /** The handover between the two: both departments list these cases. */
 const AT_THE_CROSSING = new Set(['PENDING_PROCESS_REVIEW', 'RETURNED_TO_DOCUMENTATION']);
@@ -53,15 +39,13 @@ const IN_PROCESS = new Set(['TRANSFERRED_TO_PROCESS', 'COMPLETED']);
 /** Nobody waits here: the journey is over, or out of the caller's sight. */
 const ENDS = ['WON', 'WITH_PROCESS', 'LEFT', 'COMPLETED', 'CLOSED', 'DISQUALIFIED'];
 
-type Move = { at: Date; to: string; from?: string };
-
 /** Where the case stands now, in station terms. RETURNED: back in Sales. */
 export const standing = (c: Case) =>
   c.closedAt || c.status === DocCaseStatus.CLOSED || c.status === DocCaseStatus.CANCELLED || c.status === DocCaseStatus.CLOSED_NO_DOCS ? 'CLOSED'
     : c.status === DocCaseStatus.TRANSFERRED_TO_PROCESS && c.processHandoffState === ProcessHandoffState.COMPLETED ? 'COMPLETED' : c.status;
 
 /** The case's moves: its events, plus the date columns of cases older than the events. */
-export function caseMoves(c: Case, events: { eventType: DocEventType; createdAt: Date }[]): Move[] {
+export function caseMoves(c: Case, events: CaseEvent[]): Move[] {
   const has = new Set(events.map(e => e.eventType));
   const column: [keyof typeof EVENTS, Date | null][] = [
     ['HANDOFF_CREATED', c.handoffAt], ['HANDOFF_ACCEPTED', c.acceptedAt], ['CASE_RETURNED', c.status === DocCaseStatus.RETURNED ? c.returnedAt : null],
@@ -80,7 +64,7 @@ export function caseMoves(c: Case, events: { eventType: DocEventType; createdAt:
 
 interface Seen { lead: Lead; case?: Case; sales: boolean; docs: boolean; process: boolean }
 
-function pathOf(s: Seen, stageMoves: Move[], events: { eventType: DocEventType; createdAt: Date }[], sees: Record<string, boolean>, now: Date): Step[] {
+function pathOf(s: Seen, stageMoves: Move[], events: CaseEvent[], sees: Record<string, boolean>, now: Date): Step[] {
   const ago = (d: Date) => Math.max(0, Math.round(((now.getTime() - d.getTime()) / DAY) * 10) / 10);
   const stands: { at: Date; to: string; undated?: true }[] = [];
   let stage: string = stageMoves[0]?.from ?? s.lead.stage, at = 'SALES', accepted = false;
@@ -119,54 +103,68 @@ function pathOf(s: Seen, stageMoves: Move[], events: { eventType: DocEventType; 
   return path;
 }
 
+/** In progress, or opened, finished or sent back to Sales inside the window. */
+const isCurrent = (c: Case, since: Date) => IN_DOCUMENTATION.has(c.status) || AT_THE_CROSSING.has(c.status)
+  || (c.status === DocCaseStatus.TRANSFERRED_TO_PROCESS && c.processHandoffState !== ProcessHandoffState.COMPLETED)
+  || [c.createdAt, c.acceptedAt, c.processCompletedAt, c.closedAt, c.returnedAt].some(d => d && d >= since);
+
 export async function clientJourneys(prisma: PrismaClient, user: AuthenticatedRequest['user'], now = new Date()) {
   const { sees, docUser, processUser, leadScope, seesValue } = lineAccess(user);
   const { tenantId } = user;
   const since = new Date(now.getTime() - DEAL_WINDOW_DAYS * DAY);
 
-  /** In progress, or opened, finished or sent back to Sales inside the window. */
-  const current: Prisma.DocCaseWhereInput = {
-    deletedAt: null,
-    OR: [
-      { status: { in: [...IN_DOCUMENTATION, ...AT_THE_CROSSING] as DocCaseStatus[] } },
-      { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } },
-      { createdAt: { gte: since } }, { acceptedAt: { gte: since } }, { processCompletedAt: { gte: since } }, { closedAt: { gte: since } }, { returnedAt: { gte: since } },
-    ],
-  };
-  const lost = dealWhere('lost', now);
-  const leadWhere: Prisma.LeadWhereInput = {
-    tenantId, deletedAt: null,
-    AND: [await leadOwnerFilter({ ...user, scope: leadScope.scope }, prisma), { OR: [dealWhere('open', now), lost, { docCases: { some: current } }] }],
-  };
-  const [leads, lostIds, docCases, processCases, stageMoves, events] = await Promise.all([
-    sees.Sales ? prisma.lead.findMany({ where: leadWhere, select: { ...LEAD, docCases: { where: { deletedAt: null }, select: CASE } } }) : [],
-    sees.Sales ? prisma.lead.findMany({ where: { AND: [leadWhere, lost] }, select: { id: true } }) : [],
-    sees.Documentation ? prisma.docCase.findMany({ where: { tenantId, AND: [current, docCaseVisibilityWhere(docUser)] }, select: { ...CASE, lead: { select: LEAD } } }) : [],
-    sees.Process ? prisma.docCase.findMany({ where: { tenantId, AND: [current, processCaseVisibilityWhere(processUser), handedToProcessWhere] }, select: { ...CASE, lead: { select: LEAD } } }) : [],
-    sees.Sales ? prisma.leadActivity.findMany({
-      where: { tenantId, type: LeadActivityType.STAGE_CHANGE, deletedAt: null, lead: leadWhere }, orderBy: { createdAt: 'asc' }, select: { leadId: true, createdAt: true, metadata: true },
-    }) : [],
-    // ponytail: the organisation's current cases, matched to the visible ones below; filter by case id if one passes tens of thousands.
-    prisma.docCaseEvent.findMany({ where: { tenantId, eventType: { in: LIFECYCLE }, case: { is: current } }, orderBy: { createdAt: 'asc' }, select: { caseId: true, eventType: true, createdAt: true } }),
+  // Who may be seen is decided by the departments' own rules; null: everyone in the firm.
+  const owner = sees.Sales ? await leadOwnerFilter({ ...user, scope: leadScope.scope }, prisma) : {};
+  const scope: Prisma.LeadWhereInput = { tenantId, deletedAt: null, ...owner };
+  const ids = async (rows: Promise<{ id: string }[]>) => (await rows).map(r => r.id);
+  const leadsOf = (where: Prisma.LeadWhereInput) => ids(prisma.lead.findMany({ where, select: { id: true } }));
+  const casesOf = (rule: Prisma.DocCaseWhereInput[]) => ids(prisma.docCase.findMany({ where: { tenantId, deletedAt: null, AND: rule }, select: { id: true } }));
+  const everyLead = sees.Sales && Object.keys(owner).length === 0;
+  const visible = Promise.all([
+    !sees.Sales ? [] : everyLead ? null : leadsOf(scope),
+    !sees.Documentation ? [] : docUser ? casesOf([docCaseVisibilityWhere(docUser)]) : null,
+    sees.Process ? casesOf([processCaseVisibilityWhere(processUser), handedToProcessWhere]) : [],
   ]);
+  const wholeFirm = everyLead || (sees.Documentation && !docUser) || (sees.Process && !processUser);
+  const [[, myDocs, myProcess], openIds, lostIds, overdue, leads, cases] = await Promise.all([
+    visible,
+    sees.Sales ? leadsOf({ ...scope, AND: [dealWhere('open', now)] }) : [],
+    sees.Sales ? leadsOf({ ...scope, AND: [dealWhere('lost', now)] }) : [],
+    overdueClients(prisma, user),
+    !sees.Sales ? [] : everyLead ? leadFacts(prisma, tenantId, null) : visible.then(([mine]) => leadFacts(prisma, tenantId, mine)),
+    wholeFirm ? caseFacts(prisma, tenantId, null) : visible.then(([l, d, p]) => caseFacts(prisma, tenantId, { cases: [...d!, ...p], leads: l! })),
+  ]);
+  const isOpen = new Set(openIds), isLost = new Set(lostIds), inDocs = myDocs && new Set(myDocs), inProcess = new Set(myProcess);
+  const current = cases.filter(c => isCurrent(c.case, since)), caseOf = new Map(cases.map(c => [c.case.leadId, c.case])), hasCurrent = new Set(current.map(c => c.case.leadId));
+  const docCases = current.filter(c => !inDocs || inDocs.has(c.case.id)), processCases = current.filter(c => inProcess.has(c.case.id));
 
   const seen = new Map<string, Seen>();
-  for (const { docCases: [own], ...lead } of leads) seen.set(lead.id, { lead, case: own, sales: true, docs: false, process: false });
-  const add = (c: Case & { lead: Lead }, dept: 'docs' | 'process') => {
-    const s = seen.get(c.leadId) ?? { lead: c.lead, sales: false, docs: false, process: false };
-    seen.set(c.leadId, { ...s, case: c, [dept]: true });
+  for (const { lead } of leads) if (isOpen.has(lead.id) || isLost.has(lead.id) || hasCurrent.has(lead.id)) seen.set(lead.id, { lead, case: caseOf.get(lead.id), sales: true, docs: false, process: false });
+  const add = (c: { case: Case; lead: Lead }, dept: 'docs' | 'process') => {
+    const s = seen.get(c.lead.id) ?? { lead: c.lead, sales: false, docs: false, process: false };
+    seen.set(c.lead.id, { ...s, case: c.case, [dept]: true });
   };
   docCases.forEach(c => add(c, 'docs'));
   processCases.forEach(c => add(c, 'process'));
 
-  const by = <T>(rows: T[], key: (r: T) => string) => { const m = new Map<string, T[]>(); rows.forEach(r => { const k = key(r), l = m.get(k); if (l) l.push(r); else m.set(k, [r]); }); return m; };
-  const movesOf = by(stageMoves, m => m.leadId), eventsOf = by(events, e => e.caseId), isLost = new Set(lostIds.map(l => l.id));
-  const named = seen.size > MAX_NAMED ? new Set((await clientLine(prisma, user, now)).clients.map(c => c.id)) : null;
+  const movesOf = new Map(leads.map(l => [l.lead.id, l.moves])), eventsOf = new Map(current.map(c => [c.case.id, c.events]));
+  // Too many to name: only the clients marked on the line above keep theirs.
+  let named: Set<string> | null = null;
+  if (seen.size > MAX_NAMED) {
+    const { marks } = await placeClients({
+      leads: leads.map(l => l.lead).filter(l => isOpen.has(l.id)), overdue,
+      docCases: docCases.map(c => c.case).filter(c => IN_DOCUMENTATION.has(c.status) || AT_THE_CROSSING.has(c.status)),
+      processCases: processCases.map(c => c.case).filter(atProcess),
+    }, () => new Map(leads.map(l => [l.lead.id, l.lead.stage])), now);
+    named = new Set([...marks].map(c => c.id));
+  }
+  // `deletedAt: {}`: also the name of a client whose lead was deleted while the case goes on.
+  const people = await prisma.lead.findMany({ where: { tenantId, id: { in: [...(named ?? seen.keys())] }, deletedAt: {} }, select: PERSON });
+  const personOf = new Map(people.map(p => [p.id, p]));
 
   const journeys: Journey[] = [];
   for (const [id, s] of seen) {
-    const moves = (movesOf.get(id) ?? []).map(m => { const { from, to } = m.metadata as { from?: string; to?: string }; return { at: m.createdAt, from, to: to ?? s.lead.stage }; });
-    const full = pathOf(s, moves, s.case ? eventsOf.get(s.case.id) ?? [] : [], sees, now);
+    const full = pathOf(s, movesOf.get(id) ?? [], s.case ? eventsOf.get(s.case.id) ?? [] : [], sees, now);
     if (full.length === 0) continue;
     const ago = (d: Date) => Math.round(((now.getTime() - d.getTime()) / DAY) * 10) / 10;
     const winDay = s.sales && s.case ? wonAt(s.case) : null, won = winDay && winDay >= since ? ago(winDay) : undefined;
@@ -176,9 +174,9 @@ export async function clientJourneys(prisma: PrismaClient, user: AuthenticatedRe
     if (path.length === 1 && path[0][0] > DEAL_WINDOW_DAYS && ENDS.includes(path[0][1])) continue; // over before the window began
     const last = path.at(-1)![1], open = s.sales && (last in LeadStage) && last !== LeadStage.DISQUALIFIED && last !== LeadStage.CONVERTED;
     journeys.push({
-      ...((!named || named.has(id)) && { id, name: nameOf(s.lead, s.case?.caseNumber), ...((s.docs || s.process) && { caseId: s.case!.id }) }),
+      ...((!named || named.has(id)) && { id, name: nameOf(personOf.get(id)!, s.case?.caseNumber), ...((s.docs || s.process) && { caseId: s.case!.id }) }),
       ...(s.docs && s.case!.caseNumber && { caseNumber: s.case!.caseNumber }),
-      ...(open && seesValue && !s.lead.expectedValue.isZero() && { value: s.lead.expectedValue.toNumber() }),
+      ...(open && seesValue && s.lead.value !== 0 && { value: s.lead.value }),
       ...(s.sales && { created: ago(s.lead.createdAt) }),
       ...(won !== undefined && { won }), ...(isLost.has(id) && { lost: 1 as const }),
       path,

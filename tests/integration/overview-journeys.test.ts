@@ -16,7 +16,7 @@ const uid = () => crypto.randomUUID();
 const ago = (n: number) => new Date(Date.now() - n * 86_400_000);
 type Actor = { id: string; token: string };
 
-let server: http.Server; let base: string; let T: string; let other: string;
+let server: http.Server; let base: string; let T: string; let other: string; let forged: string;
 let admin: Actor; let sales: Actor; let docs: Actor; let proc: Actor; let nobody: Actor;
 
 const call = async (path: string, a: Actor) => {
@@ -58,7 +58,7 @@ beforeAll(async () => {
   server = http.createServer(app);
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  [T, other] = await Promise.all([mkTenant(), mkTenant()]);
+  [T, other, forged] = await Promise.all([mkTenant(), mkTenant(), mkTenant()]);
   const ALL = ['lead:view', 'opportunity:view', 'doc:view', 'doc:case:view-all', 'process:view', 'process:case:view-all'];
   [admin, sales, docs, proc, nobody] = await Promise.all([
     mkActor(T, ALL, true), mkActor(T, ['lead:view']), mkActor(T, ['doc:view', 'doc:case:view-all']), mkActor(T, ['process:view', 'process:case:view-all']), mkActor(T, []),
@@ -88,7 +88,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>(r => server.close(() => r()));
-  for (const tenantId of [T, other]) {
+  for (const tenantId of [T, other, forged]) {
     await prisma.docCase.deleteMany({ where: { tenantId } });
     await prisma.lead.deleteMany({ where: { tenantId } });
     await prisma.session.deleteMany({ where: { tenantId } });
@@ -144,6 +144,19 @@ describe('where each client stood, and since when', () => {
     const won = js.filter(j => j.won !== undefined);
     expect([won.length, js.filter(j => j.lost).length]).toEqual([m.wonCount, m.lostCount]);
     expect(won.reduce((n, j) => n + j.created - j.won, 0) / won.length).toBeCloseTo(m.avgVelocityDays, 0);
+  });
+
+  it('a made-up stage move can neither change another client nor break the page', async () => {
+    const boss = await mkActor(forged, ['lead:view', 'lead:edit'], true);
+    const mine = await mkLead('Mine', 30, LeadStage.NEW, [], {}, forged), theirs = await mkLead('Other', 50, LeadStage.QUALIFIED, [], {}, forged);
+    const row = (id: string) => `NEW\x1e${id}\x1fDISQUALIFIED\x1f0\x1f999\x1f`; // each forges the other, whichever is read last
+    for (const [leadId, to] of [[mine, row(theirs)], [theirs, row(mine)], [mine, 'NEW\x1d\x1c\x1d'], [mine, 'NEW\x1e\x1e\x1f'], [mine, '']]) {
+      const made = await fetch(`${base}/api/v1/lead-activities`, { method: 'POST', headers: { Authorization: `Bearer ${boss.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ leadId, type: 'STAGE_CHANGE', subject: 'Forged', metadata: { from: to, to } }) });
+      expect(made.status).toBe(201);
+    }
+    const js = await journeys(boss);
+    expect(js.map(j => j.name).sort()).toEqual(['Mine', 'Other']);
+    expect(js.map(j => [j.name, j.created, j.path.at(-1)[1], j.lost]).sort()).toEqual([['Mine', 30, 'NEW', undefined], ['Other', 50, 'QUALIFIED', undefined]]);
   });
 });
 

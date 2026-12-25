@@ -126,11 +126,18 @@ function dayStart(day: string): Date {
   return new Date(utcMidnight.getTime() - offsetMs);
 }
 
-/** Today's bounds on the business-timezone calendar. */
+const QUARTER = 900_000;
+let lastBounds: { quarter: number; todayStart: Date; tomorrowStart: Date } | undefined;
+
+/** Today's bounds on the business-timezone calendar. Lists ask this for every row: it is worked out once a quarter of an hour, and no day starts inside one. */
 export function dayBounds(now = new Date()) {
-  const today = businessDay(now);
-  const tomorrow = new Date(Date.parse(`${today}T00:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10);
-  return { todayStart: dayStart(today), tomorrowStart: dayStart(tomorrow) };
+  const quarter = Math.floor(now.getTime() / QUARTER);
+  if (lastBounds?.quarter !== quarter) {
+    const today = businessDay(now);
+    const tomorrow = new Date(Date.parse(`${today}T00:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10);
+    lastBounds = { quarter, todayStart: dayStart(today), tomorrowStart: dayStart(tomorrow) };
+  }
+  return { todayStart: lastBounds!.todayStart, tomorrowStart: lastBounds!.tomorrowStart };
 }
 
 /** Prisma date filter for a bucket — the same bounds bucketOf uses. */

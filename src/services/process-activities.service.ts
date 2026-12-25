@@ -2,6 +2,7 @@ import { PrismaClient, ProcessActivityType, ProcessActivityState, Prisma } from 
 import { ValidationError, ResourceNotFoundError } from '../types/exceptions';
 import { processCaseVisibilityWhere, handedToProcessWhere } from '../utils/process-case-visibility.helper';
 import { bucketRange } from '../utils/follow-up.helper';
+import { withClient } from '../utils/overdue.helper';
 import type { TenantContext } from './documentation.service';
 
 export type ProcessActivityFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
@@ -71,7 +72,27 @@ export class ProcessActivitiesService {
     filter: ProcessActivityFilter = 'ALL',
     page = 1,
     pageSize = 50,
+    leadIds?: string[], // of these clients only
   ) {
+    const where = this.listWhere(ctx, restrictToUserId, filter);
+    if (leadIds) where.AND = { case: { leadId: { in: leadIds } } };
+    const skip = (page - 1) * pageSize;
+    const [rows, total] = await Promise.all([
+      this.prisma.processActivity.findMany({
+        where,
+        orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }], // equal dates keep their order from page to page
+        skip,
+        take: pageSize,
+        include: { case: { select: { id: true, caseNumber: true, lead: { select: { id: true, company: true, firstName: true, lastName: true } } } } },
+      }),
+      this.prisma.processActivity.count({ where }),
+    ]);
+    const data = await this.withActors(ctx, rows);
+    return { data, total, page, pageSize };
+  }
+
+  /** What a list shows. */
+  private listWhere(ctx: TenantContext, restrictToUserId: string | undefined, filter: ProcessActivityFilter) {
     const where: Prisma.ProcessActivityWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
@@ -84,20 +105,13 @@ export class ProcessActivitiesService {
       where.case = { deletedAt: null, ...processCaseVisibilityWhere(ctx.userId), AND: [handedToProcessWhere] };
       where.state = ProcessActivityState.PENDING;
     }
+    return where;
+  }
 
-    const skip = (page - 1) * pageSize;
-    const [rows, total] = await Promise.all([
-      this.prisma.processActivity.findMany({
-        where,
-        orderBy: { scheduledAt: 'asc' },
-        skip,
-        take: pageSize,
-        include: { case: { select: { id: true, caseNumber: true, lead: { select: { id: true, company: true, firstName: true, lastName: true } } } } },
-      }),
-      this.prisma.processActivity.count({ where }),
-    ]);
-    const data = await this.withActors(ctx, rows);
-    return { data, total, page, pageSize };
+  /** Every case in the OVERDUE list with its client and the date of its oldest row there: the list without its rows. */
+  async overdueSince(ctx: TenantContext, restrictToUserId: string | undefined): Promise<{ caseId: string; leadId: string; since: Date }[]> {
+    const rows = await this.prisma.processActivity.groupBy({ by: ['caseId'], where: this.listWhere(ctx, restrictToUserId, 'OVERDUE'), _min: { scheduledAt: true } });
+    return withClient(this.prisma, ctx.tenantId, rows);
   }
 
   /** Create an activity on a visible case. scheduledAt => PENDING (a follow-up); else COMPLETED (a log entry). */
