@@ -366,7 +366,11 @@ export class HandoffService {
   async listIncoming(ctx: TenantContext) {
     return this.prisma.docCase.findMany({
       where: { tenantId: ctx.tenantId, status: DocCaseStatus.INCOMING, deletedAt: null },
-      include: { lead: { select: { id: true, firstName: true, lastName: true, company: true, phone: true } } },
+      // Only what the inbox shows: the whole inbox is read at once, also for the number on its button.
+      select: {
+        id: true, caseNumber: true, status: true, handoffAt: true,
+        lead: { select: { id: true, firstName: true, lastName: true, company: true, phone: true } },
+      },
       orderBy: { handoffAt: 'asc' },
     });
   }

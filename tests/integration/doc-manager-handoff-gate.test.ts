@@ -117,6 +117,19 @@ describe('Documentation Manager on a handed-off case (lead owned by Sales)', () 
     expect((await prisma.lead.findUnique({ where: { id: leadId } }))!.ownerId).toBe(salesExec.id);
   });
 
+  it('the inbox sends exactly what it shows, oldest first', async () => {
+    const later = await prisma.lead.create({ data: { tenantId, firstName: 'later', lastName: 'Gate', ownerId: salesExec.id } });
+    await prisma.docCase.create({ data: { tenantId, leadId: later.id, createdBy: salesExec.id, status: 'INCOMING', handoffState: 'HANDED_OFF', handoffAt: new Date(Date.now() + 60_000) } });
+    const { status, body } = await call('GET', '/cases/incoming', docMgr.token);
+    expect([status, body.data.map((c: any) => c.lead.firstName)]).toEqual([200, ['handed', 'later']]);
+    const [c, lead] = [await prisma.docCase.findUniqueOrThrow({ where: { id: caseId } }), await prisma.lead.findUniqueOrThrow({ where: { id: leadId } })];
+    expect(body.data[0]).toEqual({
+      id: caseId, caseNumber: c.caseNumber, status: 'INCOMING', handoffAt: c.handoffAt!.toISOString(),
+      lead: { id: leadId, firstName: 'handed', lastName: 'Gate', company: 'handed Co', phone: lead.phone },
+    });
+    await prisma.docCase.deleteMany({ where: { leadId: later.id } });
+  });
+
   it('manager opens the case and sees it in the queue (200)', async () => {
     expect((await call('GET', `/documentation/cases/${caseId}`, docMgr.token)).status).toBe(200);
     const q = await call('GET', '/documentation/cases?pageSize=100', docMgr.token);

@@ -288,30 +288,43 @@ export class ProcessComponentService {
   /** The caller's assigned components on Window or Frozen cases. Empty unless the caller ∈ E-component. */
   async listMine(ctx: TenantContext): Promise<MyComponentRow[]> {
     if (!(await this.isComponentAssignee(ctx))) return [];
-    const rows = await this.prisma.docCasePolicyComponent.findMany({
-      where: {
-        tenantId: ctx.tenantId, deletedAt: null, assignedTo: ctx.userId,
-        policyAssignment: { deletedAt: null, case: { deletedAt: null, status: DocCaseStatus.TRANSFERRED_TO_PROCESS } },
-      },
-      orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
-      select: {
-        id: true, processStatus: true,
-        component: { select: { name: true, isMandatory: true } },
-        policyAssignment: { select: { caseType: { select: { name: true } }, case: { select: CASE_SELECT } } },
-        documentSources: linkedSources({ id: true, processRequirementStatus: true }),
-      },
-    });
-    return rows.map(r => {
-      const c = r.policyAssignment.case;
-      return {
+    // One person can have over a thousand components. Asked as one nested question, the same few hundred cases and
+    // thousands of requirements took half a second to assemble; so each table is asked once, side by side.
+    const mine = { tenantId: ctx.tenantId, deletedAt: null, assignedTo: ctx.userId };
+    const handedOver = { tenantId: ctx.tenantId, deletedAt: null, case: { deletedAt: null, status: DocCaseStatus.TRANSFERRED_TO_PROCESS } };
+    const [rows, policies, required] = await Promise.all([
+      this.prisma.docCasePolicyComponent.findMany({
+        where: { ...mine, policyAssignment: handedOver },
+        orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
+        select: { id: true, processStatus: true, policyAssignmentId: true, component: { select: { name: true, isMandatory: true } } },
+      }),
+      this.prisma.docCasePolicyAssignment.findMany({
+        where: { ...handedOver, components: { some: mine } },
+        select: { id: true, caseType: { select: { name: true } }, case: { select: CASE_SELECT } },
+      }),
+      this.prisma.$queryRaw<{ id: string; statuses: (ProcessRequirementStatus | null)[] }[]>`
+        SELECT s.id, json_agg(d."processRequirementStatus" ORDER BY d."displayOrder", d."createdAt") AS statuses
+        FROM (SELECT DISTINCT pc.id, l."documentId" FROM "DocCasePolicyComponent" pc
+              JOIN "DocCaseDocumentComponentSource" l ON l."policyComponentId" = pc.id AND l."tenantId" = pc."tenantId" AND l."deletedAt" IS NULL
+              WHERE pc."tenantId" = ${ctx.tenantId}::uuid AND pc."assignedTo" = ${ctx.userId}::uuid AND pc."deletedAt" IS NULL) s
+        JOIN "DocCaseDocument" d ON d.id = s."documentId" AND d."deletedAt" IS NULL
+        GROUP BY s.id`,
+    ]);
+    const policyOf = new Map(policies.map(p => [p.id, p]));
+    const statusesOf = new Map(required.map(r => [r.id, r.statuses]));
+    return rows.flatMap(r => {
+      const policy = policyOf.get(r.policyAssignmentId);
+      if (!policy) return []; // the case moved on between the questions
+      const c = policy.case;
+      return [{
         selectionId: r.id,
         componentName: r.component.name,
         isMandatory: r.component.isMandatory,
-        policyName: r.policyAssignment.caseType.name,
+        policyName: policy.caseType.name,
         processStatus: r.processStatus,
         case: { id: c.id, caseNumber: c.caseNumber, company: c.lead.company, frozen: c.processHandoffState === ProcessHandoffState.COMPLETED },
-        requirementStatuses: uniqueDocs(r.documentSources).map(d => d.processRequirementStatus),
-      };
+        requirementStatuses: statusesOf.get(r.id) ?? [],
+      }];
     });
   }
 

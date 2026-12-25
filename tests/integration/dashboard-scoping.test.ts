@@ -71,6 +71,7 @@ afterAll(async () => {
   // FK-safe cleanup in reverse dependency order
   for (const tid of tenantIds) {
     await prisma.docCase.deleteMany({ where: { tenantId: tid } }).catch(() => {});
+    await prisma.caseType.deleteMany({ where: { tenantId: tid } }).catch(() => {});
     await prisma.lead.deleteMany({ where: { tenantId: tid } }).catch(() => {});
     await prisma.session.deleteMany({ where: { tenantId: tid } }).catch(() => {});
     await prisma.userRole.deleteMany({ where: { user: { tenantId: tid } } }).catch(() => {});
@@ -226,5 +227,45 @@ describe('GET /documentation/dashboard — scoping', () => {
     expect(adminR.body.data.overdueDocCount).toBe(3);
     expect(adminR.body.data.rejectedDocs).toBe(3);
     expect(adminR.body.data.todayActivity).toBe(3);
+  });
+
+  it('all twelve figures, for everyone\'s cases and for one\'s own', async () => {
+    const tenantId = uid();
+    tenantIds.push(tenantId);
+    await prisma.tenant.create({ data: { id: tenantId, name: `DST5-${tenantId.slice(0, 8)}` } });
+    const admin = await mkActor(tenantId, ['doc:view', 'doc:case:view-all']);
+    const exec  = await mkActor(tenantId, ['doc:view', 'process:assignable']);
+    await permSvc.invalidatePermissionCache(tenantId);
+    const type = await prisma.caseType.create({ data: { tenantId, key: 'kpi', name: 'KPI' } });
+
+    const mine = [{ assignedTo: exec.id }, { processAssignedTo: exec.id }, { ownerId: exec.id }, { ownerId: exec.id, processAssignedTo: exec.id }]; // the last one twice over, counted once
+    const cases: Array<[owner: Parameters<typeof mkCase>[1], data: object, documents: string[], stages: string[], today: boolean]> = [
+      [mine[0], { status: 'ACTIVE' },                                  ['UNDER_VERIFICATION', 'UNDER_VERIFICATION', 'APPROVED'], ['OVERDUE'], true],
+      [mine[1], { status: 'DOCUMENTATION_READY', isReady: true },      ['EXPIRED'], ['AT_RISK', 'OVERDUE'], false],
+      [mine[2], { status: 'ACTIVE', isReady: true },                   ['REJECTED'], [], true], // ready, but not handed on: not in "ready"
+      [mine[3], { status: 'TRANSFERRED_TO_PROCESS', isReady: true },   ['REJECTED', 'EXPIRED'], ['AT_RISK'], false],
+      [{},      { status: 'PENDING_PROCESS_REVIEW' },                  ['UNDER_VERIFICATION'], ['OVERDUE'], true],
+      [{},      { status: 'RETURNED_TO_DOCUMENTATION' },               ['REJECTED'], ['ON_TRACK'], true],
+      [{},      { status: 'DOCUMENTATION_READY', isReady: false },     [], [], false], // not in "ready" either
+      [{ assignedTo: exec.id }, { status: 'ACTIVE', deletedAt: new Date() }, ['REJECTED', 'EXPIRED', 'UNDER_VERIFICATION'], ['OVERDUE', 'AT_RISK'], true], // deleted: nowhere
+    ];
+    for (const [owner, data, documents, stages, today] of cases) {
+      const caseId = await mkCase(tenantId, owner);
+      await prisma.docCase.update({ where: { id: caseId }, data });
+      await prisma.docCaseDocument.createMany({ data: documents.map((status) => ({ tenantId, caseId, name: status, status: status as 'REJECTED' })) });
+      await prisma.docCaseDocument.create({ data: { tenantId, caseId, name: 'removed', status: 'REJECTED', deletedAt: new Date() } });
+      await prisma.docCaseEvent.create({ data: { tenantId, caseId, eventType: 'CASE_CREATED', createdAt: today ? new Date() : new Date(Date.now() - 48 * 3_600_000) } });
+      await prisma.caseTimeline.create({ data: { tenantId, caseId, caseTypeId: type.id, stages: { create: stages.map((slaState, i) => ({ tenantId, key: `s${i}`, label: slaState, slaState: slaState as 'OVERDUE' })) } } });
+    }
+
+    const figures = async (token: string) => (await req('GET', '/api/v1/documentation/dashboard', { token })).body.data;
+    expect(await figures(admin.token)).toEqual({
+      totalCases: 7, activeCases: 2, readyCases: 1, pendingProcessReview: 1, returnedToDocumentation: 1, transferredCases: 1,
+      pendingVerification: 3, overdueDocCount: 2, rejectedDocs: 3, todayActivity: 4, overdueStages: 3, atRiskStages: 2,
+    });
+    expect(await figures(exec.token)).toEqual({
+      totalCases: 4, activeCases: 2, readyCases: 1, pendingProcessReview: 0, returnedToDocumentation: 0, transferredCases: 1,
+      pendingVerification: 2, overdueDocCount: 2, rejectedDocs: 2, todayActivity: 2, overdueStages: 2, atRiskStages: 2,
+    });
   });
 });

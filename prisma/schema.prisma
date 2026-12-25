@@ -624,6 +624,11 @@ model Lead {
   @@index([tenantId, priority])
   @@index([tenantId, ownerId])
   @@index([tenantId, managerId])
+  // Search in the client list, the file lists and activities is ILIKE '%term%', which a plain index cannot help.
+  // Same pattern as on Contact; prod builds them CONCURRENTLY first (docs/DEPLOYMENT.md).
+  @@index([firstName(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([lastName(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([company(ops: raw("gin_trgm_ops"))], type: Gin)
   @@index([deletedAt])
 }
 

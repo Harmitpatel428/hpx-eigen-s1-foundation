@@ -11,6 +11,7 @@ import {
   CaseFieldConditionOperator,
   ProcessHandoffState,
   NotificationType,
+  CaseStageSlaState,
 } from '@prisma/client';
 import { operatorAllowedForType, validateScalarConditionValue } from './case-field.validation';
 import { normalizeDedupeKey } from './case-type.service';
@@ -636,7 +637,7 @@ export class DocumentationService {
       } : {}),
     };
 
-    const [rows, total] = await this.prisma.$transaction([
+    const [rows, total] = await Promise.all([ // side by side: with a search, both read every client's name
       this.prisma.docCase.findMany({
         where,
         include: {
@@ -1309,58 +1310,44 @@ export class DocumentationService {
     // Child-table stats filter through the case relation with the SAME predicate the case counts use.
     const caseScope: Prisma.DocCaseWhereInput = { deletedAt: null, ...userScope };
 
-    const [
-      totalCases,
-      activeCases,
-      readyCases,
-      pendingProcessReview,
-      returnedToDocumentation,
-      transferredCases,
-      pendingVerification,
-      overdueDocCount,
-    ] = await this.prisma.$transaction([
-      this.prisma.docCase.count({ where: base }),
-      this.prisma.docCase.count({ where: { ...base, status: 'ACTIVE' } }),
-      this.prisma.docCase.count({ where: { ...base, isReady: true, status: 'DOCUMENTATION_READY' } }),
-      this.prisma.docCase.count({ where: { ...base, status: 'PENDING_PROCESS_REVIEW' } }),
-      this.prisma.docCase.count({ where: { ...base, status: 'RETURNED_TO_DOCUMENTATION' } }),
-      this.prisma.docCase.count({ where: { ...base, status: 'TRANSFERRED_TO_PROCESS' } }),
-      this.prisma.docCaseDocument.count({ where: { tenantId: ctx.tenantId, deletedAt: null, status: 'UNDER_VERIFICATION', case: caseScope } }),
-      this.prisma.docCaseDocument.count({ where: { tenantId: ctx.tenantId, deletedAt: null, status: 'EXPIRED', case: caseScope } }),
-    ]);
-
-    // Today's activity
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const todayEvents = await this.prisma.docCaseEvent.count({
-      where: { tenantId: ctx.tenantId, createdAt: { gte: today }, case: caseScope },
-    });
 
-    // Rejected documents (active cases)
-    const rejectedDocs = await this.prisma.docCaseDocument.count({
-      where: { tenantId: ctx.tenantId, deletedAt: null, status: 'REJECTED', case: caseScope },
-    });
-
-    // Case Ops Engine stages past or near their deadline
-    const stageScope = { tenantId: ctx.tenantId, timeline: { case: caseScope } };
-    const [overdueStages, atRiskStages] = await Promise.all([
-      this.prisma.caseStage.count({ where: { ...stageScope, slaState: 'OVERDUE' } }),
-      this.prisma.caseStage.count({ where: { ...stageScope, slaState: 'AT_RISK' } }),
+    // One question per table: the visibility rule is the slow part, and each separate count would pay for it again.
+    const [cases, documents, todayActivity, stages] = await Promise.all([
+      this.prisma.docCase.groupBy({ by: ['status', 'isReady'], where: base, _count: true }),
+      this.prisma.docCaseDocument.groupBy({
+        by: ['status'],
+        where: { tenantId: ctx.tenantId, deletedAt: null, status: { in: ['UNDER_VERIFICATION', 'EXPIRED', 'REJECTED'] }, case: caseScope },
+        _count: true,
+      }),
+      this.prisma.docCaseEvent.count({ where: { tenantId: ctx.tenantId, createdAt: { gte: today }, case: caseScope } }),
+      // Case Ops Engine stages past or near their deadline
+      this.prisma.caseStage.groupBy({
+        by: ['slaState'],
+        where: { tenantId: ctx.tenantId, slaState: { in: ['OVERDUE', 'AT_RISK'] }, timeline: { case: caseScope } },
+        _count: true,
+      }),
     ]);
 
+    const sum = (rows: { _count: number }[]) => rows.reduce((n, row) => n + row._count, 0);
+    const casesIn = (status: DocCaseStatus) => sum(cases.filter(c => c.status === status));
+    const documentsIn = (status: DocDocumentStatus) => sum(documents.filter(d => d.status === status));
+    const stagesIn = (state: CaseStageSlaState) => sum(stages.filter(s => s.slaState === state));
+
     return {
-      totalCases,
-      activeCases,
-      readyCases,
-      pendingProcessReview,
-      returnedToDocumentation,
-      transferredCases,
-      pendingVerification,
-      overdueDocCount,
-      rejectedDocs,
-      todayActivity: todayEvents,
-      overdueStages,
-      atRiskStages,
+      totalCases:              sum(cases),
+      activeCases:             casesIn('ACTIVE'),
+      readyCases:              sum(cases.filter(c => c.isReady && c.status === 'DOCUMENTATION_READY')),
+      pendingProcessReview:    casesIn('PENDING_PROCESS_REVIEW'),
+      returnedToDocumentation: casesIn('RETURNED_TO_DOCUMENTATION'),
+      transferredCases:        casesIn('TRANSFERRED_TO_PROCESS'),
+      pendingVerification:     documentsIn('UNDER_VERIFICATION'),
+      overdueDocCount:         documentsIn('EXPIRED'),
+      rejectedDocs:            documentsIn('REJECTED'),
+      todayActivity,
+      overdueStages:           stagesIn('OVERDUE'),
+      atRiskStages:            stagesIn('AT_RISK'),
     };
   }
 

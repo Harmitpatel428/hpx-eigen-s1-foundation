@@ -261,3 +261,19 @@ deploy log. If a `CREATE INDEX CONCURRENTLY` is interrupted it can leave an
 SELECT i.indexrelid::regclass AS idx FROM pg_index i WHERE NOT i.indisvalid;
 -- DROP INDEX CONCURRENTLY IF EXISTS "<name>";  -- then re-run the CREATE
 ```
+
+### Client search indexes (migration `20261225000000_lead_search_indexes`)
+
+Same rule again. Searching the file lists matches the client's name against `Lead` with ILIKE, and without these
+indexes that reads every client of every firm (14,000 clients: 243 ms before, 82 ms after). `Lead` is large and
+write-hot, so **pre-apply concurrently before `migrate deploy`**; each statement on its own, outside a transaction:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "Lead_firstName_idx" ON "Lead" USING GIN ("firstName" gin_trgm_ops);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "Lead_lastName_idx" ON "Lead" USING GIN ("lastName" gin_trgm_ops);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "Lead_company_idx" ON "Lead" USING GIN ("company" gin_trgm_ops);
+```
+
+The migration then finds them and does nothing. The check for an `INVALID` index above applies here too.
+Undo: `DROP INDEX CONCURRENTLY IF EXISTS` for the three names; the code works without them, only slower.

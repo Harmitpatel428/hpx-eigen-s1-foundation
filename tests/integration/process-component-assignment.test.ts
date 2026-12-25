@@ -410,6 +410,25 @@ describe('component read models', () => {
     expect((await get('/components/mine', w.execA.token)).body.data).toEqual([]);
   });
 
+  it('mine counts a requirement once however often it is linked, in requirement order, and no deleted one', async () => {
+    const w = await seedWorld();
+    await assign(w, w.selA, w.execA.user.id);
+    const statuses = async () => (await get('/components/mine', w.execA.token)).body.data[0].requirementStatuses;
+    const link = (documentId: string, deletedAt: Date | null = null) => prisma.docCaseDocumentComponentSource.create({
+      data: { tenantId: w.tenantId, caseId: w.caseId, documentId, policyAssignmentId: w.assignment.id, policyComponentId: w.selA, componentId: w.compA.id, deletedAt },
+    });
+    await prisma.docCaseDocument.update({ where: { id: w.reqShared }, data: { processRequirementStatus: 'BLOCKED', displayOrder: 2 } });
+    await prisma.docCaseDocument.update({ where: { id: w.reqAOnly }, data: { processRequirementStatus: 'RECEIVED_BY_PROCESS', displayOrder: 1 } });
+    await link(w.reqShared);
+    await link(w.reqManual, new Date());
+    expect(await statuses()).toEqual(['RECEIVED_BY_PROCESS', 'BLOCKED']);
+
+    await prisma.docCaseDocument.update({ where: { id: w.reqShared }, data: { deletedAt: new Date() } });
+    expect(await statuses()).toEqual(['RECEIVED_BY_PROCESS']);
+    await prisma.docCaseDocument.update({ where: { id: w.reqAOnly }, data: { deletedAt: new Date() } });
+    expect(await statuses()).toEqual([]);
+  });
+
   it('mine is empty once the user leaves E-component', async () => {
     const w = await seedWorld();
     await assign(w, w.selA, w.execA.user.id);
