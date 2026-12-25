@@ -76,6 +76,9 @@ beforeAll(async () => {
   await mkCase(await mkLead('Turned back', 40, 'QUALIFIED', Q), 'RETURNED_TO_DOCUMENTATION', { processHandoffState: 'RETURNED', acceptedAt: ago(25), transferredAt: ago(10), processReturnedAt: ago(6) },
     [[26, 'HANDOFF_CREATED'], [25, 'HANDOFF_ACCEPTED'], [10, 'PROCESS_REVIEW_REQUESTED'], [6, 'PROCESS_HANDOFF_RETURNED']]);
   await mkCase(await mkLead('Back in Sales', 40, 'QUALIFIED', Q), 'RETURNED', { handoffState: 'RETURNED', acceptedAt: ago(25), returnedAt: ago(5) }, [[26, 'HANDOFF_CREATED'], [25, 'HANDOFF_ACCEPTED'], [5, 'CASE_RETURNED']]);
+  await mkCase(await mkLead('Back after months', 150, 'QUALIFIED', [[130, 'NEW', 'QUALIFIED']]), 'RETURNED', { handoffState: 'RETURNED', acceptedAt: ago(120), returnedAt: ago(5) }, [[121, 'HANDOFF_CREATED'], [120, 'HANDOFF_ACCEPTED'], [5, 'CASE_RETURNED']]);
+  // Closed after Documentation accepted it, and opened again: that leaves a date column and no event.
+  await mkCase(await mkLead('Reopened', 60, 'QUALIFIED', Q), 'INCOMING', { acceptedAt: ago(25), reopenedAt: ago(4) }, [[26, 'HANDOFF_CREATED'], [25, 'HANDOFF_ACCEPTED']]);
   // No events at all: only the case's own date columns.
   await mkCase(await mkLead('Older case', 70, 'QUALIFIED'), 'TRANSFERRED_TO_PROCESS', { processHandoffState: 'ACCEPTED', acceptedAt: ago(60), transferredAt: ago(30), processAcceptedAt: ago(28) });
   await mkCase(await mkLead('Finished', 80, 'QUALIFIED'), 'TRANSFERRED_TO_PROCESS', { processHandoffState: 'COMPLETED', acceptedAt: ago(60), transferredAt: ago(30), processAcceptedAt: ago(28), processCompletedAt: ago(4) });
@@ -105,6 +108,7 @@ describe('where each client stood, and since when', () => {
     expect(p['Back in Sales']).toEqual([[40, 'NEW'], [30, 'QUALIFIED'], [25, 'ACTIVE'], [5, 'QUALIFIED']]);
     expect(p.Lost).toEqual([[60, 'NEW'], [20, 'DISQUALIFIED']]);
     expect(p['Handed over']).toEqual([[40, 'NEW'], [30, 'QUALIFIED']]); // an open deal until Documentation accepts it
+    expect(p.Reopened).toEqual([[60, 'NEW'], [30, 'QUALIFIED'], [25, 'ACTIVE'], [4, 'INCOMING']]);
   });
 
   it('uses the case dates when there are no events', async () => {
@@ -121,7 +125,7 @@ describe('where each client stood, and since when', () => {
 
   it('leaves out what ended before the window, and other organisations', async () => {
     const names = (await journeys(admin)).map(j => j.name);
-    expect(names).toHaveLength(10);
+    expect(names).toHaveLength(12);
     expect(names).not.toContain('Lost long ago');
     expect(names).not.toContain('Other tenant');
   });
@@ -152,6 +156,7 @@ describe('each role sees its own departments and clients', () => {
     expect(p.Won).toEqual([[82, 'INCOMING'], [80, 'ACTIVE']]);
     expect(p['Handed over']).toEqual([[3, 'INCOMING']]);
     expect(p['Back in Sales'].at(-1)).toEqual([5, 'LEFT']);
+    expect(p['Back after months']).toEqual([[120, 'ACTIVE'], [5, 'LEFT']]); // accepted before the window, sent back inside it
     expect(p['Older case'].at(-1)).toEqual([28, 'WITH_PROCESS']);
     expect(js.every(j => !('value' in j) && !('created' in j) && !('won' in j))).toBe(true);
     expect(js.some(j => j.name === 'Waiting')).toBe(false);

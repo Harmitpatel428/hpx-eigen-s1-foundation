@@ -39,7 +39,7 @@ export const LIFECYCLE = Object.keys(EVENTS) as (keyof typeof EVENTS)[];
 
 export const CASE = {
   id: true, leadId: true, caseNumber: true, status: true, handoffState: true, processHandoffState: true, createdAt: true, handoffAt: true, acceptedAt: true, returnedAt: true,
-  transferredAt: true, processAcceptedAt: true, processReturnedAt: true, processCompletedAt: true, closedAt: true,
+  transferredAt: true, processAcceptedAt: true, processReturnedAt: true, processCompletedAt: true, closedAt: true, reopenedAt: true,
 } as const satisfies Prisma.DocCaseSelect;
 type Case = Prisma.DocCaseGetPayload<{ select: typeof CASE }>;
 type Lead = Person & { stage: LeadStage; createdAt: Date; expectedValue: Prisma.Decimal };
@@ -73,8 +73,9 @@ export function caseMoves(c: Case, events: { eventType: DocEventType; createdAt:
   ].sort((a, b) => a.at.getTime() - b.at.getTime() || LIFECYCLE.indexOf(a.type) - LIFECYCLE.indexOf(b.type)).map(m => ({ at: m.at, to: EVENTS[m.type] as string }));
   // Opened in Documentation directly, without a handover from Sales.
   if (!moves.some(m => m.to === 'INCOMING' || m.to === 'ACTIVE')) moves.unshift({ at: c.createdAt, to: 'ACTIVE' });
+  if (c.reopenedAt) moves.push({ at: c.reopenedAt, to: 'INCOMING' }); // reopening leaves no event, and clears the date of the close
   if (c.closedAt) moves.push({ at: c.closedAt, to: 'CLOSED' });
-  return moves;
+  return moves.sort((a, b) => a.at.getTime() - b.at.getTime());
 }
 
 interface Seen { lead: Lead; case?: Case; sales: boolean; docs: boolean; process: boolean }
@@ -123,13 +124,13 @@ export async function clientJourneys(prisma: PrismaClient, user: AuthenticatedRe
   const { tenantId } = user;
   const since = new Date(now.getTime() - DEAL_WINDOW_DAYS * DAY);
 
-  /** In progress, or finished inside the window. */
+  /** In progress, or finished or sent back to Sales inside the window. */
   const current: Prisma.DocCaseWhereInput = {
     deletedAt: null,
     OR: [
       { status: { in: [...IN_DOCUMENTATION, ...AT_THE_CROSSING] as DocCaseStatus[] } },
       { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } },
-      { acceptedAt: { gte: since } }, { processCompletedAt: { gte: since } }, { closedAt: { gte: since } },
+      { acceptedAt: { gte: since } }, { processCompletedAt: { gte: since } }, { closedAt: { gte: since } }, { returnedAt: { gte: since } },
     ],
   };
   const lost = dealWhere('lost', now);
