@@ -18,7 +18,6 @@ import { createNotificationsRouter } from './routes/notifications.router';
 
 // ─── Route Factories (S2 CRM Domain) ─────────────────────────────────────────
 import { createLeadsRouter } from './routes/leads.router';
-import { createContactsRouter } from './routes/contacts.router';
 import { createOpportunitiesRouter } from './routes/opportunities.router';
 import { createActivitiesRouter } from './routes/activities.router';
 import { createPipelineRouter } from './routes/pipeline.router';
@@ -176,7 +175,6 @@ app.use('/api/v1/notifications', createNotificationsRouter(prisma));
 
 // ─── S2 CRM Domain Routers ────────────────────────────────────────────────────
 app.use('/api/v1/leads', createLeadsRouter(prisma));
-app.use('/api/v1/contacts', createContactsRouter(prisma));
 app.use('/api/v1/opportunities', createOpportunitiesRouter(prisma));
 app.use('/api/v1/activities', createActivitiesRouter(prisma));
 app.use('/api/v1/analytics/pipeline', createPipelineRouter(prisma));

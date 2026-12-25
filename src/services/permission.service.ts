@@ -24,7 +24,7 @@ export class PermissionService {
 
   /**
    * Fetch or build the permission manifest for a user.
-   * Returns a flat object: { "lead:create": "TEAM", "contact:view": "OWN" }
+   * Returns a flat object: { "lead:create": "TEAM", "opportunity:view": "OWN" }
    *
    * Cache miss path:
    *   1. Read perm_version from Redis (default 1 if missing)

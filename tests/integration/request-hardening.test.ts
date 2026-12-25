@@ -41,7 +41,7 @@ const login = (email: string) => send('POST', '/auth/login', undefined, JSON.str
 beforeAll(async () => {
   await prisma.tenant.create({ data: { id: tenantId, name: 'Request hardening' } });
   roleId = (await prisma.role.create({ data: { tenantId, name: 'All Process + roles' } })).id;
-  const perms = await prisma.permission.findMany({ where: { OR: [{ slug: { startsWith: 'process:' } }, { slug: { in: ['role:view', 'role:manage', 'lead:view', 'contact:view', 'opportunity:view', 'doc:view', 'audit:view'] } }] } });
+  const perms = await prisma.permission.findMany({ where: { OR: [{ slug: { startsWith: 'process:' } }, { slug: { in: ['role:view', 'role:manage', 'lead:view', 'opportunity:view', 'doc:view', 'audit:view'] } }] } });
   await prisma.rolePermission.createMany({ data: perms.map((p) => ({ roleId, permissionId: p.id })) });
   server = http.createServer(app);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -123,7 +123,7 @@ describe('malformed requests are refused, not crashed on', () => {
     expect((await send(method, path, token, JSON.stringify(body))).status).toBe(400);
   });
 
-  it.each(['/process/cases', '/process/activities', '/leads', '/lead-activities', '/contacts', '/opportunities', '/documentation/cases', '/documentation/activities', '/audit-logs'])('GET %s refuses an unusable page and accepts a normal one', async (path) => {
+  it.each(['/process/cases', '/process/activities', '/leads', '/lead-activities', '/opportunities', '/documentation/cases', '/documentation/activities', '/audit-logs'])('GET %s refuses an unusable page and accepts a normal one', async (path) => {
     for (const q of ['page=abc', 'page=0', 'page=-1', 'page=1.5', 'page=99999999999999999999', 'pageSize=abc', 'pageSize=-1']) {
       expect([q, (await send('GET', `${path}?${q}`, token)).status]).toEqual([q, 400]);
     }

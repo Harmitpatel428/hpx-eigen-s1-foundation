@@ -702,14 +702,14 @@ describe('Phase 10 — Role Cloning Atomicity', () => {
 describe('Phase 12 — Multi-Role Effective Permissions', () => {
   it('merges perms from two roles; removing one role removes its perms', async () => {
     const leadViewId    = await getPermId('lead:view');
-    const contactViewId = await getPermId('contact:view');
+    const opportunityViewId = await getPermId('opportunity:view');
 
     const r1 = await prisma.role.create({ data: { tenantId: tenantA, name: `MR1-${uid().slice(0, 8)}` } });
     const r2 = await prisma.role.create({ data: { tenantId: tenantA, name: `MR2-${uid().slice(0, 8)}` } });
     await prisma.rolePermission.createMany({
       data: [
         { roleId: r1.id, permissionId: leadViewId },
-        { roleId: r2.id, permissionId: contactViewId },
+        { roleId: r2.id, permissionId: opportunityViewId },
       ],
     });
 
@@ -723,12 +723,12 @@ describe('Phase 12 — Multi-Role Effective Permissions', () => {
 
     const m1 = await permissionService.buildManifestFromDB(u.id, tenantA);
     expect(m1['lead:view']).toBeTruthy();
-    expect(m1['contact:view']).toBeTruthy();
+    expect(m1['opportunity:view']).toBeTruthy();
 
     await prisma.userRole.deleteMany({ where: { userId: u.id, roleId: r1.id } });
     const m2 = await permissionService.buildManifestFromDB(u.id, tenantA);
     expect(m2['lead:view']).toBeUndefined();
-    expect(m2['contact:view']).toBeTruthy();
+    expect(m2['opportunity:view']).toBeTruthy();
 
     await prisma.userRole.deleteMany({ where: { userId: u.id } });
     await prisma.rolePermission.deleteMany({ where: { roleId: { in: [r1.id, r2.id] } } });

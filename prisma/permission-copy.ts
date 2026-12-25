@@ -40,28 +40,6 @@ export const PERMISSION_COPY: Record<string, PermissionCopy> = {
     example: 'A Sales Manager assigns a lead to an executive and can still follow its progress afterwards.',
   },
 
-  // ── Contacts ────────────────────────────────────────────────────────────
-  'contact:view': {
-    when_on: 'Can see the contacts list and the contact people on leads they can see (an Organization Admin sees every contact).',
-    when_off: 'The contacts list and contact pages are hidden from them.',
-    example: 'Before a meeting, a rep looks up the finance head\'s email in Contacts.',
-  },
-  'contact:create': {
-    when_on: 'Can add new contact people, usually linked to a lead.',
-    when_off: 'They cannot add new contacts.',
-    example: 'A rep adds the client\'s accountant as a second contact on a lead.',
-  },
-  'contact:edit': {
-    when_on: 'Can correct or update the details of existing contacts.',
-    when_off: 'Contact details are read-only for them.',
-    example: 'A contact changes jobs and the rep updates their title and company.',
-  },
-  'contact:delete': {
-    when_on: 'Can remove contacts from the CRM.',
-    when_off: 'They cannot remove any contact.',
-    example: 'A contact entered twice by mistake is removed so only one copy remains.',
-  },
-
   // ── Opportunities ───────────────────────────────────────────────────────
   'opportunity:view': {
     when_on: 'Can see the opportunities on leads they can see, the sales pipeline, pipeline analytics and the list of opportunity types (an Organization Admin sees every opportunity).',

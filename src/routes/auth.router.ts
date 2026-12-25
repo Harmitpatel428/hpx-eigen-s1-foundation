@@ -780,7 +780,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
    * Protected — returns the authenticated user's compiled permission manifest.
    * Frontend uses this to populate the AuthContext and gate UI elements.
    *
-   * Response shape: { "lead:create": "TEAM", "contact:view": "DEPARTMENT", ... }
+   * Response shape: { "lead:create": "TEAM", "opportunity:view": "DEPARTMENT", ... }
    * The ScopeType value tells the frontend which scope the user has for each action.
    */
   router.get('/manifest', authMiddleware, (req: Request, res: Response) => {

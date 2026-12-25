@@ -22,7 +22,6 @@ import { PERMISSION_COPY } from '../../prisma/permission-copy';
 const EXPECTED: Record<string, string[]> = {
   'Sales Manager': [
     'activity:create', 'activity:delete', 'activity:edit', 'activity:view',
-    'contact:create', 'contact:delete', 'contact:edit', 'contact:view',
     'department:view',
     'lead:assign', 'lead:create', 'lead:delete', 'lead:edit', 'lead:view', 'lead:view:assigned-by-me',
     'opportunity:create', 'opportunity:delete', 'opportunity:edit', 'opportunity:view',
@@ -30,7 +29,6 @@ const EXPECTED: Record<string, string[]> = {
   ],
   'Sales Executive': [
     'activity:create', 'activity:edit', 'activity:view',
-    'contact:create', 'contact:edit', 'contact:view',
     'lead:create', 'lead:edit', 'lead:view',
     'opportunity:create', 'opportunity:edit', 'opportunity:view',
   ],
@@ -141,8 +139,8 @@ describe('createPresetRoles', () => {
 
   it('skips only the presets the given catalogue cannot satisfy', async () => {
     const tenantId = await makeTenant();
-    const created = await run(tenantId, catalogue.filter(p => p.slug !== 'contact:view'));
-    const expected = NAMES.filter(n => !EXPECTED[n].includes('contact:view'));
+    const created = await run(tenantId, catalogue.filter(p => p.slug !== 'opportunity:view'));
+    const expected = NAMES.filter(n => !EXPECTED[n].includes('opportunity:view'));
     expect(created.sort()).toEqual(expected);
     expect(Object.keys(await grants(tenantId)).sort()).toEqual(expected);
   });

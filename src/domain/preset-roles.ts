@@ -9,14 +9,12 @@ export const PRESET_ROLES: Record<string, string[]> = {
   'Sales Manager': [
     'lead:view', 'lead:create', 'lead:edit', 'lead:delete', 'lead:assign',
     'lead:view:assigned-by-me', // assigner visibility: see the leads you assigned to your team
-    'contact:view', 'contact:create', 'contact:edit', 'contact:delete',
     'opportunity:view', 'opportunity:create', 'opportunity:edit', 'opportunity:delete',
     'activity:view', 'activity:create', 'activity:edit', 'activity:delete',
     'user:view', 'team:view', 'department:view',
   ],
   'Sales Executive': [
     'lead:view', 'lead:create', 'lead:edit',
-    'contact:view', 'contact:create', 'contact:edit',
     'opportunity:view', 'opportunity:create', 'opportunity:edit',
     'activity:view', 'activity:create', 'activity:edit',
   ],

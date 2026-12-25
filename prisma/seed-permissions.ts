@@ -40,11 +40,6 @@ const PERMISSIONS = [
   { slug: 'lead:delete', module: 'Leads',   description: 'Delete (soft-delete) leads' },
   { slug: 'lead:assign', module: 'Leads',   description: 'Reassign lead owner' },
   { slug: 'lead:view:assigned-by-me', module: 'Leads', description: 'OWN scope also covers leads you assigned to someone else (Lead.managerId); held by Sales Manager' },
-  // Contacts
-  { slug: 'contact:view',   module: 'Contacts', description: 'View contacts' },
-  { slug: 'contact:create', module: 'Contacts', description: 'Create new contacts' },
-  { slug: 'contact:edit',   module: 'Contacts', description: 'Edit contact details' },
-  { slug: 'contact:delete', module: 'Contacts', description: 'Delete (soft-delete) contacts' },
   // Opportunities
   { slug: 'opportunity:view',   module: 'Opportunities', description: 'View opportunities' },
   { slug: 'opportunity:create', module: 'Opportunities', description: 'Create new opportunities' },
