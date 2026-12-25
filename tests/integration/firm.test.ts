@@ -217,9 +217,15 @@ describe('what the public gets', () => {
     const firm = await w.firm('Public Advisory', { contactEmail: 'office@public.test', contactPhone: '+912212345678', brandColor: '#123456' });
     const { portalUrl } = (await w.call('GET', '/firm', { as: await w.staff(firm, []) })).body;
     const seen = await at(slugOf({ portalUrl }));
-    expect(seen.body).toEqual({ name: 'Public Advisory', color: '#123456', logoUrl: null, open: true, language: 'en', welcome: null, contact: { email: 'office@public.test', phone: '+912212345678', address: null } });
+    expect(seen.body).toEqual({ name: 'Public Advisory', color: '#123456', logoUrl: null, casePrefix: 'HPX', open: true, language: 'en', welcome: null, contact: { email: 'office@public.test', phone: '+912212345678', address: null } });
     expect(seen.text).not.toContain(firm.id);
     expect(seen.headers.get('cache-control')).toBe('public, max-age=60');
+  });
+
+  it('has the letters of the firm’s Case IDs, for the example in the empty field', async () => {
+    const firm = await w.firm('Lettered Advisory', { casePrefix: 'V4UB' });
+    const { portalUrl } = (await w.call('GET', '/firm', { as: await w.staff(firm, []) })).body;
+    expect((await at(slugOf({ portalUrl }))).body.casePrefix).toBe('V4UB');
   });
 
   it('is a plain "not found" for unknown, malformed and held addresses alike', async () => {

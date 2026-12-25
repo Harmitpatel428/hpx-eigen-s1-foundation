@@ -34,6 +34,9 @@ export function createPortalRouter(prisma: PrismaClient): Router {
   const portal = new PortalService(prisma);
   const firms = new FirmService(prisma);
 
+  /** Nothing here is kept by a browser or a proxy; the two answers for anyone, /firm and /logo, say otherwise themselves. */
+  router.use((_req: Request, res: Response, next: NextFunction) => { res.setHeader('Cache-Control', 'no-store'); next(); });
+
   /** GET /api/v1/portal/firm?at=v4ub — whose page this is. Name, look and contact details only. */
   router.get('/firm', async (req: Request, res: Response) => {
     const firm = publicFirm(await firms.atAddress(req.query.at));
@@ -94,19 +97,16 @@ export function createPortalRouter(prisma: PrismaClient): Router {
     });
     const found = await portal.identify(code, phone, page, ip);
     await Promise.all([undo(), tries.undo(file), tries.clear(here)]);
-    res.setHeader('Cache-Control', 'no-store');
     res.json(await portal.open(found, ip, req.headers['user-agent']));
   });
 
   /** GET /api/v1/portal/file — the open file as it is now. The page asks once a minute while someone looks at it. */
   router.get('/file', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
     res.json(await portal.read(bearer(req)));
   });
 
   /** GET /api/v1/portal/file/V4UB-7K3M-92QD — the same for staff, without a client session. */
   router.get('/file/:caseNumber', authMiddleware, permissionMiddleware('portal:preview'), async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
     res.json(await portal.preview((req as AuthenticatedRequest).user, req.params.caseNumber as string));
   });
 
@@ -121,7 +121,7 @@ export function createPortalRouter(prisma: PrismaClient): Router {
         throw new ValidationError('phoneLast4 must be exactly 4 digits.');
       }
       const result = await portal.verify(
-        caseNumber, phoneLast4, clientIp(req), req.headers['user-agent'],
+        caseNumber, phoneLast4, addressOf(req), req.headers['user-agent'],
       );
       res.json({ success: true, data: result });
     } catch (err) {

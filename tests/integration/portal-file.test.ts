@@ -22,7 +22,7 @@ beforeAll(async () => {
   w = await openWorld();
   desk = openCaptcha();
   const tag = Date.now().toString(36);
-  v4ub = await w.firm(`Vayu Advisory ${tag}`, { contactEmail: 'office@vayu.test' });
+  v4ub = await w.firm(`Vayu Advisory ${tag}`, { contactEmail: 'office@vayu.test', casePrefix: 'VAYU' });
   saral = await w.firm(`Saral Filings ${tag}`);
   for (const [key, firm] of [['v4ub', v4ub], ['saral', saral]] as const) {
     const owner = await w.staff(firm, 'admin');
@@ -58,6 +58,16 @@ describe('a client with the right details', () => {
     expect(body.endsIn).toBeGreaterThan(14 * 60); // seconds, so a phone with a wrong clock counts them right
     expect(body.endsIn).toBeLessThanOrEqual(15 * 60);
     expect((await read(body.token)).body).toEqual({ endsIn: expect.any(Number), firm: body.firm, file: body.file });
+  });
+
+  it('gets the firm as any visitor gets it: these fields, and the letters of its Case IDs', async () => {
+    for (const [firm, at, letters] of [[v4ub, page.v4ub, 'VAYU'], [saral, page.saral, 'HPX']] as const) {
+      const { body } = await open((await file(firm)).caseNumber, PHONE, { at });
+      expect(Object.keys(body.firm).sort()).toEqual(['casePrefix', 'color', 'contact', 'language', 'logoUrl', 'name', 'open', 'welcome']);
+      expect(body.firm.casePrefix).toBe(letters);
+      expect((await read(body.token)).body.firm).toEqual(body.firm);
+      expect((await w.call('GET', `/portal/firm?at=${at}`)).body).toEqual(body.firm);
+    }
   });
 
   it('may write both in any usual way', async () => {
@@ -146,6 +156,12 @@ describe('guessing', () => {
     expect((await open(f.caseNumber, PHONE, { from: '2001:db8:50:51::1' })).status).toBe(200);
   });
 
+  it('counts by the address our own proxy saw, not by one the visitor claims', async () => {
+    const f = await file(v4ub), statuses = [];
+    for (let i = 0; i < 6; i++) statuses.push((await w.call('POST', '/portal/open', { headers: { 'x-forwarded-for': `10.51.0.${i}, 10.50.0.9`, 'x-real-ip': `10.51.0.${i}`, forwarded: `for=10.51.0.${i}` }, body: { at: page.v4ub, caseId: f.caseNumber, phone: '9825022109' } })).status);
+    expect(statuses).toEqual([401, 401, 401, 401, 401, 429]);
+  });
+
   it('asking again while waiting does not make the wait longer', async () => {
     const f = await file(v4ub), from = '10.50.0.2';
     for (let i = 0; i < 5; i++) await open(f.caseNumber, '9825022109', { from });
@@ -212,6 +228,26 @@ describe('an opened file', () => {
     expect((await read(tokens[1])).status).toBe(200);
     await w.prisma.portalSession.updateMany({ where: { caseId: f.id, revokedAt: null }, data: { expiresAt: new Date(Date.now() - 1) } });
     for (const token of [tokens[1], tokens[2], 'x'.repeat(43), '']) expect((await read(token)).status).toBe(401);
+  });
+
+  it.each<[string, Prisma.DocCaseUncheckedUpdateInput]>([
+    ['is deleted', { deletedAt: new Date() }], ['is cancelled', { status: 'CANCELLED' }], ['is no longer open to its client', { portalEnabledAt: null }],
+  ])('goes away at the next look when it %s', async (_, data) => {
+    const f = await file(v4ub);
+    const { token } = (await open(f.caseNumber)).body;
+    await w.prisma.docCase.update({ where: { id: f.id }, data });
+    const reply = await read(token);
+    expect([reply.status, reply.body.code]).toEqual([401, 'SESSION_EXPIRED']);
+    expect(reply.text).not.toContain(f.code);
+  });
+
+  it('is no way into the CRM, and a staff session is no way into a file', async () => {
+    const staff = await w.staff(v4ub, 'admin'), f = await file(v4ub);
+    const { token } = (await open(f.caseNumber)).body;
+    for (const path of ['/users/me', '/leads', '/firm', `/portal/file/${f.caseNumber}`, `/portal/preview/${f.caseNumber}`, '/portal/session-stats']) expect([path, (await w.call('GET', path, { as: { token } })).status]).toEqual([path, 401]);
+    for (const other of [staff.token, staff.refreshToken, staff.sessionId]) expect((await read(other)).status).toBe(401);
+    for (const other of [staff.token, 'nobody', token, token]) expect((await w.call('POST', '/portal/sign-out', { as: { token: other } })).status).toBe(204);
+    expect((await w.call('GET', '/firm', { as: staff })).status).toBe(200); // still signed in
   });
 
   it('notes the visit in the database now and then, not on every look', async () => {
@@ -285,6 +321,63 @@ describe('the staff preview', () => {
     expect((await preview(colleagues.caseNumber, executive)).status).toBe(404);
     expect((await preview(colleagues.caseNumber, await w.staff(v4ub, ['doc:view', 'doc:case:view-all', 'portal:preview']))).status).toBe(200);
   });
+});
+
+/** /verify and /case serve pages opened before this release, until step 3.5. Four digits open the same file, so they must hold as well. */
+describe('the old way in', () => {
+  const verify = (caseNumber: string, phoneLast4 = '2001', from?: string) => w.call('POST', '/portal/verify', { from, body: { caseNumber, phoneLast4 } });
+  const oldRead = (token: string) => w.call('GET', '/portal/case', { as: { token } });
+  const guesses = (caseNumber: string, from: (i: number) => string, count: number) => Array.from({ length: count }, (_, i) => () => verify(caseNumber, String(3000 + i), from(i)));
+
+  it('thirty guesses at the same moment are five guesses', async () => {
+    const f = await file(v4ub);
+    const statuses = (await Promise.all(guesses(f.caseNumber, () => '10.52.0.1', 30).map((guess) => guess()))).map(({ status }) => status);
+    expect(statuses.filter((s) => s === 401).length).toBeLessThanOrEqual(5);
+    expect(statuses.filter((s) => s !== 401 && s !== 429)).toEqual([]);
+  });
+
+  it('counts one IPv6 connection as one visitor', async () => {
+    const f = await file(v4ub), statuses = [];
+    for (const guess of guesses(f.caseNumber, (i) => `2001:db8:52:52::${i + 1}`, 6)) statuses.push((await guess()).status);
+    expect(statuses).toEqual([401, 401, 401, 401, 401, 429]);
+  });
+
+  it.each<[string, Prisma.TenantUpdateInput, Prisma.TenantUpdateInput]>([
+    ['suspended by HPX Eigen', { status: 'SUSPENDED' }, { status: 'ACTIVE' }],
+    ['with its portal switched off', { settings: { upsert: { create: { portalOpen: false }, update: { portalOpen: false } } } }, { settings: { update: { portalOpen: true } } }],
+    ['whose name waits for a review', { nameHeldAt: new Date() }, { nameHeldAt: null }],
+  ])('is shut at a firm %s, also to a session that is open', async (_, close, reopen) => {
+    const f = await file(saral);
+    const token = (await verify(f.caseNumber)).body.data.sessionToken;
+    expect((await oldRead(token)).status).toBe(200);
+    await change(saral, close);
+    try {
+      expect(says(await verify(f.caseNumber))).toBe(says(await verify(f.caseNumber, '9999')));
+      const { status, text } = await oldRead(token);
+      expect(status).toBe(401);
+      expect(text).not.toContain(f.code);
+    } finally { await change(saral, reopen); }
+  });
+
+  it('shows no documents and messages where the firm shows none', async () => {
+    const f = await file(saral), staff = await w.staff(saral, 'admin');
+    await w.prisma.docCaseDocument.create({ data: { tenantId: saral.id, caseId: f.id, name: 'Bank statement', status: 'REQUESTED', clientVisible: true, displayOrder: 0 } });
+    await w.prisma.docCaseNote.create({ data: { tenantId: saral.id, caseId: f.id, content: 'Filed today', noteType: 'CUSTOMER', clientVisible: true, createdBy: staff.id } });
+    const token = (await verify(f.caseNumber)).body.data.sessionToken;
+    expect((await oldRead(token)).body.data).toMatchObject({ documents: [{ name: 'Bank statement' }], notes: [{ content: 'Filed today' }] });
+    const hide = { portalShowDocuments: false, portalShowUpdates: false }, show = { portalShowDocuments: true, portalShowUpdates: true };
+    await change(saral, { settings: { upsert: { create: hide, update: hide } } });
+    try { expect((await oldRead(token)).body.data).toMatchObject({ documents: [], notes: [] }); } finally { await change(saral, { settings: { update: show } }); }
+  });
+});
+
+it('nothing private is kept by a browser or a proxy, whatever the answer is', async () => {
+  const f = await file(v4ub), owner = await w.staff(v4ub, 'admin');
+  const { token } = (await open(f.caseNumber)).body;
+  const old = await w.call('POST', '/portal/verify', { body: { caseNumber: f.caseNumber, phoneLast4: '2001' } });
+  const replies = { open: await open(f.caseNumber), refused: await open(f.caseNumber, '9825022109'), file: await read(token), over: await read('x'), verify: old, case: await w.call('GET', '/portal/case', { as: { token } }), signOut: await w.call('POST', '/portal/sign-out', { as: { token: 'x' } }),
+    staff: await w.call('GET', `/portal/file/${f.caseNumber}`, { as: owner }), preview: await w.call('GET', `/portal/preview/${f.caseNumber}`, { as: owner }), noFirm: await w.call('GET', '/portal/firm?at=no-such-firm') };
+  expect(Object.entries(replies).filter(([, { headers }]) => headers.get('cache-control') !== 'no-store').map(([name]) => name)).toEqual([]);
 });
 
 describe('a firm’s own web address', () => {

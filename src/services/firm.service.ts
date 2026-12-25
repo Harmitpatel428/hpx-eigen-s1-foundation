@@ -58,6 +58,7 @@ export const publicFirm = (firm: Firm) => ({
   name: firm.name,
   color: firm.color,
   logoUrl: firm.logoUrl,
+  casePrefix: firm.casePrefix, // printed on every Case ID; the empty field shows it as the example
   open: firm.portal.open && !firm.closed,
   language: firm.portal.language,
   welcome: firm.closed ? null : firm.portal.welcome,

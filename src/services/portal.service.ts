@@ -201,23 +201,17 @@ export class PortalService {
     const caseNumber = code ?? '';
     const digits = (phoneDigits ?? '').replace(/\D/g, '');
 
-    // Record the attempt regardless of outcome so lockout counts malformed
-    // probes too — otherwise an attacker just sends garbage to reset nothing.
-    const record = async (succeeded: boolean, caseId: string | null, tenantId: string | null) => {
-      await this.prisma.portalAuthAttempt.create({
-        data: { caseNumber, ipAddress: ip, succeeded, caseId, tenantId },
-      });
-    };
+    // Recorded as a failure first and looked at afterwards: a burst of guesses would otherwise all pass
+    // the same check. Changed with updateMany, because a success at the same moment may have removed the row.
+    const { id } = await this.prisma.portalAuthAttempt.create({ data: { caseNumber, ipAddress: ip } });
 
-    if (!code || digits.length !== 4) {
-      await record(false, null, null);
-      throw new PortalVerificationFailed('malformed_input');
-    }
+    if (!code || digits.length !== 4) throw new PortalVerificationFailed('malformed_input');
 
     if (await this.isLockedOut(caseNumber, ip)) {
-      // Do NOT record while locked: counting a locked caller's retries would keep
+      // Do NOT keep the record while locked: counting a locked caller's retries would keep
       // extending their own window, so the lockout could never expire under
       // continuous retry. The window stays anchored to the real failed attempts.
+      await this.prisma.portalAuthAttempt.deleteMany({ where: { id } });
       throw new PortalVerificationFailed('locked_out', true);
     }
 
@@ -226,24 +220,18 @@ export class PortalService {
       include: { lead: { select: { firstName: true, lastName: true } } },
     });
 
-    if (!docCase) {
-      await record(false, null, null);
-      throw new PortalVerificationFailed('case_not_found');
-    }
+    // Written for an unknown file too, so that the time says nothing.
+    await this.prisma.portalAuthAttempt.updateMany({ where: { id }, data: { caseId: docCase?.id ?? null, tenantId: docCase?.tenantId ?? null } });
+    if (!docCase) throw new PortalVerificationFailed('case_not_found');
 
     if (!isPortalAccessible({
       portalEnabledAt: docCase.portalEnabledAt,
       portalPhoneLast4: docCase.portalPhoneLast4,
       status: docCase.status,
-    })) {
-      await record(false, docCase.id, docCase.tenantId);
-      throw new PortalVerificationFailed('portal_not_accessible');
-    }
+    })) throw new PortalVerificationFailed('portal_not_accessible');
 
-    if (!safeCompareDigits(docCase.portalPhoneLast4!, digits)) {
-      await record(false, docCase.id, docCase.tenantId);
-      throw new PortalVerificationFailed('digit_mismatch');
-    }
+    if (!safeCompareDigits(docCase.portalPhoneLast4!, digits)) throw new PortalVerificationFailed('digit_mismatch');
+    if (!isOpen(await this.firms.get(docCase.tenantId))) throw new PortalVerificationFailed('firm_closed');
 
     // Success — issue an opaque session. Only the hash is persisted.
     const token = generateSessionToken();
@@ -258,7 +246,7 @@ export class PortalService {
       },
     });
 
-    await record(true, docCase.id, docCase.tenantId);
+    await this.prisma.portalAuthAttempt.updateMany({ where: { id }, data: { succeeded: true } });
 
     // A correct verification resets the lockout counter for this (caseNumber, ip):
     // only wrong digits can reach here falsely, and they can't (digits just matched),
@@ -270,13 +258,13 @@ export class PortalService {
     return { sessionToken: token, expiresAt: sessionExpiry().toISOString() };
   }
 
-  /** 5 failed attempts per (caseNumber, ip) inside the lockout window. */
+  /** More than 5 failed attempts per (caseNumber, ip) inside the lockout window, the one being made included. */
   private async isLockedOut(caseNumber: string, ip: string): Promise<boolean> {
     const since = new Date(Date.now() - PORTAL_AUTH.LOCKOUT_MINUTES * 60_000);
     const failures = await this.prisma.portalAuthAttempt.count({
       where: { caseNumber, ipAddress: ip, succeeded: false, attemptedAt: { gte: since } },
     });
-    return failures >= PORTAL_AUTH.MAX_ATTEMPTS;
+    return failures > PORTAL_AUTH.MAX_ATTEMPTS;
   }
 
   /** Resolve a bearer token to a live session, or throw the generic failure. */
@@ -338,15 +326,16 @@ export class PortalService {
     });
 
     if (!docCase) throw new PortalVerificationFailed('case_missing_on_view');
+    const firm = await this.firms.get(docCase.tenantId);
 
     // Staff preview (opts.preview) renders content regardless of client-portal activation — it exists to show
     // staff what the client WILL see, and reports portalActive so the UI can flag "not yet activated". The
     // client-facing path keeps the activation gate: a client never sees a case whose portal is not active.
-    if (!opts.preview && !isPortalAccessible({
+    if (!opts.preview && !(isOpen(firm) && isPortalAccessible({
       portalEnabledAt: docCase.portalEnabledAt,
       portalPhoneLast4: docCase.portalPhoneLast4,
       status: docCase.status,
-    })) {
+    }))) {
       throw new PortalVerificationFailed('portal_deactivated_mid_session');
     }
 
@@ -374,13 +363,13 @@ export class PortalService {
       })),
       // NOT_APPLICABLE/WAIVED map to null → dropped (nothing actionable for the client). The
       // delivered `status` is the 3-category client abstraction; reasons/storage refs stay excluded.
-      documents: docCase.documents.flatMap(d => {
+      documents: !firm.portal.showDocuments ? [] : docCase.documents.flatMap(d => {
         const status = toClientDocStatus(d.status);
         return status === null
           ? []
           : [{ id: d.id, name: d.name, status, receivedAt: d.receivedAt?.toISOString() ?? null }];
       }),
-      notes: docCase.caseNotes.map(n => ({
+      notes: !firm.portal.showUpdates ? [] : docCase.caseNotes.map(n => ({
         id: n.id,
         content: n.content,
         createdAt: n.createdAt.toISOString(),
