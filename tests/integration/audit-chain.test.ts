@@ -91,6 +91,7 @@ describe('audit chain integrity', () => {
     const lookup = asked.find(q => q.includes('"previousHash" ='))!;
 
     // Prisma sends strings as text. Compared as text, the column's index does not fit and the whole log is read.
+    // Which index a nearly empty table is read through is up to PostgreSQL; that the comparison fits one is not.
     const plan = await prisma.$transaction(async tx => {
       await tx.$executeRawUnsafe('SET LOCAL enable_seqscan = off');
       await tx.$executeRawUnsafe(`PREPARE audit_lookup(text, text) AS ${lookup}`);
@@ -98,7 +99,8 @@ describe('audit chain integrity', () => {
       await tx.$executeRawUnsafe('DEALLOCATE audit_lookup');
       return lines.map(l => l['QUERY PLAN']).join('\n');
     });
-    expect(plan).toMatch(/Index Cond: .*"previousHash"/);
+    expect(plan).toMatch(/"previousHash" = '0+'::character\(64\)/);
+    expect(plan).not.toMatch(/"previousHash"\)?::text/);
   });
 
   it('2b. a row holding dates, decimals and undefined keys verifies, and still shows tampering', async () => {

@@ -2,8 +2,9 @@
  * The speed limits, with 10,000 clients in one firm: a reply that takes too long, asks the database too
  * often or sends too much fails here before anyone waits for it.
  *
- * Time is the fastest of five, so a busy build machine does not fail it. The number of questions and the
- * size do not depend on the machine: one question per row, or a list sent whole, always shows.
+ * Time is the fastest of five on a machine with nothing else to do; SPEED_SLACK=3 allows three times as long
+ * where other tests run beside it. The number of questions and the size do not depend on the machine: one
+ * question per row, or a list sent whole, always shows.
  */
 import 'dotenv/config';
 import { randomUUID } from 'crypto';
@@ -17,7 +18,7 @@ const counting = new PrismaClient({ log: [{ emit: 'event', level: 'query' }] });
 counting.$on('query', () => { questions++; });
 global.__prisma = counting as unknown as PrismaClient; // the app takes this one, see src/db.ts
 
-const MS = 300, QUESTIONS = 30, KB = 300;
+const SLACK = Number(process.env.SPEED_SLACK ?? 1), MS = 300, QUESTIONS = 30, KB = 300;
 const DOCUMENTATION_EXECUTIVE = ['lead:view', 'doc:view', 'lead:receive:documentation'];
 
 let w: World;
@@ -102,6 +103,7 @@ describe('with 10,000 clients', () => {
       expect(reply.status).toBe(200);
     }
     const reached = { ms: Math.round(Math.min(...ms)), questions: asked, kb: Math.round(kb) }, allowed = { ms: MS, questions: QUESTIONS, kb: KB, ...limits };
+    allowed.ms *= SLACK;
     if (process.env.PRINT) console.log(`${who} ${path}: ${Object.values(reached).join(', ')}`);
     expect((['ms', 'questions', 'kb'] as const).filter((of) => reached[of] > allowed[of]).map((of) => `${of}: ${reached[of]}, allowed ${allowed[of]}`)).toEqual([]);
   }, 60_000);
