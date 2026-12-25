@@ -150,6 +150,9 @@ Without step 1 nobody can sign in between the two deploys: the old website shows
 - **What makes a device known.** The code itself, or a link that came by email (sign-up, invitation, new password). It
   lasts a year from the last sign-in. A new password forgets all of them; "Log out from all devices" does not.
 - **How long a sign-in lasts.** 30 days with "Keep me signed in", otherwise 12 hours. Sessions from before keep their 7 days.
+- **One email, several firms.** The password is compared with every account of the address (five at most). If it fits several
+  open ones, the website asks "Which firm?", after the code. A website that cannot ask opens the firm joined last. "Forgot
+  password" sends one letter for each firm.
 - **Undo.** `SIGN_IN_CODES=off` is enough. Nothing is stored in the database.
 
 ## RESOLVED — production deploy path now runs the seed automatically

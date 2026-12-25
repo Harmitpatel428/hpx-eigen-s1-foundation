@@ -85,7 +85,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     };
   }
 
-  const withFirm = { tenant: { select: { status: true, isActive: true, deletedAt: true } } } as const;
+  const withFirm = { tenant: { select: { name: true, status: true, isActive: true, deletedAt: true } } } as const;
   type Entrant = Prisma.UserGetPayload<{ include: typeof withFirm }>;
 
   /** The right password is not enough when the firm is closed or the account is disabled. */
@@ -94,29 +94,52 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     if (DISABLED_USER_STATUSES.includes(user.status)) throw new AccountDisabledError();
   }
 
+  /** The accounts that a sign-in may open now. When there is none, the first one says why. */
+  function openOnes(users: Entrant[]): Entrant[] {
+    const open = users.filter((user) => user.emailVerified && !firmIsClosed(user.tenant) && !DISABLED_USER_STATUSES.includes(user.status));
+    if (!open.length) mayEnter(users[0]);
+    return open;
+  }
+
   /** The person whom /login gave this token for its next step, as their account is now. */
-  async function waitingFor(step: 'code' | 'details', token: unknown) {
+  async function waitingFor(step: 'code' | 'with' | 'firm' | 'details', token: unknown) {
     const id = namedOwner(token);
     const user = id ? await prisma.user.findFirst({ where: { id, deletedAt: null }, include: withFirm }) : null;
     const claims = user && readToken(token, user, step);
     return user && claims ? { user, claims } : null;
   }
 
-  /** The last step of every sign-in with a password: ask for the details an older account lacks, or open the session. */
-  async function letIn(req: Request, res: Response, user: Entrant, { keep, proven, newDevice }: { keep: boolean; proven: boolean; newDevice: boolean }, canAsk: boolean) {
+  type How = { keep: boolean; proven: boolean; newDevice: boolean };
+
+  /** What the person chooses from when the password fits several firms. The one used last comes first. */
+  async function firmsOf(users: Entrant[], how: How) {
+    const sessions = await prisma.session.groupBy({ by: ['userId'], where: { userId: { in: users.map(({ id }) => id) }, impersonatedByUserId: null }, _max: { createdAt: true } });
+    const last = new Map(sessions.map(({ userId, _max }) => [userId, _max.createdAt]));
+    return users
+      .map((user) => ({ id: user.id, name: user.tenant.name, lastSignedIn: last.get(user.id) ?? null, token: tokenFor(user, 'firm', how), ...(how.proven && { device: tokenFor(user, 'device') }) }))
+      .sort((a, b) => Number(b.lastSignedIn) - Number(a.lastSignedIn));
+  }
+
+  /** The last step of every sign-in with a password: ask which firm, or for the details an older account lacks, or open the session. */
+  async function letIn(req: Request, res: Response, [user, ...others]: Entrant[], how: How, canAsk: boolean) {
+    if (others.length) return void res.json({ success: true, data: { firms: await firmsOf([user, ...others], how) } });
+    const { keep, proven, newDevice } = how;
     const missing = canAsk ? missingDetails(user) : [];
     res.json({
       success: true,
       data: missing.length
-        ? { missing, token: tokenFor(user, 'details', { keep, proven, newDevice }), firm: publicFirm(await firms.get(user.tenantId)) }
+        ? { missing, token: tokenFor(user, 'details', how), firm: publicFirm(await firms.get(user.tenantId)) }
         : await openSession(req, user.id, user.tenantId, 'USER_LOGIN', { keep, proven, payload: { newDevice } }),
     });
   }
 
-  const noteCode = (req: Request, user: Entrant, eventType: string, payload: Record<string, unknown> = {}) => auditService.log({
-    tenantId: user.tenantId, eventType, entityType: 'User', entityId: user.id, actorUserId: user.id, actorIp: req.ip, actorUserAgent: req.headers['user-agent'],
-    operation: 'SIGN_IN', payload,
-  });
+  /** In the history of every firm that the code can open. */
+  async function noteCode(req: Request, users: Entrant[], eventType: string, payload: Record<string, unknown> = {}) {
+    for (const user of users) await auditService.log({
+      tenantId: user.tenantId, eventType, entityType: 'User', entityId: user.id, actorUserId: user.id, actorIp: req.ip, actorUserAgent: req.headers['user-agent'],
+      operation: 'SIGN_IN', payload,
+    });
+  }
 
   /** The address on a "send me a letter" form, or null when it has had its three letters this hour. */
   async function askedFor(req: Request, letter: 'reset' | 'confirm'): Promise<string | null> {
@@ -254,22 +277,26 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       { key: `login-from:${addressOf(req)}`, most: 50, seconds: HOUR },
     ], { askFirst: underAttack });
 
-    const [id] = await accountsOf(prisma, email);
-    const user = id ? await prisma.user.findUnique({ where: { id }, include: withFirm }) : null;
-    const right = await bcrypt.compare(password, user?.password || NOBODY);
-    if (!user || !right) return void res.status(401).json(invalidCredentials);
+    // One address can have an account in several firms, each with its own password. Whoever the password fits is let in.
+    const accounts = await prisma.user.findMany({ where: { id: { in: await accountsOf(prisma, email) } }, include: withFirm, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }] });
+    const fits = await Promise.all((accounts.length ? accounts : [{ password: NOBODY }]).map((one) => bcrypt.compare(password, one.password || NOBODY)));
+    const right = accounts.filter((_, i) => fits[i]);
+    if (!right.length) return void res.status(401).json(invalidCredentials);
     await Promise.all([undo(), tries.undo(account)]);
 
-    mayEnter(user);
-    if (!user.emailVerified) {
-      return void res.status(403).json({ success: false, code: 'EMAIL_NOT_VERIFIED', message: 'Email address not verified. Check your inbox or request resend.', email: user.email, resendAvailable: true });
+    const open = openOnes(right);
+    if (!open.length) {
+      return void res.status(403).json({ success: false, code: 'EMAIL_NOT_VERIFIED', message: 'Email address not verified. Check your inbox or request resend.', email: right[0].email, resendAvailable: true });
     }
-    const canAsk = req.body.asks === true; // the website of this release says so; the one before knows neither of the steps below
-    const known = isKnownDevice(user, req.body.devices);
-    if (known || !codesAreOn()) return void await letIn(req, res, user, { keep: req.body.keep === true, proven: known, newDevice: !known }, canAsk);
+    const canAsk = req.body.asks === true; // the website of this release says so; the one before knows none of the steps below
+    const users = canAsk ? open : open.slice(0, 1);
+    const [user, ...others] = users;
+    const known = users.every((one) => isKnownDevice(one, req.body.devices));
+    if (known || !codesAreOn()) return void await letIn(req, res, users, { keep: req.body.keep === true, proven: known, newDevice: !known }, canAsk);
     if (!canAsk) throw new AppException('CODE_NEEDED', 'Reload this page, then sign in again. We send a code to your email on every new device.', RetryTag.USER_ACTION_REQUIRED, 403);
-    const token = await sendCode(user, await firms.get(user.tenantId));
-    await noteCode(req, user, 'SIGN_IN_CODE_SENT');
+    // With several firms the letter comes from HPX Eigen, and nothing names a firm before the code is typed.
+    const token = await sendCode(user, others.length ? undefined : await firms.get(user.tenantId), others);
+    await noteCode(req, users, 'SIGN_IN_CODE_SENT');
     res.json({ success: true, data: { codeSent: true, token } });
   });
 
@@ -281,13 +308,25 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     const waiting = await waitingFor('code', req.body.token);
     if (!waiting) throw codeGone();
     const { user, claims } = waiting;
-    mayEnter(user);
+    const others = await Promise.all((claims.others as string[] ?? []).map((token) => waitingFor('with', token)));
+    const users = openOnes([user, ...others.flatMap((other) => other?.user ?? [])]);
+    if (!users.length) throw codeGone();
     const answer = await checkCode(user, claims.jti!, typed);
     if (answer !== 'right') {
-      await noteCode(req, user, 'SIGN_IN_CODE_REFUSED', { triesLeft: answer });
+      await noteCode(req, users, 'SIGN_IN_CODE_REFUSED', { triesLeft: answer });
       throw answer ? wrongCode(answer) : codeGone();
     }
-    await letIn(req, res, user, { keep: req.body.keep === true, proven: true, newDevice: true }, true);
+    await letIn(req, res, users, { keep: req.body.keep === true, proven: true, newDevice: true }, true);
+  });
+
+  // ─── POST /api/auth/login/firm ────────────────────────────────────
+  // The choice, for someone whose password fits several firms. Its token comes from the steps above, one for each firm.
+  router.post('/login/firm', async (req: Request, res: Response) => {
+    const waiting = await waitingFor('firm', req.body.token);
+    if (!waiting) throw new AuthenticationFailedError();
+    const { user, claims: { keep, proven, newDevice } } = waiting;
+    mayEnter(user);
+    await letIn(req, res, [user], { keep, proven, newDevice }, true);
   });
 
   // ─── POST /api/auth/complete-details ──────────────────────────────
@@ -436,13 +475,14 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     res.json({ message: 'If email exists, reset link sent' });
     if (!email) return;
     void inBackground('reset', async () => {
-      const [id] = await accountsOf(prisma, email);
-      if (!id) return;
-      const user = await prisma.user.findUniqueOrThrow({ where: { id }, select: { id: true, email: true, tenantId: true } });
-      await prisma.passwordResetToken.updateMany({ where: { userId: id, status: 'PENDING' }, data: { status: 'REVOKED', revokedAt: new Date() } });
-      const token = tokenService.generateToken();
-      await prisma.passwordResetToken.create({ data: { userId: id, tokenHash: tokenService.hashToken(token), expiresAt: new Date(Date.now() + 15 * 60 * 1000), status: 'PENDING' } });
-      await emailService.sendPasswordResetEmail(user.email, token, await firms.get(user.tenantId));
+      const users = await prisma.user.findMany({ where: { id: { in: await accountsOf(prisma, email) } }, select: { id: true, email: true, tenantId: true } });
+      // One letter for each firm. A letter that fails does not hold up the others.
+      await Promise.all(users.map((user) => inBackground('reset', async () => {
+        await prisma.passwordResetToken.updateMany({ where: { userId: user.id, status: 'PENDING' }, data: { status: 'REVOKED', revokedAt: new Date() } });
+        const token = tokenService.generateToken();
+        await prisma.passwordResetToken.create({ data: { userId: user.id, tokenHash: tokenService.hashToken(token), expiresAt: new Date(Date.now() + 15 * 60 * 1000), status: 'PENDING' } });
+        await emailService.sendPasswordResetEmail(user.email, token, await firms.get(user.tenantId), users.length > 1);
+      })));
     });
   });
 

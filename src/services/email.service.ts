@@ -142,10 +142,11 @@ export class EmailService {
     });
   }
 
-  async sendPasswordResetEmail(to: string, token: string, firm?: Firm): Promise<void> {
+  /** `oneOfMany`: this address has an account in other firms too, and each gets its own letter. */
+  async sendPasswordResetEmail(to: string, token: string, firm?: Firm, oneOfMany = false): Promise<void> {
     await deliver({
       to, firm, subject: 'Choose a new password', title: 'Choose a new password', log: 'Password Reset URL',
-      lines: ['Open this link to choose a new password for your account.'],
+      lines: ['Open this link to choose a new password for your account.', ...(oneOfMany && firm ? [`This is for your account at ${firm.name}. Your other firms keep their own password.`] : [])],
       button: { label: 'Choose a new password', url: `${site()}/reset-password?token=${token}` },
       small: ['The link works for 15 minutes.', 'If you did not ask for this, ignore it. Your password stays the same.'],
     });

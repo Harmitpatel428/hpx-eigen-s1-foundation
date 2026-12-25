@@ -14,7 +14,7 @@ import OrgInitService from './OrgInitService';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type Db = PrismaClient | Prisma.TransactionClient;
-/** Older accounts were stored with the capitals their owner typed. Newest first: one address can have an account in two firms, and sign-in opens the one joined last. */
+/** Older accounts were stored with the capitals their owner typed. Newest first: one address can have an account in several firms, and a website that cannot ask which one opens the one joined last. */
 export async function accountsOf(db: Db, email: string): Promise<string[]> {
   const rows = await db.$queryRaw<{ id: string }[]>`SELECT id FROM "User" WHERE lower(email) = ${email} AND "deletedAt" IS NULL ORDER BY "createdAt" DESC, id LIMIT 5`;
   return rows.map((row) => row.id);
