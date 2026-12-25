@@ -2,8 +2,9 @@
  * A "deal" on Overview and Pipeline is a lead. This is the only definition: the figures (GET /dashboard/metrics)
  * and the lists their cards open (GET /leads?deal=) both use it, so they cannot disagree.
  *
- * - won:  Documentation accepted the lead's handoff (DocCase.handoffState ACCEPTED, dated acceptedAt).
- *         A case returned to Sales leaves ACCEPTED, so its lead is an open deal again.
+ * - won:  Documentation accepted the lead's handoff (DocCase.handoffState ACCEPTED, dated acceptedAt), or opened
+ *         the case itself, so there was no handoff to accept (NONE, dated createdAt).
+ *         A case returned to Sales leaves both states, so its lead is an open deal again.
  * - lost: moved to Disqualified and not won.
  * - open: neither. Its value is Lead.expectedValue, where 0 (the column default) means "not entered".
  */
@@ -15,20 +16,27 @@ export type DealFilter = (typeof DEAL_FILTERS)[number];
 /** won, lost and closed cover this many days. */
 export const DEAL_WINDOW_DAYS = 90;
 
-/** The handoff that makes a lead a won deal. */
-export const acceptedCase = { deletedAt: null, handoffState: HandoffState.ACCEPTED } satisfies Prisma.DocCaseWhereInput;
+/** The case that makes a lead a won deal. */
+export const wonCase = { deletedAt: null, handoffState: { in: [HandoffState.ACCEPTED, HandoffState.NONE] } } satisfies Prisma.DocCaseWhereInput;
+
+/** When the case made its lead a won deal; null when it did not. */
+export const wonAt = (c: { handoffState: HandoffState; acceptedAt: Date | null; createdAt: Date }): Date | null =>
+  c.handoffState === HandoffState.ACCEPTED ? c.acceptedAt : c.handoffState === HandoffState.NONE ? c.createdAt : null;
 
 /** Lead filter for a deal state. AND it with the caller's tenant and scope; it carries neither. */
 export function dealWhere(filter: DealFilter, now = new Date()): Prisma.LeadWhereInput {
   const since = new Date(now.getTime() - DEAL_WINDOW_DAYS * 86_400_000);
   const open: Prisma.LeadWhereInput = {
     stage: { notIn: [LeadStage.DISQUALIFIED, LeadStage.CONVERTED] }, // CONVERTED: legacy stage, already closed
-    docCases: { none: acceptedCase },
+    docCases: { none: wonCase },
   };
-  const won: Prisma.LeadWhereInput = { docCases: { some: { ...acceptedCase, acceptedAt: { gte: since } } } };
+  const won: Prisma.LeadWhereInput = { docCases: { some: { deletedAt: null, OR: [
+    { handoffState: HandoffState.ACCEPTED, acceptedAt: { gte: since } },
+    { handoffState: HandoffState.NONE, createdAt: { gte: since } },
+  ] } } };
   const lost: Prisma.LeadWhereInput = {
     stage: LeadStage.DISQUALIFIED,
-    docCases: { none: acceptedCase },
+    docCases: { none: wonCase },
     OR: [
       { leadActivities: { some: {
         type: LeadActivityType.STAGE_CHANGE, deletedAt: null, createdAt: { gte: since },

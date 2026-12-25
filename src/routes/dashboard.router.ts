@@ -4,7 +4,7 @@ import { permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.m
 import { leadOwnerFilter } from '../utils/lead-scope.helper';
 import { buildAssigneeConjuncts } from '../utils/scope.helper';
 import { ValidationError } from '../types/exceptions';
-import { acceptedCase, dealWhere } from '../utils/deal.helper';
+import { dealWhere, wonAt, wonCase } from '../utils/deal.helper';
 import { clientJourneys } from '../services/client-journeys.service';
 import { clientLine } from '../services/client-line.service';
 
@@ -53,7 +53,7 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
         // ponytail: averaged in app over the 90-day won rows; move to SQL if that set gets large.
         prisma.lead.findMany({
           where: deals('won'),
-          select: { createdAt: true, expectedValue: true, docCases: { where: acceptedCase, orderBy: { acceptedAt: 'asc' }, select: { acceptedAt: true } } },
+          select: { createdAt: true, expectedValue: true, docCases: { where: wonCase, select: { handoffState: true, acceptedAt: true, createdAt: true } } },
         }),
         prisma.lead.count({ where: deals('lost') }),
         // ponytail: one small row per open deal, averaged in app; move to SQL if open deals reach tens of thousands.
@@ -67,7 +67,7 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
 
       const wonCount = won.length;
       const closed = wonCount + lostCount;
-      const wonMs = won.reduce((sum, l) => sum + (l.docCases[0].acceptedAt!.getTime() - l.createdAt.getTime()), 0);
+      const wonMs = won.reduce((sum, l) => sum + (wonAt(l.docCases[0])!.getTime() - l.createdAt.getTime()), 0);
 
       // In its stage since the last move, or since creation when it never moved.
       const movedAt = new Map(lastMoves.map(a => [a.leadId, a._max.createdAt]));

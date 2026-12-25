@@ -175,6 +175,26 @@ describe('GET /dashboard/metrics', () => {
   });
 });
 
+describe('a case that Documentation opened itself', () => {
+  it('is won from the day it was opened, until it goes back to Sales', async () => {
+    const t = await mkTenant();
+    const boss = await mkActor(t, SALES, true);
+    const opened = async (created: number, day: number, d: Partial<Prisma.LeadUncheckedCreateInput> = {}, c: Partial<Prisma.DocCaseUncheckedCreateInput> = {}) =>
+      prisma.docCase.create({ data: { tenantId: t.id, leadId: (await mkLead(t.id, { createdAt: ago(created), ...d })).id, createdBy: uid(), createdAt: ago(day), ...c } });
+    await mkLead(t.id, { expectedValue: 50 });
+    await opened(12, 2, { expectedValue: 700 });
+    await opened(24, 4, { stage: LeadStage.DISQUALIFIED }); // won, so not lost: the same as after an accepted handoff
+    await opened(200, 120); // won before the window
+    await opened(30, 20, { expectedValue: 5 }, { status: 'RETURNED', handoffState: 'RETURNED', returnedAt: ago(1) });
+
+    const d = (await get('/dashboard/metrics', boss.token)).body.data;
+    expect([d.activeDeals, d.pipelineValue, d.wonCount, d.wonValue, d.lostCount, d.avgVelocityDays]).toEqual([2, 55, 2, 700, 0, 15]);
+    for (const [deal, n] of [['open', 2], ['won', 2], ['lost', 0], ['closed', 2]]) {
+      expect([deal, (await get(`/leads?deal=${deal}`, boss.token)).body.total]).toEqual([deal, n]);
+    }
+  });
+});
+
 describe('a card and the list it opens agree', () => {
   it.each(['admin', 'exec'])('%s: every deal filter totals to its card, in the list and the stage counts', async (who) => {
     const { token } = who === 'admin' ? admin : exec;

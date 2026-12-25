@@ -5,9 +5,9 @@
  * Two moves leave no date: an import that overwrites a stage, and a case turning Ready (or back to Active).
  * Such a step is sent as `undated`: the client stood there by that time, and nobody recorded since when.
  */
-import { DocCaseStatus, DocEventType, HandoffState, LeadActivityType, LeadStage, Prisma, PrismaClient, ProcessHandoffState } from '@prisma/client';
+import { DocCaseStatus, DocEventType, LeadActivityType, LeadStage, Prisma, PrismaClient, ProcessHandoffState } from '@prisma/client';
 import type { AuthenticatedRequest } from '../middleware/auth.middleware';
-import { DEAL_WINDOW_DAYS, dealWhere } from '../utils/deal.helper';
+import { DEAL_WINDOW_DAYS, dealWhere, wonAt } from '../utils/deal.helper';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { leadOwnerFilter } from '../utils/lead-scope.helper';
 import { handedToProcessWhere, processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
@@ -124,13 +124,13 @@ export async function clientJourneys(prisma: PrismaClient, user: AuthenticatedRe
   const { tenantId } = user;
   const since = new Date(now.getTime() - DEAL_WINDOW_DAYS * DAY);
 
-  /** In progress, or finished or sent back to Sales inside the window. */
+  /** In progress, or opened, finished or sent back to Sales inside the window. */
   const current: Prisma.DocCaseWhereInput = {
     deletedAt: null,
     OR: [
       { status: { in: [...IN_DOCUMENTATION, ...AT_THE_CROSSING] as DocCaseStatus[] } },
       { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } },
-      { acceptedAt: { gte: since } }, { processCompletedAt: { gte: since } }, { closedAt: { gte: since } }, { returnedAt: { gte: since } },
+      { createdAt: { gte: since } }, { acceptedAt: { gte: since } }, { processCompletedAt: { gte: since } }, { closedAt: { gte: since } }, { returnedAt: { gte: since } },
     ],
   };
   const lost = dealWhere('lost', now);
@@ -169,7 +169,7 @@ export async function clientJourneys(prisma: PrismaClient, user: AuthenticatedRe
     const full = pathOf(s, moves, s.case ? eventsOf.get(s.case.id) ?? [] : [], sees, now);
     if (full.length === 0) continue;
     const ago = (d: Date) => Math.round(((now.getTime() - d.getTime()) / DAY) * 10) / 10;
-    const won = s.sales && s.case?.handoffState === HandoffState.ACCEPTED && s.case.acceptedAt && s.case.acceptedAt >= since ? ago(s.case.acceptedAt) : undefined;
+    const winDay = s.sales && s.case ? wonAt(s.case) : null, won = winDay && winDay >= since ? ago(winDay) : undefined;
     // What came before the window is one step: where the client stood when it began. Won journeys keep their start.
     const first = won === undefined ? Math.max(0, full.filter(p => p[0] >= DEAL_WINDOW_DAYS).length - 1) : 0;
     const path = full.slice(first);
