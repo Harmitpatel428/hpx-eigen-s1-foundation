@@ -25,6 +25,14 @@ describe('signing in', () => {
     for (let i = 0; i < 8; i++) expect((await signIn(i % 2 ? email.toLowerCase() : ` ${email.toUpperCase()} `, PASSWORD, from)).status).toBe(200);
   });
 
+  it('opens the firm that was joined last when one address has an account in two firms', async () => {
+    const email = `${crypto.randomUUID()}@firm.test`;
+    const [newer, older] = [await someone({ email }), await w.staff(await w.firm('An Older Firm'), [], { email })];
+    await w.prisma.user.update({ where: { id: older.id }, data: { createdAt: new Date('2026-01-01') } });
+    const { body } = await signIn(email);
+    expect((await w.prisma.session.findUniqueOrThrow({ where: { id: body.data.sessionId } })).userId).toBe(newer.id);
+  });
+
   it('remembers from where, for the list of signed-in devices', async () => {
     const { email } = await someone();
     const { body } = await w.call('POST', '/auth/login', { body: { email, password: PASSWORD }, from: '203.0.113.9', headers: { 'user-agent': 'Test Phone' } });
