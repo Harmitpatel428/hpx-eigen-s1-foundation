@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { PaymentService } from '../services/payment.service';
 import { ValidationError } from '../types/exceptions';
 import { parentLeadScope } from '../utils/lead-scope.helper';
+import { parsePiece } from '../utils/piece.helper';
 import { parseUuid } from '../domain/billing';
 
 export function createPaymentsRouter(prisma: PrismaClient): Router {
@@ -13,6 +14,7 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
   router.use(authMiddleware);
 
   // ─── GET /api/v1/payments ───────────────────────────────────────────
+  // ?limit=100&after=<next> is one piece of the list.
   router.get('/', permissionMiddleware('payment:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const user = (req as AuthenticatedRequest).user;
@@ -21,6 +23,11 @@ export function createPaymentsRouter(prisma: PrismaClient): Router {
         return;
       }
       const { userId, tenantId } = user;
+      const piece = parsePiece(req.query);
+      if (piece) {
+        res.json(await paymentService.pagePayments({ tenantId, userId }, piece, await parentLeadScope(user, prisma)));
+        return;
+      }
       const method = req.query.method as PaymentMethod | undefined;
       const invoiceId = req.query.invoiceId ? parseUuid(req.query.invoiceId, 'invoiceId') : undefined;
 

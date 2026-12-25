@@ -45,9 +45,10 @@ export class AuditService {
     if (newest.length === 0) return null; // genesis: no rows yet
 
     const tip = newest[0].currentHash;
+    // ::char(64) is the column's own type. Sent as plain text, the index would not fit and every write would read the whole log.
     const successor = await tx.$queryRaw<{ one: number }[]>`
       SELECT 1 AS one FROM "AuditLog"
-      WHERE "tenantId" = ${tenantId}::uuid AND "previousHash" = ${tip}
+      WHERE "tenantId" = ${tenantId}::uuid AND "previousHash" = ${tip}::char(64)
       LIMIT 1
     `;
     if (successor.length === 0) return tip; // confirmed tip

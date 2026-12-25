@@ -3,6 +3,7 @@ import { AuditService } from './audit.service';
 import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { BILLING_TX, lockInvoice, shownBillingName, UserContext } from './invoice.service';
 import { orNotFound } from '../utils/atomic-scope';
+import { cutPiece, NEWEST_FIRST, Piece, pieceOf } from '../utils/piece.helper';
 import {
   formatInr, isFutureDay, parseDay, parseMoney, parseText, parseUuid, sameAsStored, SAVED_DIFFERENTLY, settle, statusWords, today, utcDay,
 } from '../domain/billing';
@@ -185,10 +186,22 @@ export class PaymentService {
         invoiceId: filters?.invoiceId,
         method: filters?.method,
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: NEWEST_FIRST,
       include: INCLUDE,
     });
     return payments.map(view);
+  }
+
+  /** One piece of the list. */
+  async pagePayments(ctx: UserContext, piece: Piece, leadScope: Prisma.OpportunityWhereInput = {}) {
+    const { take, where } = pieceOf(piece);
+    const rows = await this.prisma.payment.findMany({
+      where: { AND: [where], tenantId: ctx.tenantId, deletedAt: { equals: null }, ...viaInvoice(leadScope) },
+      orderBy: NEWEST_FIRST,
+      take,
+      include: INCLUDE,
+    });
+    return cutPiece(rows, piece, view);
   }
 
   async getPaymentById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}) {

@@ -75,6 +75,32 @@ describe('audit chain integrity', () => {
     expect(records[2].previousHash).toBe(records[1].currentHash);
   });
 
+  it('2a. every write finds the end of the chain through the index, however long the log', async () => {
+    const tid = tenantId();
+    tenants.push(tid);
+    await seedTenant(tid);
+
+    const asked: string[] = [];
+    const client = new PrismaClient({ log: [{ emit: 'event', level: 'query' }] });
+    client.$on('query', e => { asked.push(e.query); });
+    try {
+      for (const entityId of ['1', '2']) {
+        await new AuditService(client).log({ tenantId: tid, eventType: 'TEST', entityType: 'Test', entityId, operation: 'CREATE', payload: {} });
+      }
+    } finally { await client.$disconnect(); }
+    const lookup = asked.find(q => q.includes('"previousHash" ='))!;
+
+    // Prisma sends strings as text. Compared as text, the column's index does not fit and the whole log is read.
+    const plan = await prisma.$transaction(async tx => {
+      await tx.$executeRawUnsafe('SET LOCAL enable_seqscan = off');
+      await tx.$executeRawUnsafe(`PREPARE audit_lookup(text, text) AS ${lookup}`);
+      const lines = await tx.$queryRawUnsafe<Array<Record<string, string>>>(`EXPLAIN EXECUTE audit_lookup('${tid}', '${'0'.repeat(64)}')`);
+      await tx.$executeRawUnsafe('DEALLOCATE audit_lookup');
+      return lines.map(l => l['QUERY PLAN']).join('\n');
+    });
+    expect(plan).toMatch(/Index Cond: .*"previousHash"/);
+  });
+
   it('2b. a row holding dates, decimals and undefined keys verifies, and still shows tampering', async () => {
     const tid = tenantId();
     tenants.push(tid);

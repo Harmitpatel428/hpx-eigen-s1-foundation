@@ -2,6 +2,7 @@ import { PrismaClient, InvoiceStatus, Prisma } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { orNotFound } from '../utils/atomic-scope';
+import { cutPiece, NEWEST_FIRST, Piece, pieceOf } from '../utils/piece.helper';
 import {
   parseBillingName, parseDay, parseMoney, parsePercent, parseText, parseUuid,
   sameAsStored, SAVED_DIFFERENTLY, settle, statusWords, today, totals, usableName, utcDay,
@@ -31,6 +32,13 @@ const INCLUDE = {
 
 type InvoiceRow = Prisma.InvoiceGetPayload<{ include: typeof INCLUDE }>;
 
+/** What the list and the PDF print of the client, and the payments the money is worked out from. */
+const PRINTED = { select: { firstName: true, lastName: true, company: true } };
+const PIECE_INCLUDE = {
+  opportunity: { select: { title: true, lead: PRINTED, contact: PRINTED } },
+  payments: { where: { deletedAt: { equals: null } }, select: { amount: true, status: true } },
+} satisfies Prisma.InvoiceInclude;
+
 /** The name both screens print: the stored one, else (rows older than the column) the client's company. */
 export const shownBillingName = (invoice: {
   billingName: string | null;
@@ -38,7 +46,7 @@ export const shownBillingName = (invoice: {
 }) => invoice.billingName ?? usableName(invoice.opportunity.lead.company) ?? null;
 
 /** The invoice plus its worked-out status and money. */
-function withMoney(invoice: InvoiceRow) {
+function withMoney<T extends InvoiceRow | Prisma.InvoiceGetPayload<{ include: typeof PIECE_INCLUDE }>>(invoice: T) {
   const money = settle(invoice);
   return {
     ...invoice,
@@ -310,15 +318,70 @@ export class InvoiceService {
         opportunity: { is: leadScope },
         opportunityId: filters?.opportunityId,
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: NEWEST_FIRST,
       include: INCLUDE,
     });
 
-    // ponytail: status is worked out, so it is filtered here; the list is not paginated.
+    // The whole list: only for websites opened before pageInvoices existed. Status is worked out, so it is filtered here.
     return invoices
       .map(withMoney)
       .filter(i => !filters?.status || i.status === filters.status)
       .map(({ payments: _payments, ...invoice }) => invoice);
+  }
+
+  /** One piece of the list, with only what is shown and printed of the client. */
+  async pageInvoices(ctx: UserContext, piece: Piece, leadScope: Prisma.OpportunityWhereInput = {}) {
+    const { take, where } = pieceOf(piece);
+    const rows = await this.prisma.invoice.findMany({
+      where: { AND: [where], tenantId: ctx.tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } },
+      orderBy: NEWEST_FIRST,
+      take,
+      include: PIECE_INCLUDE,
+    });
+    return cutPiece(rows, piece, (row) => {
+      const { payments: _payments, ...invoice } = withMoney(row);
+      return invoice;
+    });
+  }
+
+  /**
+   * The invoices a payment can be recorded against: sent, part-paid and overdue ones with money owing.
+   * The database adds the payments up, because most invoices of an old firm are paid; settle() has the last word on each.
+   */
+  async listOwing({ tenantId }: UserContext, leadScope: Prisma.OpportunityWhereInput = {}) {
+    // {} is the Organization Admin. For everyone else only invoices the list would show them are looked at.
+    const own = Object.keys(leadScope).length === 0 ? null : (await this.prisma.invoice.findMany({
+      where: { tenantId, deletedAt: { equals: null }, opportunity: { is: leadScope } },
+      select: { id: true },
+    })).map(i => i.id);
+
+    const rows = await this.prisma.$queryRaw<Array<{
+      id: string; invoiceNumber: string | null; billingName: string | null; status: InvoiceStatus;
+      totalAmount: Prisma.Decimal; dueDate: Date | null; company: string | null; paid: Prisma.Decimal;
+    }>>`
+      SELECT i.id, i."invoiceNumber", i."billingName", i.status, i."totalAmount", i."dueDate", l.company, COALESCE(p.paid, 0) AS paid
+      FROM "Invoice" i
+      JOIN "Opportunity" o ON o.id = i."opportunityId"
+      JOIN "Lead" l ON l.id = o."leadId"
+      LEFT JOIN (
+        SELECT "invoiceId", sum(amount) AS paid FROM "Payment"
+        WHERE "tenantId" = ${tenantId}::uuid AND status = 'RECEIVED' AND "deletedAt" IS NULL GROUP BY 1
+      ) p ON p."invoiceId" = i.id
+      WHERE i."tenantId" = ${tenantId}::uuid AND i."deletedAt" IS NULL AND i.status <> 'CANCELLED'
+        AND i."totalAmount" > COALESCE(p.paid, 0) AND (${own === null} OR i.id = ANY(${own ?? []}::uuid[]))
+      ORDER BY i."createdAt" DESC, i.id DESC`;
+
+    return rows.flatMap(({ company, paid, dueDate, ...row }) => {
+      const money = settle({ ...row, dueDate, payments: [{ amount: paid, status: 'RECEIVED' }] });
+      if (money.status === InvoiceStatus.DRAFT) return [];
+      return [{
+        ...row,
+        status: money.status,
+        paidAmount: money.paidAmount.toFixed(2),
+        balance: money.balance.toFixed(2),
+        billingName: shownBillingName({ billingName: row.billingName, opportunity: { lead: { company } } }),
+      }];
+    });
   }
 
   async getInvoiceById(ctx: UserContext, id: string, leadScope: Prisma.OpportunityWhereInput = {}) {

@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { InvoiceService } from '../services/invoice.service';
 import { ValidationError } from '../types/exceptions';
 import { parentLeadScope } from '../utils/lead-scope.helper';
+import { parsePiece } from '../utils/piece.helper';
 import { parseUuid } from '../domain/billing';
 
 export function createInvoicesRouter(prisma: PrismaClient): Router {
@@ -13,6 +14,7 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
   router.use(authMiddleware);
 
   // ─── GET /api/v1/invoices ───────────────────────────────────────────
+  // ?limit=100&after=<next> is one piece of the list; ?owing=true is every invoice a payment can be recorded against.
   router.get('/', permissionMiddleware('invoice:view'), async (req: Request, res: Response, next: NextFunction) => {
     try {
       const user = (req as AuthenticatedRequest).user;
@@ -21,6 +23,15 @@ export function createInvoicesRouter(prisma: PrismaClient): Router {
         return;
       }
       const { userId, tenantId } = user;
+      const piece = parsePiece(req.query);
+      if (piece) {
+        res.json(await invoiceService.pageInvoices({ tenantId, userId }, piece, await parentLeadScope(user, prisma)));
+        return;
+      }
+      if (req.query.owing === 'true') {
+        res.json({ data: await invoiceService.listOwing({ tenantId, userId }, await parentLeadScope(user, prisma)) });
+        return;
+      }
       const status = req.query.status as InvoiceStatus | undefined;
       const opportunityId = req.query.opportunityId ? parseUuid(req.query.opportunityId, 'opportunityId') : undefined;
 
