@@ -133,6 +133,21 @@ created: at signup, or by the seed for an organisation that lacks it.
 - If an organisation has no full admin left, a seed run with `SEED_ADMIN_EMAILS`
   restores Organization Admin.
 
+## (h0) Before the release that brings the limits: does the server see the visitor's own address?
+
+Sign-in, sign-up, "Forgot password" and the client page count wrong tries per address. The server learns the address from
+`TRUST_PROXY_HOPS` (Render → Environment). If it is missing or too low, everybody shares the address of a proxy, and some
+wrong passwords (17 in an hour, from all firms together) make everybody wait. If it is too high, an attacker can invent an address for every try.
+
+Check it on the version that runs now. Sign in to the live site, then run this in the database console. It only reads:
+
+```sql
+SELECT "actorIp", count(*) FROM "AuditLog" WHERE "createdAt" > now() - interval '1 day' GROUP BY 1 ORDER BY 2 DESC LIMIT 20;
+```
+
+Your own address (search the web for "what is my IP") must be in the list. If only addresses you do not know are there,
+raise the number by one, sign in again and look again. The route is visitor → Vercel → Render, so 1 is probably too low.
+
 ## (h) Sign-in codes
 
 A device that is new to someone needs a 6-digit code from their email. The website of the release before cannot ask for
