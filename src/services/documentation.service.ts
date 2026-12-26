@@ -90,7 +90,12 @@ function calcProgress(docs: Array<{
     d.isMandatory && ['APPROVED', 'MANAGER_APPROVED', 'WAIVED'].includes(d.status)
   ).length;
   const completionPercent = totalDocs > 0 ? Math.round((approvedDocs / totalDocs) * 100) : 0;
-  const isReady           = mandatoryDocs === 0 || mandatoryApproved >= mandatoryDocs;
+  // Ready = nothing still owed. With no paper marked mandatory, every paper is owed; a case with none
+  // that apply, or with a rejected one, is not ready. The manager override is the way past this.
+  const owed    = mandatoryDocs > 0 ? active.filter(d => d.isMandatory) : active;
+  const isReady = rejectedDocs === 0 && owed.length > 0 && owed.every(d =>
+    ['APPROVED', 'MANAGER_APPROVED', 'WAIVED'].includes(d.status)
+  );
 
   return { totalDocs, receivedDocs, verifiedDocs, approvedDocs, rejectedDocs, mandatoryDocs, mandatoryApproved, completionPercent, isReady };
 }
@@ -1697,7 +1702,7 @@ export class DocumentationService {
     const result = await this.prisma.$transaction(async (tx) => {
       const docCase = await tx.docCase.findFirst({
         where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null },
-        select: { status: true, processHandoffState: true, isReady: true },
+        select: { status: true, processHandoffState: true },
       });
       if (!docCase) throw new ResourceNotFoundError();
 
@@ -1705,13 +1710,21 @@ export class DocumentationService {
       const check = canProcessTransition('TRANSFER', docCase.status, docCase.processHandoffState);
       if (!check.allowed) throw new BusinessRuleViolationError(check.reason);
 
-      // Readiness: all mandatory docs approved, OR a manager override exists.
-      if (!docCase.isReady) {
+      // Readiness is worked out from the papers now, not from the saved flag, OR a manager override exists.
+      const papers = await tx.docCaseDocument.findMany({
+        where: { caseId, tenantId: ctx.tenantId },
+        select: { isMandatory: true, status: true, deletedAt: true },
+      });
+      if (!calcProgress(papers).isReady) {
         const override = await tx.docManagerOverride.findFirst({
           where: { caseId, tenantId: ctx.tenantId },
           orderBy: { allowedAt: 'desc' },
         });
-        if (!override) throw new BusinessRuleViolationError('Case is not ready for Process and has no manager override.');
+        if (!override) {
+          // A case saved as ready under the old rule is put right here, so the screen offers the override.
+          await this._recalcAndUpdateCase(tx, caseId, ctx.tenantId);
+          return 'NOT_READY' as const; // thrown after the commit, so the correction stays
+        }
       }
 
       const now = new Date();
@@ -1755,6 +1768,7 @@ export class DocumentationService {
 
       return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
     });
+    if (result === 'NOT_READY') throw new BusinessRuleViolationError('Case is not ready for Process and has no manager override.');
 
     // Post-commit, best-effort: tell the Process side a case entered the queue. Assigned exec if
     // pre-assigned, else the Process Manager pool. Never blocks or rolls back the transfer.

@@ -98,6 +98,8 @@ async function createCase(status: DocCaseStatus = DocCaseStatus.ACTIVE, isReady 
       tenantId: TENANT_ID, leadId: lead.id,
       caseNumber: `HPX-${crypto.randomUUID().slice(0, 4).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`,
       status, isReady, createdBy: ADMIN_ID,
+      // Sending to Process reads the papers, not the flag, so a ready case has an approved one.
+      ...(isReady && { documents: { create: { tenantId: TENANT_ID, name: 'PAN Card', status: 'APPROVED', isMandatory: true } } }),
     },
   });
 }

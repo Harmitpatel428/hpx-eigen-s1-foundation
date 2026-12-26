@@ -81,7 +81,7 @@ beforeAll(async () => {
   const editRole = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'RG Editor', isSystem: true } });
   // doc:verify is required to approve/reject via /status (D1); this suite drives those
   // transitions to exercise recalc, so the fixture holds both capabilities.
-  for (const s of ['doc:edit', 'doc:verify']) await grant(editRole.id, s);
+  for (const s of ['doc:edit', 'doc:verify', 'doc:transfer']) await grant(editRole.id, s);
   await prisma.userRole.create({ data: { userId: USER_ID, roleId: editRole.id, scopeType: ScopeType.ORGANIZATION } });
   editToken = await makeSession(USER_ID, TENANT_ID);
 
@@ -93,6 +93,7 @@ afterAll(async () => {
   await prisma.docCaseEvent.deleteMany({ where: { tenantId: TENANT_ID } });
   await prisma.auditLog.deleteMany({ where: { tenantId: TENANT_ID } });
   await prisma.docCaseDocument.deleteMany({ where: { case: { tenantId: TENANT_ID } } });
+  await prisma.docManagerOverride.deleteMany({ where: { tenantId: TENANT_ID } });
   await prisma.docCase.deleteMany({ where: { tenantId: TENANT_ID } });
   await prisma.lead.deleteMany({ where: { tenantId: TENANT_ID } });
   await prisma.userRole.deleteMany({ where: { user: { tenantId: TENANT_ID } } });
@@ -170,6 +171,74 @@ describe('Case recalc guard — RECALC_MUTABLE statuses', () => {
     expect(updated.isReady).toBe(false);
     expect(updated.mandatoryDocs).toBe(2);
     expect(updated.mandatoryApproved).toBe(1);
+  });
+});
+
+// A file is ready only when nothing on it is still owed. "Nothing is marked mandatory" used to mean ready.
+describe('Case recalc guard — what "ready" means', () => {
+  /** Adds one paper that is still owed and receives it, which recalculates the case. */
+  async function receiveOnePaper(caseId: string, isMandatory: boolean) {
+    const req = await createRequirement(caseId, TENANT_ID, 'PENDING_COLLECTION', isMandatory);
+    expect((await patchStatus(req.id, editToken, { status: 'UNDER_VERIFICATION' })).status).toBe(200);
+    return { req, updated: await prisma.docCase.findUniqueOrThrow({ where: { id: caseId } }) };
+  }
+  async function approve(caseId: string, requirementId: string) {
+    await prisma.document.create({
+      data: { tenantId: TENANT_ID, caseId, requirementId, category: 'REQUIREMENT', name: 'PAN Card', originalFilename: 'pan.pdf', storageKey: `test/${requirementId}`, mimeType: 'application/pdf', sizeBytes: 1024, sourceChannel: 'EMAIL', uploadedByParty: 'FIRM' },
+    });
+    expect((await patchStatus(requirementId, editToken, { status: 'APPROVED' })).status).toBe(200);
+    return prisma.docCase.findUniqueOrThrow({ where: { id: caseId } });
+  }
+
+  it('with nothing marked mandatory, an unapproved paper keeps the case ACTIVE', async () => {
+    const c = await createCase();
+    const { updated } = await receiveOnePaper(c.id, false);
+    expect(updated.status).toBe('ACTIVE');
+    expect(updated.isReady).toBe(false);
+  });
+
+  it('with nothing marked mandatory, every paper approved or waived makes it ready', async () => {
+    const c = await createCase();
+    await createRequirement(c.id, TENANT_ID, 'WAIVED', false);
+    await createRequirement(c.id, TENANT_ID, 'NOT_APPLICABLE', false);
+    const { req } = await receiveOnePaper(c.id, false);
+    expect((await approve(c.id, req.id)).status).toBe('DOCUMENTATION_READY');
+  });
+
+  it('a rejected paper keeps the case ACTIVE even when every mandatory one is approved', async () => {
+    const c = await createCase();
+    await createRequirement(c.id, TENANT_ID, 'REJECTED', false);
+    const { req } = await receiveOnePaper(c.id, true);
+    const updated = await approve(c.id, req.id);
+    expect(updated.status).toBe('ACTIVE');
+    expect(updated.isReady).toBe(false);
+  });
+
+  it('a case on which no paper applies is not ready', async () => {
+    const c = await createCase(TENANT_ID, 'DOCUMENTATION_READY');
+    await createRequirement(c.id, TENANT_ID, 'NOT_APPLICABLE', false);
+    const res = await fetch(`${baseUrl}/api/v1/documentation/cases/${c.id}/transfer`, { method: 'POST', headers: authHeaders(editToken), body: '{}' });
+    expect(res.status).toBe(422);
+  });
+
+  it('a case saved as ready before this rule cannot be sent to Process', async () => {
+    const c = await createCase(TENANT_ID, 'DOCUMENTATION_READY');
+    await prisma.docCase.update({ where: { id: c.id }, data: { isReady: true } });
+    await createRequirement(c.id, TENANT_ID, 'PENDING_COLLECTION', false);
+
+    const res = await fetch(`${baseUrl}/api/v1/documentation/cases/${c.id}/transfer`, { method: 'POST', headers: authHeaders(editToken), body: '{}' });
+    expect(res.status).toBe(422);
+    const after = await prisma.docCase.findUniqueOrThrow({ where: { id: c.id } });
+    expect([after.status, after.isReady]).toEqual(['ACTIVE', false]); // put right, so the override is offered
+  });
+
+  it('a manager override still sends an unfinished case to Process', async () => {
+    const c = await createCase(TENANT_ID, 'DOCUMENTATION_READY');
+    await createRequirement(c.id, TENANT_ID, 'PENDING_COLLECTION', false);
+    await prisma.docManagerOverride.create({ data: { tenantId: TENANT_ID, caseId: c.id, overriddenBy: USER_ID, reason: 'client will bring it in person' } });
+
+    const res = await fetch(`${baseUrl}/api/v1/documentation/cases/${c.id}/transfer`, { method: 'POST', headers: authHeaders(editToken), body: '{}' });
+    expect(res.status).toBe(200);
   });
 });
 
