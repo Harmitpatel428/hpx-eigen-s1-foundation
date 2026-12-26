@@ -12,6 +12,8 @@ import { runSlaSweep } from './workers/sla.worker';
 import { isStorageConfigured } from './services/storage.service';
 import { virusScanService } from './services/virus-scan.service';
 import { assertClientUrlsNotLocalhost } from './config/production-url-guard';
+import { strayDatabaseRules } from './config/stray-db-rules';
+import * as Sentry from '@sentry/node';
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -38,6 +40,15 @@ server.on('listening', () => {
   if (!virusScanService.isEnabled() && (process.env.NODE_ENV ?? 'development') === 'production') {
     logger.warn('[HPX Eigen S1] SECURITY: virus scanning is DISABLED in production — uploads are ACCEPTED UNSCANNED (policy bypass). Set VIRUS_SCAN_ENABLED=true to restore fail-closed scanning.');
   }
+  // A trigger or rule made by hand in the database is invisible to the code until a write breaks.
+  strayDatabaseRules(prisma)
+    .then((found) => {
+      if (!found.length) return;
+      const message = `[HPX Eigen S1] the database has triggers or rules that no migration made: ${found.join(', ')}`;
+      logger.error({ found }, message);
+      Sentry.captureMessage(message, 'error');
+    })
+    .catch((err) => logger.error({ err }, '[HPX Eigen S1] could not check the database for triggers and rules'));
 });
 
 // ─── Recycle bin 14-day purge ────────────────────────────────────────────────

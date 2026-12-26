@@ -1,12 +1,14 @@
 /**
  * Deleting leads through the real app: real router and error handler, and the production Prisma client
  * (src/db.ts, with its tenant/soft-delete $extends; the other lead suites hand the router a bare client).
- * A delete and its audit row are all-or-nothing.
+ * A delete and its audit row are all-or-nothing, and a trigger or rule made by hand is reported.
  */
 import * as crypto from 'crypto';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
 import { Prisma, ScopeType, Tenant } from '@prisma/client';
 import { openWorld, World, Person } from '../helpers/world';
+import { strayDatabaseRules } from '../../src/config/stray-db-rules';
+import { prisma as appPrisma } from '../../src/db';
 
 const NOTHING = 'Nothing was deleted. Some of these leads were already deleted or are not yours to delete. Refresh and try again.';
 
@@ -187,10 +189,14 @@ describe('deleting leads', () => {
   it('the production error (a stray trigger on Lead): 500, not deleted, no audit row', async () => {
     const [a, b] = [await mkLead(), await mkLead()];
     const before = await deleteAudits();
+    expect(await strayDatabaseRules(appPrisma)).toEqual([]);
     await withTrigger(
       `AFTER UPDATE ON "Lead" FOR EACH ROW WHEN (NEW."tenantId" = '${firm.id}' AND OLD."deletedAt" IS NULL AND NEW."deletedAt" IS NOT NULL)`,
       (probe) => `INSERT INTO "${probe}" SELECT NEW.*`,
-      async () => {
+      async (probe) => {
+        expect(await strayDatabaseRules(appPrisma)).toEqual([`trigger ${probe} on "Lead"`]);
+        await w.prisma.$executeRawUnsafe(`CREATE RULE "${probe}_rule" AS ON INSERT TO "${probe}" DO ALSO NOTHING`); // goes with the table
+        expect((await strayDatabaseRules(appPrisma)).sort()).toEqual([`rule ${probe}_rule on public.${probe}`, `trigger ${probe} on "Lead"`]);
         await expect(w.prisma.lead.update({ where: { id: a.id }, data: { deletedAt: new Date() } }))
           .rejects.toThrow('INSERT has more expressions than target columns');
         expect((await del(a.id)).status).toBe(500);
@@ -199,5 +205,6 @@ describe('deleting leads', () => {
     );
     expect(await isDeleted(a.id, b.id)).toEqual([false, false]);
     expect(await deleteAudits()).toBe(before);
+    expect(await strayDatabaseRules(appPrisma)).toEqual([]);
   });
 });
