@@ -17,7 +17,7 @@ export function createSessionsRouter(prisma: PrismaClient): Router {
   // ─── GET /api/sessions ────────────────────────────────────────────
   /**
    * List the authenticated user's own active sessions.
-   * Returns: [{ id, status, createdAt, lastActivityAt, expiresAt }]
+   * Returns: [{ id, status, userAgent, createdAt, lastActivityAt, expiresAt, isCurrent }]
    */
   router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -34,6 +34,7 @@ export function createSessionsRouter(prisma: PrismaClient): Router {
         select: {
           id: true,
           status: true,
+          userAgent: true,
           createdAt: true,
           lastActivityAt: true,
           expiresAt: true

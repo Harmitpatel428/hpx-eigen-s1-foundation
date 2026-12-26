@@ -108,6 +108,11 @@ export class ProcessActivitiesService {
     return where;
   }
 
+  /** How many rows a list has, without the rows. */
+  total(ctx: TenantContext, restrictToUserId: string | undefined, filter: ProcessActivityFilter): Promise<number> {
+    return this.prisma.processActivity.count({ where: this.listWhere(ctx, restrictToUserId, filter) });
+  }
+
   /** Every case in the OVERDUE list with its client and the date of its oldest row there: the list without its rows. */
   async overdueSince(ctx: TenantContext, restrictToUserId: string | undefined): Promise<{ caseId: string; leadId: string; since: Date }[]> {
     const rows = await this.prisma.processActivity.groupBy({ by: ['caseId'], where: this.listWhere(ctx, restrictToUserId, 'OVERDUE'), _min: { scheduledAt: true } });

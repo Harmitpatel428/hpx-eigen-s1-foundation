@@ -196,6 +196,32 @@ describe('each role sees only its own clients', () => {
   });
 });
 
+describe('follow-ups in the account menu', () => {
+  const due = async (a: Actor) => (await call('/dashboard/follow-ups', a.token)).body?.data;
+
+  it('are the totals of the departments\' own Overdue and Today lists', async () => {
+    const t = await mkTenant(), a = await mkActor(t, ALL, true);
+    for (const n of [9, 1, 0, -1]) await mkLead(t, `Due ${n}`, { stage: LeadStage.FOLLOW_UP, followUpDate: day(n) });
+    const file = await mkCase(t, (await mkLead(t, 'File', { stage: LeadStage.QUALIFIED })).id, 'ACTIVE');
+    await prisma.docActivity.createMany({ data: [3, 0, 0].map(n => ({ tenantId: t, caseId: file.id, type: 'FOLLOW_UP' as const, state: 'PENDING' as const, subject: 'Collect', scheduledAt: new Date(new Date().setUTCHours(0, 0, 0, 0) - n * 86_400_000) })) }); // this list goes by the UTC day
+    expect(await due(a)).toEqual([{ department: 'Sales', late: 2, today: 1 }, { department: 'Documentation', late: 1, today: 2 }, { department: 'Process', late: 0, today: 0 }]);
+    for (const [i, u] of ['/lead-activities', '/documentation/activities', '/process/activities'].entries()) {
+      for (const [filter, key] of [['OVERDUE', 'late'], ['DUE_TODAY', 'today']]) {
+        const { body } = await call(`${u}?filter=${filter}`, admin.token);
+        expect([u, filter, (await due(admin))[i][key!]]).toEqual([u, filter, body.total ?? body.data.total]);
+      }
+    }
+  });
+
+  it('count only what the person may see, in the departments they may see', async () => {
+    expect(await due(sales)).toEqual([{ department: 'Sales', late: 1, today: 0 }]);
+    expect(await due(docs)).toEqual([{ department: 'Documentation', late: 1, today: 0 }]);
+    expect(await due(await mkActor(T, ['lead:view']))).toEqual([{ department: 'Sales', late: 0, today: 0 }]);
+    expect((await call('/dashboard/follow-ups', (await mkActor(T, ['invoice:view'])).token)).status).toBe(403);
+    expect((await call('/dashboard/follow-ups', 'nobody')).status).toBe(401);
+  });
+});
+
 describe('above 150 clients', () => {
   it('sends the overdue marks and counts the rest by stage, losing no client and no weight', async () => {
     const t = await mkTenant();

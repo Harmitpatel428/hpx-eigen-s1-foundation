@@ -89,6 +89,20 @@ export async function overdueClients(prisma: PrismaClient, user: AuthenticatedRe
   ].sort((a, b) => a.since.getTime() - b.since.getTime()); // stable: Sales before Documentation before Process on equal dates
 }
 
+/** For the account menu: how long the Overdue and the Today list of each department is, for this person. */
+export async function followUpsDue(prisma: PrismaClient, user: AuthenticatedRequest['user']) {
+  const { sees, docUser, processUser, leadScope } = lineAccess(user), ctx = { tenantId: user.tenantId, userId: user.userId };
+  const total = (dept: LineDept, filter: 'OVERDUE' | 'DUE_TODAY') => (
+    dept === 'Sales' ? new LeadActivitiesService(prisma).total(ctx, filter, leadScope)
+      : dept === 'Documentation' ? new DocActivitiesService(prisma).total(ctx, docUser, filter)
+        : new ProcessActivitiesService(prisma).total(ctx, processUser, filter)
+  );
+  return Promise.all(DEPTS.filter(d => sees[d]).map(async department => {
+    const [late, today] = await Promise.all([total(department, 'OVERDUE'), total(department, 'DUE_TODAY')]);
+    return { department, late, today };
+  }));
+}
+
 const rank = (c: { dept: LineDept; stage: string | null }) => DEPTS.indexOf(c.dept) * 100 + (c.stage ? STAGES[c.dept].indexOf(c.stage) : 99);
 
 /** Everyone in progress in the order of the line, and who is a mark on it. `stageOf`: the stage of a lead that is no open deal but still owed something. */

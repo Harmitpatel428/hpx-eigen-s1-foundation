@@ -6,7 +6,7 @@ import { buildAssigneeConjuncts } from '../utils/scope.helper';
 import { ValidationError } from '../types/exceptions';
 import { dealWhere, wonAt, wonCase } from '../utils/deal.helper';
 import { clientJourneys } from '../services/client-journeys.service';
-import { clientLine } from '../services/client-line.service';
+import { clientLine, followUpsDue } from '../services/client-line.service';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -103,6 +103,11 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
     try {
       res.json({ success: true, data: await clientLine(prisma, (req as AuthenticatedRequest).user) });
     } catch (err) { next(err); }
+  });
+
+  /** GET /api/v1/dashboard/follow-ups: [{ department, late, today }] for the account menu. Same departments, scopes and 403. */
+  router.get('/follow-ups', async (req: Request, res: Response) => {
+    res.json({ success: true, data: await followUpsDue(prisma, (req as AuthenticatedRequest).user) });
   });
 
   /** GET /api/v1/dashboard/journeys — how those clients got there over the last 90 days. Same departments, scopes and 403. */

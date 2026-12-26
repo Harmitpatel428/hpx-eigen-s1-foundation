@@ -80,6 +80,11 @@ export class DocActivitiesService {
     return where;
   }
 
+  /** How many rows a list has, without the rows. */
+  total(ctx: DocActivityCtx, restrictToUserId: string | undefined, filter: DocActivityFilter): Promise<number> {
+    return this.prisma.docActivity.count({ where: this.listWhere(ctx, restrictToUserId, filter) });
+  }
+
   /** Every case in the OVERDUE list with its client and the date of its oldest row there: the list without its rows. */
   async overdueSince(ctx: DocActivityCtx, restrictToUserId: string | undefined): Promise<{ caseId: string; leadId: string; since: Date }[]> {
     const rows = await this.prisma.docActivity.groupBy({ by: ['caseId'], where: this.listWhere(ctx, restrictToUserId, 'OVERDUE'), _min: { scheduledAt: true } });

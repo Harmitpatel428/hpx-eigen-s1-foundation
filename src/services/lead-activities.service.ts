@@ -223,6 +223,14 @@ export class LeadActivitiesService {
     return { leadWhere, taskWhere };
   }
 
+  /** How many rows a bucket's list has, without the rows. */
+  async total(ctx: TenantContext, bucket: FollowUpBucket, scopeCtx: ActivityScopeContext): Promise<number> {
+    const owner = await buildOwnerFilter(scopeCtx.scope, ctx.userId, scopeCtx.teamId, scopeCtx.departmentId, this.prisma, true);
+    const { leadWhere, taskWhere } = this.bucketWhere(ctx, bucket, { deletedAt: null, ...owner }, new Date());
+    const [leads, tasks] = await Promise.all([this.prisma.lead.count({ where: leadWhere }), this.prisma.leadActivity.count({ where: taskWhere })]);
+    return leads + tasks;
+  }
+
   /** Every lead in the OVERDUE list with the date of its oldest row there: the list without its rows. */
   async overdueSince(ctx: TenantContext, scopeCtx: ActivityScopeContext): Promise<{ leadId: string; since: Date }[]> {
     const owner = await buildOwnerFilter(scopeCtx.scope, ctx.userId, scopeCtx.teamId, scopeCtx.departmentId, this.prisma, true);
