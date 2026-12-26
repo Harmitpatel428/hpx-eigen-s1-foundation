@@ -1,6 +1,5 @@
 /**
- * Client portal rules: activation, session policy, and the single generic
- * failure response.
+ * Client portal rules: activation, session policy, and what a client is told.
  *
  * Pure functions only — no Prisma, no I/O.
  */
@@ -16,20 +15,6 @@ export const PORTAL_AUTH = {
   SESSION_MINUTES: 15,
   TOKEN_BYTES: 32,
 } as const;
-
-/**
- * The ONLY response any portal verification failure may produce.
- *
- * Wrong case number, wrong digits, case not found, portal not activated, case
- * closed, and locked out must be indistinguishable to the caller. Anything else
- * turns the endpoint into a case-number oracle.
- */
-export const PORTAL_VERIFICATION_FAILED = {
-  error: 'VERIFICATION_FAILED',
-  message: "We couldn't verify those details.",
-} as const;
-
-export const PORTAL_HTTP_STATUS = 401;
 
 // ─── Session tokens ──────────────────────────────────────────────────────────
 
@@ -47,7 +32,7 @@ export function sessionExpiry(from: Date = new Date()): Date {
 }
 
 /**
- * Constant-time compare of the 4 phone digits.
+ * Constant-time compare of phone digits.
  *
  * `timingSafeEqual` throws on length mismatch, so compare fixed-width SHA-256
  * digests instead of the raw strings — that keeps the comparison constant-time
@@ -93,25 +78,6 @@ export const PORTAL_CLOSED_STATUSES: DocCaseStatus[] = [
  */
 export function isPortalEligibleStatus(status: DocCaseStatus): boolean {
   return !PORTAL_CLOSED_STATUSES.includes(status);
-}
-
-export interface PortalAccessInput {
-  portalEnabledAt: Date | null;
-  portalPhoneLast4: string | null;
-  status: DocCaseStatus;
-}
-
-/**
- * A portal is reachable only once portalEnabledAt is set (at handoff or an
- * approved contact change, i.e. as soon as a phone snapshot exists), and only
- * while the case is open. Callers must not surface
- * WHY this returned false to an unauthenticated client.
- */
-export function isPortalAccessible(input: PortalAccessInput): boolean {
-  if (!input.portalEnabledAt) return false;
-  if (!input.portalPhoneLast4) return false;
-  if (!isPortalEligibleStatus(input.status)) return false;
-  return true;
 }
 
 // ─── Client-facing projections ───────────────────────────────────────────────

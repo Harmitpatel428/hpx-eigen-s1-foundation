@@ -5,12 +5,10 @@ import {
   sessionExpiry,
   safeCompareDigits,
   samePhone,
-  isPortalAccessible,
+  isPortalEligibleStatus,
   toClientDocStatus,
   progressStageFor,
   PORTAL_AUTH,
-  PORTAL_VERIFICATION_FAILED,
-  PORTAL_HTTP_STATUS,
 } from '../../src/domain/portal';
 import { caseCodeOf, newCaseCode, phoneLast4, writeCaseNumber } from '../../src/domain/caseNumber';
 
@@ -108,35 +106,9 @@ describe('samePhone', () => {
   ])('%s is not %s', (registered, typed) => expect(samePhone(registered, typed)).toBe(false));
 });
 
-// Override 11.
-describe('portal activation', () => {
-  const active = {
-    portalEnabledAt: new Date('2026-08-01T00:00:00.000Z'),
-    portalPhoneLast4: '3210',
-    status: DocCaseStatus.ACTIVE,
-  };
-
-  it('is accessible once enabled with a phone on an open case', () => {
-    expect(isPortalAccessible(active)).toBe(true);
-  });
-
-  it('is NOT accessible before activation (portalEnabledAt unset)', () => {
-    expect(isPortalAccessible({ ...active, portalEnabledAt: null })).toBe(false);
-  });
-
-  it('is NOT accessible without a portal phone', () => {
-    expect(isPortalAccessible({ ...active, portalPhoneLast4: null })).toBe(false);
-  });
-
-  // CLOSED_NO_DOCS is a closed status too: closing a case that way deactivates its portal, so the
-  // gate must never let one be re-activated or accessed while it stays closed.
-  it.each([DocCaseStatus.CLOSED, DocCaseStatus.CANCELLED, DocCaseStatus.CLOSED_NO_DOCS])('is NOT accessible when %s', (status) => {
-    expect(isPortalAccessible({ ...active, status })).toBe(false);
-  });
-
-  it('stays accessible while transferred to Process', () => {
-    expect(isPortalAccessible({ ...active, status: DocCaseStatus.TRANSFERRED_TO_PROCESS })).toBe(true);
-  });
+// Override 11. CLOSED_NO_DOCS counts as closed: no activation may switch such a portal on again.
+it('a file has a portal in every status but the closed ones', () => {
+  expect(Object.values(DocCaseStatus).filter((status) => !isPortalEligibleStatus(status)).sort()).toEqual(['CANCELLED', 'CLOSED', 'CLOSED_NO_DOCS']);
 });
 
 // Override 15 — the client sees a 3-category abstraction of the 11 internal statuses;
@@ -185,28 +157,7 @@ describe('progress stage mapping', () => {
   });
 });
 
-// Override 3.
-describe('generic failure contract', () => {
-  it('is a single fixed shape', () => {
-    expect(PORTAL_VERIFICATION_FAILED).toEqual({
-      error: 'VERIFICATION_FAILED',
-      message: "We couldn't verify those details.",
-    });
-  });
-
-  it('uses one status code for every failure', () => {
-    expect(PORTAL_HTTP_STATUS).toBe(401);
-  });
-
-  it('leaks nothing about which factor failed', () => {
-    const body = JSON.stringify(PORTAL_VERIFICATION_FAILED).toLowerCase();
-    for (const leak of ['phone', 'digit', 'case id', 'case number', 'locked', 'attempt', 'not found', 'expired']) {
-      expect(body).not.toContain(leak);
-    }
-  });
-
-  it('enforces a 5-attempt / 30-minute lockout policy', () => {
-    expect(PORTAL_AUTH.MAX_ATTEMPTS).toBe(5);
-    expect(PORTAL_AUTH.LOCKOUT_MINUTES).toBe(30);
-  });
+it('enforces a 5-attempt / 30-minute lockout policy', () => {
+  expect(PORTAL_AUTH.MAX_ATTEMPTS).toBe(5);
+  expect(PORTAL_AUTH.LOCKOUT_MINUTES).toBe(30);
 });

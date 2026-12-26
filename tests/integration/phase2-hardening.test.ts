@@ -19,7 +19,6 @@ import { createLeadFieldsRouter } from '../../src/routes/lead-fields.router';
 import { createDashboardRouter } from '../../src/routes/dashboard.router';
 import { createInvoicesRouter } from '../../src/routes/invoices.router';
 import { createPaymentsRouter } from '../../src/routes/payments.router';
-import { createPortalRouter } from '../../src/routes/portal.router';
 import { authMiddleware } from '../../src/middleware/auth.middleware';
 import { InvitationService } from '../../src/services/invitation.service';
 import { AppException, AuthorizationError } from '../../src/types/exceptions';
@@ -119,7 +118,6 @@ beforeAll(async () => {
   app.use('/api/v1/dashboard', authMiddleware, createDashboardRouter(prisma));
   app.use('/api/v1/invoices', createInvoicesRouter(throwingPrisma));
   app.use('/api/v1/payments', createPaymentsRouter(throwingPrisma));
-  app.use('/api/v1/portal', createPortalRouter(prisma));
   // Mirrors the global handler in src/app.ts
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppException) { res.status(err.httpStatus).json({ code: err.code, message: err.message }); return; }
@@ -272,30 +270,7 @@ describe('dashboard /metrics requires opportunity:view and ignores the departmen
   });
 });
 
-// ─── 6. F-PORTAL ─────────────────────────────────────────────────────────────
-describe('F-PORTAL — /verify input validation', () => {
-  it('no body -> 400, not 500', async () => {
-    const r = await call('POST', '/api/v1/portal/verify');
-    expect(r.status).toBe(400);
-  });
-
-  it('empty caseNumber -> 400', async () => {
-    expect((await call('POST', '/api/v1/portal/verify', undefined, { caseNumber: '', phoneLast4: '1234' })).status).toBe(400);
-  });
-
-  it('non-4-digit phoneLast4 -> 400', async () => {
-    for (const phoneLast4 of ['12', '12345', 'abcd', 1234, null]) {
-      expect((await call('POST', '/api/v1/portal/verify', undefined, { caseNumber: 'CASE-1', phoneLast4 })).status).toBe(400);
-    }
-  });
-
-  it('well-formed but unknown case still returns the uniform failure (not 400/500)', async () => {
-    const r = await call('POST', '/api/v1/portal/verify', undefined, { caseNumber: 'HPX-2026-000001', phoneLast4: '1234' });
-    expect([401, 404, 429]).toContain(r.status);
-  });
-});
-
-// ─── 7. Invite privilege escalation ──────────────────────────────────────────
+// ─── 6. Invite privilege escalation ──────────────────────────────────────────
 describe('Invite cannot grant a role broader than the inviter\'s own permissions', () => {
   const svc = new InvitationService(prisma);
 

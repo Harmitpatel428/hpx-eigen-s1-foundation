@@ -24,7 +24,7 @@ export const newCaseCode = () => Array.from({ length: 8 }, () => ALPHABET[crypto
 /** For a query. The second half finds a file made by the previous release while this one was being installed: it has no code yet. */
 export const fileWithCode = (code: string) => [{ caseCode: code }, { caseNumber: writeCaseNumber('HPX', code) }];
 
-/** Digits-only last 4 of a phone number, for portal verification. */
+/** Digits-only last 4 of a phone number: what staff see of the number that opens the portal. */
 export function phoneLast4(phone: string): string {
   return phone.replace(/\D/g, '').slice(-4);
 }

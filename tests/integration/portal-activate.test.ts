@@ -15,8 +15,9 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 
 import { createCasesRouter } from '../../src/routes/handoff.router';
-import { PortalService, PortalVerificationFailed } from '../../src/services/portal.service';
+import { PortalService, WrongDetailsError } from '../../src/services/portal.service';
 import { HandoffService } from '../../src/services/handoff.service';
+import { caseCodeOf } from '../../src/domain/caseNumber';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
@@ -510,14 +511,14 @@ describe('portal activates when the phone snapshot is captured (handoff + contac
     expect(await activationAudits(c.id)).toHaveLength(0);
   });
 
-  it('20. handed-off case with ZERO published items → client verify succeeds; wrong digits still rejected', async () => {
+  it('20. handed-off case with ZERO published items → the whole number opens it; another one or its last 4 digits do not', async () => {
     const lead = await qualifiedLead('098765 43210');
     const c = await handoff.confirmHandoff(ctx, lead.id);
 
-    await expect(portalService.verify(c.caseNumber!, '9999', '10.0.0.20')).rejects.toBeInstanceOf(PortalVerificationFailed);
-
-    const session = await portalService.verify(c.caseNumber!, '3210', '10.0.0.20');
-    expect(session.sessionToken).toBeTruthy();
+    const opens = (phone: string) => portalService.identify(caseCodeOf(c.caseNumber)!, phone, undefined, '10.0.0.20');
+    await expect(opens('98765 43211')).rejects.toBeInstanceOf(WrongDetailsError);
+    await expect(opens('3210')).rejects.toBeInstanceOf(WrongDetailsError);
+    expect((await opens('+91 98765 43210')).id).toBe(c.id);
   });
 
   it('21. approving a contact change on a dark case (no phone yet) → activates the portal', async () => {

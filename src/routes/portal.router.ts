@@ -1,14 +1,13 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
-import { PortalService, PortalVerificationFailed, WrongDetailsError } from '../services/portal.service';
+import { PortalService, WrongDetailsError } from '../services/portal.service';
 import { FirmService, publicFirm } from '../services/firm.service';
-import { PORTAL_AUTH, PORTAL_VERIFICATION_FAILED, PORTAL_HTTP_STATUS } from '../domain/portal';
+import { PORTAL_AUTH } from '../domain/portal';
 import { caseCodeOf, fileWithCode } from '../domain/caseNumber';
-import { logger } from '../utils/logger';
 import { addressOf, gate } from '../services/auth/gate';
 import { tries } from '../services/auth/RateLimitService';
-import { ResourceNotFoundError, TooManyTriesError, ValidationError } from '../types/exceptions';
+import { ResourceNotFoundError, TooManyTriesError } from '../types/exceptions';
 
 const HOUR = 3600;
 const HALF_HOUR = PORTAL_AUTH.LOCKOUT_MINUTES * 60;
@@ -18,16 +17,9 @@ const SUSPICIOUS = 10;
 /**
  * PUBLIC router — no authMiddleware on the client-facing routes.
  *
- * Every verification FAILURE returns the identical 401 status and body, and the
- * internal reason is written to the server log only. Do not add a distinguishing
- * status code, a different message, or a "remaining attempts" counter for the
- * failure path: each turns the endpoint into an oracle for valid case numbers.
- *
- * The ONE exception is lockout (429): it is keyed on (caseNumber, ip) and fires
- * regardless of whether the case exists, so a 429 only reaches an ip that already
- * made the failed attempts — it reveals nothing a prober didn't already cause,
- * and it stops a legitimate caller with the CORRECT details from being told
- * "wrong details" while they are merely rate-limited.
+ * Every wrong detail gets the identical 401 (WrongDetailsError). Do not add a distinguishing status code, a different
+ * message, or a "remaining attempts" counter: each turns the address into an oracle for valid Case IDs. The wait (429)
+ * counts what was typed, whether or not such a file exists, so it tells a prober nothing.
  */
 export function createPortalRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -53,15 +45,6 @@ export function createPortalRouter(prisma: PrismaClient): Router {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin'); // mail programs and a firm's own domain
     res.end(logo.bytes);
   });
-
-  const fail = (res: Response, err: PortalVerificationFailed, path: string) => {
-    logger.warn({ internalReason: err.internalReason, path }, 'Portal verification failed');
-    if (err.locked) {
-      res.status(429).json({ error: 'TOO_MANY_ATTEMPTS', message: 'Too many attempts. Please wait and try again later.' });
-      return;
-    }
-    res.status(PORTAL_HTTP_STATUS).json(PORTAL_VERIFICATION_FAILED);
-  };
 
   // req.ip honours Express 'trust proxy' (app.ts, TRUST_PROXY_HOPS); never read x-forwarded-for directly —
   // a client-supplied header would let an attacker rotate the lockout key.
@@ -110,40 +93,6 @@ export function createPortalRouter(prisma: PrismaClient): Router {
     res.json(await portal.preview((req as AuthenticatedRequest).user, req.params.caseNumber as string));
   });
 
-  /** POST /api/v1/portal/verify — Case number + last 4 phone digits. No OTP. Until every open page is a new one (step 3.5). */
-  router.post('/verify', async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const { caseNumber, phoneLast4 } = (req.body ?? {}) as { caseNumber?: unknown; phoneLast4?: unknown };
-      if (typeof caseNumber !== 'string' || !caseNumber.trim()) {
-        throw new ValidationError('caseNumber is required.');
-      }
-      if (typeof phoneLast4 !== 'string' || !/^\d{4}$/.test(phoneLast4)) {
-        throw new ValidationError('phoneLast4 must be exactly 4 digits.');
-      }
-      const result = await portal.verify(
-        caseNumber, phoneLast4, addressOf(req), req.headers['user-agent'],
-      );
-      res.json({ success: true, data: result });
-    } catch (err) {
-      if (err instanceof PortalVerificationFailed) return fail(res, err, '/verify');
-      next(err);
-    }
-  });
-
-  /** GET /api/v1/portal/case — requires a live portal session token. */
-  router.get('/case', async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const token = req.headers.authorization?.startsWith('Bearer ')
-        ? req.headers.authorization.slice(7)
-        : '';
-      const session = await portal.resolveSession(token);
-      res.json({ success: true, data: await portal.getCaseView(session.caseId) });
-    } catch (err) {
-      if (err instanceof PortalVerificationFailed) return fail(res, err, '/case');
-      next(err);
-    }
-  });
-
   /** POST /api/v1/portal/sign-out — always 204, even for an unknown token. */
   router.post('/sign-out', async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -175,18 +124,8 @@ export function createPortalRouter(prisma: PrismaClient): Router {
 
         // Audit the staff preview access (read-only; no client session is ever minted here).
         await portal.recordPreviewAccess({ tenantId, userId }, owned.id);
-        // preview: render content even if the client portal is not yet activated; payload carries portalActive.
-        res.json({ success: true, data: { ...await portal.getCaseView(owned.id, { preview: true }), isPreview: true } });
-      } catch (err) {
-        if (err instanceof PortalVerificationFailed) {
-          res.status(409).json({
-            code: 'PORTAL_NOT_ACTIVE',
-            message: 'This case has no client-visible content yet, so its portal is not active.',
-          });
-          return;
-        }
-        next(err);
-      }
+        res.json({ success: true, data: { ...await portal.getCaseView(owned.id), isPreview: true } });
+      } catch (err) { next(err); }
     });
 
   /** GET /api/v1/portal/session-stats — powers the settings panel. */

@@ -1,8 +1,8 @@
 /**
  * GET /api/v1/portal/preview/:caseNumber — staff client-portal preview.
  * Real Postgres + the real portal router. Pins: resolution BY CASE NUMBER (not UUID), the authz matrix, and
- * that a not-yet-activated case still renders content (portalActive:false) instead of erroring. The client
- * last-4 flow (/portal/verify + /portal/case) stays session-gated and is covered by portal-verify.test.ts.
+ * that a not-yet-activated case still renders content (portalActive:false) instead of erroring. What the
+ * client gets is covered by portal-file.test.ts.
  */
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
@@ -15,6 +15,7 @@ import { PrismaClient, ScopeType, UserStatus, DocCaseStatus, DocDocumentStatus }
 
 import { createPortalRouter } from '../../src/routes/portal.router';
 import { newCaseCode, writeCaseNumber } from '../../src/domain/caseNumber';
+import { forgetFirm } from '../../src/services/firm.service';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
@@ -82,6 +83,9 @@ afterAll(async () => {
     const roles = await prisma.role.findMany({ where: { tenantId: t }, select: { id: true } });
     await prisma.docCaseDocument.deleteMany({ where: { tenantId: t } });
     await prisma.docCaseNote.deleteMany({ where: { tenantId: t } });
+    await prisma.mandateUpload.deleteMany({ where: { tenantId: t } });
+    await prisma.mandateRequest.deleteMany({ where: { tenantId: t } });
+    await prisma.tenantSettings.deleteMany({ where: { tenantId: t } });
     await prisma.docCase.deleteMany({ where: { tenantId: t } });
     await prisma.lead.deleteMany({ where: { tenantId: t } });
     await prisma.auditLog.deleteMany({ where: { tenantId: t } });
@@ -144,5 +148,41 @@ describe('portal preview rendering', () => {
     expect(r.body.data.caseNumber).toBe(c.caseNumber);
     expect(r.body.data.documents).toHaveLength(1);          // content still renders
     expect(r.body.data.notes).toHaveLength(1);
+  });
+
+  it('shows only what is published, in three document states, without reasons or anything internal', async () => {
+    const u = await grant(tenantId, ['portal:preview']);
+    const c = await makeCase(tenantId, { active: true });
+    const doc = (name: string, status: DocDocumentStatus, clientVisible = true) => ({ tenantId, caseId: c.id, name, status, clientVisible, receivedAt: new Date(), rejectionReason: 'looks edited' });
+    await prisma.docCaseDocument.createMany({ data: [
+      doc('Pending', 'PENDING_COLLECTION'), doc('Refused', 'REJECTED'), doc('Sent', 'UNDER_VERIFICATION'), doc('Fine', 'APPROVED'),
+      doc('Not needed', 'NOT_APPLICABLE'), doc('Waived', 'WAIVED'), doc('Internal check', 'RECEIVED', false),
+    ] });
+    await prisma.docCaseNote.createMany({ data: [
+      { tenantId, caseId: c.id, content: 'Filed today', clientVisible: true, createdBy: uid() }, { tenantId, caseId: c.id, content: 'STAFF ONLY', clientVisible: false, createdBy: uid() },
+    ] });
+    const { data } = (await get(c.caseNumber!, u.token)).body;
+    expect(Object.fromEntries(data.documents.map((d: { name: string; status: string }) => [d.name, d.status]))).toEqual({ Pending: 'ACTION_REQUIRED', Refused: 'ACTION_REQUIRED', Sent: 'AWAITING_REVIEW', Fine: 'APPROVED' });
+    for (const d of data.documents) expect(Object.keys(d).sort()).toEqual(['id', 'name', 'receivedAt', 'status']);
+    expect(data.notes.map((n: { content: string }) => n.content)).toEqual(['Filed today']);
+    expect(JSON.stringify(data)).not.toMatch(/edited|STAFF ONLY|Internal check|ownerId|portalPhone/);
+
+    const hide = { portalShowDocuments: false, portalShowUpdates: false };
+    await prisma.tenant.update({ where: { id: tenantId }, data: { settings: { upsert: { create: hide, update: hide } } } });
+    forgetFirm(tenantId);
+    expect((await get(c.caseNumber!, u.token)).body.data).toMatchObject({ documents: [], notes: [] });
+  });
+
+  it('says that the mandate is uploaded only once a file is there', async () => {
+    const u = await grant(tenantId, ['portal:preview']);
+    const mandate = async (status?: 'PENDING_UPLOAD' | 'UPLOADED') => {
+      const c = await makeCase(tenantId, { active: true });
+      if (status) {
+        const { id } = await prisma.mandateRequest.create({ data: { tenantId, caseId: c.id, mandateType: 'ECS', status, uploadTokenHash: uid(), tokenExpiresAt: new Date(Date.now() + 864e5), sentByUserId: uid() } });
+        if (status === 'UPLOADED') await prisma.mandateUpload.create({ data: { tenantId, mandateRequestId: id, storageKey: 'k', fileName: 'm.pdf', contentType: 'application/pdf', fileSizeBytes: 100 } });
+      }
+      return (await get(c.caseNumber!, u.token)).body.data.mandateStatus;
+    };
+    expect([await mandate(), await mandate('PENDING_UPLOAD'), await mandate('UPLOADED')]).toEqual(['PENDING', 'PENDING', 'UPLOADED']);
   });
 });

@@ -14,6 +14,8 @@ const lead = (tenantId: string) => w.prisma.lead.create({ data: { tenantId, firs
 async function file(tenantId: string, caseNumber: string | null, caseCode: string | null = null) {
   return w.prisma.docCase.create({ data: { tenantId, leadId: (await lead(tenantId)).id, caseNumber, caseCode, createdBy: crypto.randomUUID(), status: 'ACTIVE', portalEnabledAt: new Date(), portalPhoneLast4: '2001', portalPhoneSnapshot: '919825022001' } });
 }
+/** The client's way in, on the page that belongs to no firm. */
+const open = (caseId: string, phone = '98250 22001', from?: string) => w.call('POST', '/portal/open', { from, body: { at: null, caseId, phone } });
 const handOff = async (who: Person) => w.call('POST', `/leads/${(await lead(who.tenantId)).id}/handoff/confirm`, { as: who });
 
 describe('new files', () => {
@@ -47,7 +49,7 @@ describe('an ID printed with older letters', () => {
     for (const typed of [writeCaseNumber('HPX', code), writeCaseNumber('OLD', code).toLowerCase(), code]) {
       expect((await w.call('GET', `/cases/search?caseNumber=${encodeURIComponent(typed)}`, { as: owner })).body.data).toMatchObject([{ id: kase.id }]);
       expect((await w.call('GET', `/portal/preview/${encodeURIComponent(typed)}`, { as: owner })).body.data.caseNumber).toBe(writeCaseNumber('READ', code));
-      expect((await w.call('POST', '/portal/verify', { body: { caseNumber: typed, phoneLast4: '2001' } })).status).toBe(200);
+      expect((await open(typed)).status).toBe(200);
     }
   });
 
@@ -73,7 +75,7 @@ describe('an ID printed with older letters', () => {
     const code = newCaseCode();
     await file(firm.id, writeCaseNumber('HPX', code), code);
     const statuses = [];
-    for (const letters of ['AA', 'BB', 'CC', 'DD', 'EE', 'FF']) statuses.push((await w.call('POST', '/portal/verify', { body: { caseNumber: writeCaseNumber(letters, code), phoneLast4: '9999' }, from: '10.9.9.9' })).status);
+    for (const letters of ['AA', 'BB', 'CC', 'DD', 'EE', 'FF']) statuses.push((await open(writeCaseNumber(letters, code), '98250 22002', '10.9.9.9')).status);
     expect(statuses).toEqual([401, 401, 401, 401, 401, 429]);
   });
 });
@@ -101,7 +103,7 @@ describe('"use our letters on existing files too"', () => {
 
     await w.call('PATCH', '/firm', { as: owner, body: { casePrefix: 'BACK' } });
     expect((await w.call('POST', '/firm/case-prefix', { as: owner })).body.changed).toBe(3);
-    expect((await w.call('POST', '/portal/verify', { body: { caseNumber: writeCaseNumber('HPX', codes[0]), phoneLast4: '2001' } })).status).toBe(200);
+    expect((await open(writeCaseNumber('HPX', codes[0]))).status).toBe(200);
   });
 
   it('is only for those who manage the firm', async () => {
