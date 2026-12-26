@@ -477,6 +477,11 @@ export class DocumentationService {
       });
       if (!lead) throw new ResourceNotFoundError();
 
+      if (input.assignedTo && !(typeof input.assignedTo === 'string'
+        && await tx.user.findFirst({ where: { id: input.assignedTo, tenantId: ctx.tenantId, deletedAt: null }, select: { id: true } }))) {
+        throw new ValidationError('assignedTo must be somebody of your firm.');
+      }
+
       // One case per lead
       const existing = await tx.docCase.findFirst({
         where: { tenantId: ctx.tenantId, leadId: input.leadId, deletedAt: null },

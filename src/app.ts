@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { prisma } from './db';
-import { AppException, RetryTag, ValidationError, TooManyTriesError } from './types/exceptions';
+import { AppException, DuplicateResourceError, RetryTag, ValidationError, TooManyTriesError } from './types/exceptions';
 import { correlationMiddleware } from './middleware/correlation.middleware';
 import { authMiddleware } from './middleware/auth.middleware';
 import { logger } from './utils/logger';
@@ -253,6 +253,8 @@ Sentry.setupExpressErrorHandler(app);
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   const correlationId = getCorrelationId() ?? 'unknown';
+  // Two people, or one double click, saved the same thing at the same moment: the database kept one of them.
+  if ((err as { code?: unknown } | null)?.code === 'P2002') err = new DuplicateResourceError('This was already saved. Reload the page to see it.');
 
   if (err instanceof AppException) {
     // Use logger.warn for expected business errors, not logger.error
@@ -271,7 +273,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   // The request itself is bad: an unreadable body or address (both come with a 4xx status), or a value the
   // database cannot take as an id or as text (22021 = null character).
   const { status, expose, message = '' } = err as { status?: number; expose?: boolean; message?: string };
-  const badValue = /Error creating UUID|invalid input syntax for type uuid|code: "22021"/.test(message);
+  const badValue = /Error creating UUID|invalid input syntax for type uuid|[Cc]ode: ["`]22021["`]/.test(message);
   if (badValue || ((expose || err instanceof URIError) && status && status >= 400 && status < 500)) {
     logger.warn({ err, correlationId, path: _req.path }, 'Malformed request');
     res.status(badValue ? 400 : status!).json({

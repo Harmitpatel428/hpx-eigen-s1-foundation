@@ -135,9 +135,8 @@ export class PortalService {
     return firm;
   }
 
-  /** Exactly what the client gets, for staff who can open the file in their own department anyway. */
-  async preview(user: AuthenticatedRequest['user'], caseNumber: string) {
-    const { tenantId, userId } = user;
+  /** The file with this Case ID, if this person can open it in their own department anyway. */
+  async reachable(user: AuthenticatedRequest['user'], caseNumber: string): Promise<Prisma.DocCaseWhereInput> {
     const { sees, docUser, processUser, leadScope } = lineAccess(user);
     const own = sees.Sales ? await leadOwnerFilter({ ...user, scope: leadScope.scope }, this.prisma) : null;
     const ways: Prisma.DocCaseWhereInput[] = [
@@ -148,8 +147,14 @@ export class PortalService {
     // An empty way means "every file", but Prisma would drop it out of an OR and leave only the others.
     const reach = ways.some((way) => !Object.keys(way).length) ? {} : { OR: ways };
     const code = caseCodeOf(caseNumber);
+    return { tenantId: user.tenantId, deletedAt: null, AND: [{ OR: [{ caseNumber }, ...(code ? fileWithCode(code) : [])] }, reach] };
+  }
+
+  /** Exactly what the client gets, for staff. */
+  async preview(user: AuthenticatedRequest['user'], caseNumber: string) {
+    const { tenantId, userId } = user;
     const found = await this.prisma.docCase.findFirst({
-      where: { tenantId, deletedAt: null, AND: [{ OR: [{ caseNumber }, ...(code ? fileWithCode(code) : [])] }, reach] },
+      where: await this.reachable(user, caseNumber),
       select: { ...FILE, lead: { select: { phone: true } } },
     });
     if (!found) throw new ResourceNotFoundError();

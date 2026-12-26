@@ -3,12 +3,12 @@ import { TemporaryServiceError } from '../../types/exceptions';
 import { logger } from '../../utils/logger';
 
 /**
- * Checking one password takes a quarter of a second of pure computing. Done on the server's own thread, a hundred
+ * Checking one password takes almost half a second of pure computing. Done on the server's own thread, a hundred
  * guesses at once made everybody else wait for eight seconds. Here they wait in a line of their own, and past
- * LONGEST_LINE a visitor is asked to try again at once instead of after ten seconds.
- * ponytail: one thread, about four passwords a second; a few threads if real people ever have to wait for it.
+ * LONGEST_LINE a visitor is asked to try again at once instead of after eight seconds or more.
+ * ponytail: one thread, two or three passwords a second; a few threads if real people ever have to wait for it.
  */
-const LONGEST_LINE = 40;
+const LONGEST_LINE = 20;
 const WORK = `
   const { parentPort, workerData } = require('worker_threads');
   const bcrypt = require(workerData);

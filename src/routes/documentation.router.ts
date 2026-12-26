@@ -1,12 +1,12 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, DocCaseStatus, DocDocumentStatus, DocNoteType, DocStorageType, DocPresetCategory, DocumentStatus, DocumentSourceChannel } from '@prisma/client';
+import { Prisma, PrismaClient, DocCaseStatus, DocDocumentStatus, DocNoteType, DocStorageType, DocPresetCategory, DocumentStatus, DocumentSourceChannel } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { DocumentationService, getSuggestions } from '../services/documentation.service';
 import { DocumentService } from '../services/document.service';
 import { DocActivitiesService, DocActivityFilter } from '../services/doc-activities.service';
 import { DocActivityType } from '@prisma/client';
 import { checkFirmUploadUrlAttempts } from '../services/auth/RateLimitService';
-import { ValidationError } from '../types/exceptions';
+import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
 import { CaseReportsService } from '../services/case-reports.service';
 import {
@@ -18,6 +18,7 @@ import {
 } from '../domain/document-upload';
 import { virusScanService } from '../services/virus-scan.service';
 import { assertLeadInScope } from '../utils/lead-scope.helper';
+import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { mountDocumentContent, mountDownloadAll } from './document-content.handler';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -49,6 +50,20 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
     };
   router.param('id', uuidParam('id'));
   router.param('caseId', uuidParam('caseId'));
+
+  /**
+   * Whoever may only see their own files may only change those too. A colleague's file is a 404, the same as when
+   * reading it. Goes after permissionMiddleware on every address that writes to one file.
+   */
+  const byCase = (req: Request): Prisma.DocCaseWhereInput => ({ id: (req.params.caseId ?? req.params.id) as string });
+  const byPaper = (req: Request): Prisma.DocCaseWhereInput => ({ documents: { some: { id: req.params.id as string } } });
+  const byUpload = (req: Request): Prisma.DocCaseWhereInput => ({ uploadedDocuments: { some: { id: req.params.id as string } } });
+  const onOwnFile = (which: (req: Request) => Prisma.DocCaseWhereInput) => async (req: Request, _res: Response, next: NextFunction) => {
+    if (hasPermission(req, 'doc:case:view-all')) return next();
+    const { tenantId, userId } = (req as AuthenticatedRequest).user;
+    const own = await prisma.docCase.findFirst({ where: { tenantId, AND: [which(req), docCaseVisibilityWhere(userId)] }, select: { id: true } });
+    next(own ? undefined : new ResourceNotFoundError());
+  };
 
   // ─── PRESETS ───────────────────────────────────────────────────────────────
 
@@ -326,7 +341,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/cases/:id/transfer */
-  router.post('/cases/:id/transfer', authMiddleware, permissionMiddleware('doc:transfer'),
+  router.post('/cases/:id/transfer', authMiddleware, permissionMiddleware('doc:transfer'), onOwnFile(byCase),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -344,7 +359,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/cases/:id/override */
-  router.post('/cases/:id/override', authMiddleware, permissionMiddleware('doc:override'),
+  router.post('/cases/:id/override', authMiddleware, permissionMiddleware('doc:override'), onOwnFile(byCase),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -360,7 +375,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/cases/:id/notes */
-  router.post('/cases/:id/notes', authMiddleware, permissionMiddleware('doc:edit'),
+  router.post('/cases/:id/notes', authMiddleware, permissionMiddleware('doc:edit'), onOwnFile(byCase),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -375,7 +390,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/cases/:id/reminders */
-  router.post('/cases/:id/reminders', authMiddleware, permissionMiddleware('doc:edit'),
+  router.post('/cases/:id/reminders', authMiddleware, permissionMiddleware('doc:edit'), onOwnFile(byCase),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -394,7 +409,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/cases/:id/documents */
-  router.post('/cases/:id/documents', authMiddleware, permissionMiddleware('doc:edit'),
+  router.post('/cases/:id/documents', authMiddleware, permissionMiddleware('doc:edit'), onOwnFile(byCase),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -414,7 +429,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   // ─── DOCUMENTS ─────────────────────────────────────────────────────────────
 
   /** PATCH /api/v1/documentation/documents/:id/status */
-  router.patch('/documents/:id/status', authMiddleware, permissionMiddleware('doc:edit'),
+  router.patch('/documents/:id/status', authMiddleware, permissionMiddleware('doc:edit'), onOwnFile(byPaper),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -433,7 +448,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** PATCH /api/v1/documentation/documents/:id/verify */
-  router.patch('/documents/:id/verify', authMiddleware, permissionMiddleware('doc:verify'),
+  router.patch('/documents/:id/verify', authMiddleware, permissionMiddleware('doc:verify'), onOwnFile(byPaper),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -451,7 +466,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/documents/:id/storage-refs */
-  router.post('/documents/:id/storage-refs', authMiddleware, permissionMiddleware('doc:edit'),
+  router.post('/documents/:id/storage-refs', authMiddleware, permissionMiddleware('doc:edit'), onOwnFile(byPaper),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -488,7 +503,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/cases/:caseId/files/upload-url */
-  router.post('/cases/:caseId/files/upload-url', authMiddleware, permissionMiddleware('doc:upload'),
+  router.post('/cases/:caseId/files/upload-url', authMiddleware, permissionMiddleware('doc:upload'), onOwnFile(byCase),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -512,7 +527,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/cases/:caseId/files/confirm-upload */
-  router.post('/cases/:caseId/files/confirm-upload', authMiddleware, permissionMiddleware('doc:upload'),
+  router.post('/cases/:caseId/files/confirm-upload', authMiddleware, permissionMiddleware('doc:upload'), onOwnFile(byCase),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -574,7 +589,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
     (ctx, req) => docFiles.listCaseDocumentsForDownload(ctx, req.params.caseId, { restrictToUserId: docScope(req) }));
 
   /** PATCH /api/v1/documentation/files/:id/status */
-  router.patch('/files/:id/status', authMiddleware, permissionMiddleware('doc:file:manage'),
+  router.patch('/files/:id/status', authMiddleware, permissionMiddleware('doc:file:manage'), onOwnFile(byUpload),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -592,7 +607,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** POST /api/v1/documentation/files/:id/replace */
-  router.post('/files/:id/replace', authMiddleware, permissionMiddleware('doc:upload'),
+  router.post('/files/:id/replace', authMiddleware, permissionMiddleware('doc:upload'), onOwnFile(byUpload),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -628,7 +643,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
   );
 
   /** DELETE /api/v1/documentation/files/:id */
-  router.delete('/files/:id', authMiddleware, permissionMiddleware('doc:file:manage'),
+  router.delete('/files/:id', authMiddleware, permissionMiddleware('doc:file:manage'), onOwnFile(byUpload),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;

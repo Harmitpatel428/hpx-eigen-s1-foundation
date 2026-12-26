@@ -114,11 +114,11 @@ describe('portal preview authz', () => {
     expect((await get(c.caseNumber!, u.token)).status).toBe(403);
   });
   it('404 for an unknown case number', async () => {
-    const u = await grant(tenantId, ['portal:preview']);
+    const u = await grant(tenantId, ['portal:preview', 'doc:view', 'doc:case:view-all']);
     expect((await get('HPX-ZZZZ-ZZZZ', u.token)).status).toBe(404);
   });
   it('404 for another tenant\'s case (cross-tenant isolation)', async () => {
-    const u = await grant(tenantId, ['portal:preview']);
+    const u = await grant(tenantId, ['portal:preview', 'doc:view', 'doc:case:view-all']);
     const c = await makeCase(otherTenantId, { active: true });
     expect((await get(c.caseNumber!, u.token)).status).toBe(404);
   });
@@ -126,7 +126,7 @@ describe('portal preview authz', () => {
 
 describe('portal preview rendering', () => {
   it('ROOT CAUSE: resolves by CASE NUMBER and returns the case data (was 500 on UUID parse)', async () => {
-    const u = await grant(tenantId, ['portal:preview']);
+    const u = await grant(tenantId, ['portal:preview', 'doc:view', 'doc:case:view-all']);
     const c = await makeCase(tenantId, { active: true, company: 'Resolve By Number Ltd' });
     const r = await get(c.caseNumber!, u.token);
     expect(r.status).toBe(200);
@@ -137,7 +137,7 @@ describe('portal preview rendering', () => {
   });
 
   it('renders content for a NOT-yet-activated case with portalActive:false (no activation gate in preview)', async () => {
-    const u = await grant(tenantId, ['portal:preview']);
+    const u = await grant(tenantId, ['portal:preview', 'doc:view', 'doc:case:view-all']);
     const c = await makeCase(tenantId, { active: false });
     await prisma.docCaseDocument.create({ data: { tenantId, caseId: c.id, name: 'KYC', status: DocDocumentStatus.RECEIVED, clientVisible: true, receivedAt: new Date() } });
     await prisma.docCaseNote.create({ data: { tenantId, caseId: c.id, content: 'Visible update', clientVisible: true, createdBy: uid() } });
@@ -151,7 +151,7 @@ describe('portal preview rendering', () => {
   });
 
   it('shows only what is published, in three document states, without reasons or anything internal', async () => {
-    const u = await grant(tenantId, ['portal:preview']);
+    const u = await grant(tenantId, ['portal:preview', 'doc:view', 'doc:case:view-all']);
     const c = await makeCase(tenantId, { active: true });
     const doc = (name: string, status: DocDocumentStatus, clientVisible = true) => ({ tenantId, caseId: c.id, name, status, clientVisible, receivedAt: new Date(), rejectionReason: 'looks edited' });
     await prisma.docCaseDocument.createMany({ data: [
@@ -174,7 +174,7 @@ describe('portal preview rendering', () => {
   });
 
   it('says that the mandate is uploaded only once a file is there', async () => {
-    const u = await grant(tenantId, ['portal:preview']);
+    const u = await grant(tenantId, ['portal:preview', 'doc:view', 'doc:case:view-all']);
     const mandate = async (status?: 'PENDING_UPLOAD' | 'UPLOADED') => {
       const c = await makeCase(tenantId, { active: true });
       if (status) {

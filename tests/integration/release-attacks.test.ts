@@ -24,9 +24,9 @@ describe('passwords', () => {
 
   it('wait in a line that has an end, and work again afterwards', async () => {
     const hash = await hashPassword(PASSWORD);
-    const all = await Promise.allSettled(Array.from({ length: 60 }, () => isPassword('no', hash)));
+    const all = await Promise.allSettled(Array.from({ length: 30 }, () => isPassword('no', hash)));
     const refused = all.filter((one) => one.status === 'rejected').map((one) => (one as PromiseRejectedResult).reason.httpStatus);
-    expect(refused).toEqual(Array(20).fill(503));
+    expect(refused).toEqual(Array(10).fill(503));
     expect([await isPassword(PASSWORD, hash), await isPassword('no', hash)]).toEqual([true, false]);
     await expect(isPassword(PASSWORD, 'not a hash')).resolves.toBe(false);
   });
@@ -64,6 +64,7 @@ describe('odd requests are the caller’s mistake, not a crash', () => {
     ['PUT', '/settings/opportunity-types/reorder', {}], ['PUT', '/settings/opportunity-types/reorder', { typeIds: [5] }],
     ['POST', '/users/invite', { email: { a: 1 }, roleId: crypto.randomUUID() }], ['POST', '/users/invite', { email: ['a@b.cc'], roleId: crypto.randomUUID() }],
     ['POST', '/users/invite', { email: '<x>@y.zz', roleId: crypto.randomUUID() }], ['POST', '/users/invite', { email: `${'x'.repeat(300)}@y.zz`, roleId: crypto.randomUUID() }],
+    ['POST', '/auth/login', { email: 'a\u0000@b.cc', password: 'x' }],
     ['PATCH', '/users/me', { firstName: '<img src=x>' }], ['PATCH', '/users/me', { phone: '<script>' }], ['PATCH', '/users/me', { avatarUrl: 'javascript:alert(1)' }],
   ])('%s %s %j → 400', async (method, path, body) => {
     const owner = await w.staff(firm, 'admin');
@@ -76,6 +77,54 @@ describe('odd requests are the caller’s mistake, not a crash', () => {
     expect((await save({ firstName: 'D’Souza', lastName: 'K', phone: '12345' })).status).toBe(200);
     expect((await save({ firstName: 'आशा', lastName: null, phone: '98250 10001' })).status).toBe(200);
     expect(await w.prisma.user.findUniqueOrThrow({ where: { id: old.id } })).toMatchObject({ firstName: 'आशा', lastName: null, phone: '+919825010001' });
+  });
+
+  it('Save pressed eight times at once makes one lead and one file, and says so', async () => {
+    const owner = await w.staff(firm, 'admin');
+    const phone = `+9198${String(crypto.randomInt(1e8)).padStart(8, '0')}`;
+    const eight = (path: string, body: unknown) => Promise.all(Array.from({ length: 8 }, () => w.call('POST', path, { as: owner, body })));
+    const leads = await eight('/leads', { firstName: 'Twice', lastName: 'Pressed', phone });
+    expect(leads.map(({ status }) => status).sort()).toEqual([201, ...Array(7).fill(409)]);
+    const leadId = leads.find(({ status }) => status === 201)!.body.data.id;
+    const files = await eight('/documentation/cases', { leadId });
+    expect(files.map(({ status }) => status).sort()).toEqual([201, ...Array(7).fill(409)]);
+    expect(await w.prisma.docCase.count({ where: { leadId } })).toBe(1);
+  });
+
+  it('a file is not given to somebody of another firm, or to nobody at all', async () => {
+    const owner = await w.staff(firm, 'admin');
+    const stranger = await w.staff(await w.firm('Another Firm'), 'admin');
+    const lead = await w.prisma.lead.create({ data: { tenantId: firm.id, firstName: 'A', lastName: 'B', ownerId: owner.id } });
+    const open = (assignedTo: unknown) => w.call('POST', '/documentation/cases', { as: owner, body: { leadId: lead.id, assignedTo } });
+    expect([(await open(stranger.id)).status, (await open(crypto.randomUUID())).status, (await open({ not: '' })).status]).toEqual([400, 400, 400]);
+    expect((await open(owner.id)).status).toBe(201);
+  });
+
+  it('somebody who may only work on their own files can neither change nor preview a colleague’s', async () => {
+    const can = ['doc:view', 'doc:edit', 'doc:upload', 'doc:verify', 'doc:file:manage', 'doc:transfer', 'doc:override', 'portal:preview'];
+    const [clerk, colleague] = [await w.staff(firm, can, {}, 'OWN'), await w.staff(firm, can, {}, 'OWN')];
+    const manager = await w.staff(firm, [...can, 'doc:case:view-all']);
+    const lead = await w.prisma.lead.create({ data: { tenantId: firm.id, firstName: 'A', lastName: 'B', ownerId: colleague.id } });
+    const file = await w.prisma.docCase.create({ data: { tenantId: firm.id, leadId: lead.id, createdBy: colleague.id, status: 'ACTIVE', caseNumber: `ATK-${crypto.randomBytes(4).toString('hex').toUpperCase().replace(/[01]/g, 'X').replace(/^(....)/, '$1-')}` } });
+    const paper = await w.prisma.docCaseDocument.create({ data: { tenantId: firm.id, caseId: file.id, name: 'PAN', isMandatory: true, isBlocking: true, displayOrder: 0, status: 'PENDING_COLLECTION', metadataValues: {} } });
+    const upload = await w.prisma.document.create({ data: { tenantId: firm.id, caseId: file.id, name: 'PAN', category: 'GENERAL', status: 'RECEIVED', sourceChannel: 'EMAIL', uploadedByParty: 'FIRM', uploadedByUserId: colleague.id, originalFilename: 'pan.pdf', mimeType: 'application/pdf', sizeBytes: 5, storageKey: crypto.randomUUID() } });
+    const at = `/documentation/cases/${file.id}`;
+    const ways: [string, string, object?][] = [
+      ['POST', `${at}/notes`, { content: 'x' }], ['POST', `${at}/reminders`, { reminderDate: '2027-01-01' }], ['POST', `${at}/documents`, { name: 'x' }], ['POST', `${at}/transfer`, {}], ['POST', `${at}/override`, { reason: 'x' }],
+      ['PATCH', `/documentation/documents/${paper.id}/status`, { status: 'RECEIVED' }], ['PATCH', `/documentation/documents/${paper.id}/verify`, { result: 'APPROVED' }], ['POST', `/documentation/documents/${paper.id}/storage-refs`, { storageType: 'PHYSICAL', reference: 'x' }],
+      ['POST', `${at}/files/upload-url`, { fileName: 'a.pdf', contentType: 'application/pdf', fileSizeBytes: 5 }], ['POST', `${at}/files/confirm-upload`, { uploadId: crypto.randomUUID(), fileName: 'a.pdf', category: 'GENERAL', name: 'a', sourceChannel: 'EMAIL' }],
+      ['PATCH', `/documentation/files/${upload.id}/status`, { status: 'VERIFIED' }], ['POST', `/documentation/files/${upload.id}/replace`, { uploadId: crypto.randomUUID(), fileName: 'a.pdf', sourceChannel: 'EMAIL' }], ['DELETE', `/documentation/files/${upload.id}`],
+      ['GET', `/portal/preview/${file.caseNumber}`], ['GET', `/portal/file/${file.caseNumber}`],
+    ];
+    const seen: string[] = [];
+    for (const [method, path, body] of ways) { const { status } = await w.call(method, path, { as: clerk, body }); if (status !== 404) seen.push(`${method} ${path} ${status}`); }
+    expect(seen).toEqual([]);
+    for (const one of [colleague, manager]) {
+      expect((await w.call('POST', `${at}/notes`, { as: one, body: { content: 'mine' } })).status).toBe(201);
+      expect((await w.call('PATCH', `/documentation/documents/${paper.id}/status`, { as: one, body: { status: 'RECEIVED' } })).status).not.toBe(404);
+      expect((await w.call('GET', `/portal/preview/${file.caseNumber}`, { as: one })).status).toBe(200);
+    }
+    expect(await w.prisma.docCaseNote.count({ where: { caseId: file.id } })).toBe(2);
   });
 
   it('a list of opportunities has a largest page', async () => {
