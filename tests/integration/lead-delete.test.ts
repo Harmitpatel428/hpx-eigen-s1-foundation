@@ -89,6 +89,7 @@ describe('deleting leads', () => {
     const mine = await mkLead({ ownerId: rep.id });
     const notMine = await mkLead();
     const before = await deleteAudits();
+    expect((await del(theirs.id)).status).toBe(404); // single delete, even for the org-wide admin
     for (const id of [theirs.id, notMine.id]) {
       const res = await bulk([mine.id, id], rep);
       expect([res.status, res.body.code, res.body.message]).toEqual([409, 'NOTHING_DELETED', NOTHING]);

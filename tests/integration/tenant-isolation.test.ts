@@ -190,8 +190,9 @@ describe('Tenant Isolation — Lead Operations', () => {
 
     const r = await api('POST', `/api/v1/leads/bulk-delete`, {
       token: a.token,
-      body: { leadIds: [bLead.id] },
+      body: { ids: [bLead.id] },
     });
+    expect(r.status).toBe(409);
 
     const check = await prisma.lead.findUnique({ where: { id: bLead.id } });
     expect(check?.deletedAt).toBeNull();
