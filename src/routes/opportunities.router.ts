@@ -126,7 +126,7 @@ export function createOpportunitiesRouter(prisma: PrismaClient): Router {
 
         const stage = req.query.stage as OpportunityStage | undefined;
         const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
-        const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : 50;
+        const pageSize = Math.min(200, req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : 50);
 
         if (stage && !Object.values(OpportunityStage).includes(stage)) {
           throw new ValidationError(

@@ -65,6 +65,7 @@ import { createMandateRouter } from './routes/mandate.router';
 import * as Sentry from '@sentry/node';
 
 const app = express();
+app.disable('x-powered-by');
 
 // Trust only the real proxy hop count (req.ip / rate limiting key off it). Default false = socket address,
 // correct for local dev. Production behind a load balancer MUST set TRUST_PROXY_HOPS to the hop count.
@@ -267,11 +268,11 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     return;
   }
 
-  // The request itself is bad: an unreadable body (body-parser sets a 4xx status), or a value the
+  // The request itself is bad: an unreadable body or address (both come with a 4xx status), or a value the
   // database cannot take as an id or as text (22021 = null character).
   const { status, expose, message = '' } = err as { status?: number; expose?: boolean; message?: string };
   const badValue = /Error creating UUID|invalid input syntax for type uuid|code: "22021"/.test(message);
-  if (badValue || (expose && status && status >= 400 && status < 500)) {
+  if (badValue || ((expose || err instanceof URIError) && status && status >= 400 && status < 500)) {
     logger.warn({ err, correlationId, path: _req.path }, 'Malformed request');
     res.status(badValue ? 400 : status!).json({
       code: 'INVALID_REQUEST',

@@ -143,6 +143,7 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
           status?: string; assignedTo?: string; isReady?: string; search?: string;
           page?: string; pageSize?: string; fieldFilters?: string; sortBy?: string; sortDir?: string;
         };
+        if (status && !Object.values(DocCaseStatus).includes(status as DocCaseStatus)) throw new ValidationError(`status must be one of: ${Object.values(DocCaseStatus).join(', ')}`);
         // ponytail: fieldFilters is a JSON-encoded query param — keeps GET /cases as the one list endpoint rather than adding POST /cases/search
         let parsedFilters: { fieldId: string; operator: string; value?: unknown }[] | undefined;
         if (fieldFilters !== undefined) {

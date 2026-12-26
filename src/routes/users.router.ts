@@ -9,6 +9,7 @@ import { ValidationError, BusinessRuleViolationError, DuplicateResourceError } f
 import { AuditService } from '../services/audit.service';
 import { NotificationService } from '../services/notification.service';
 import { emailService } from '../services/email.service';
+import { parse, plainLine, SAY } from '../domain/identity';
 import { checkInviteCreation } from '../services/auth/RateLimitService';
 import { addressOf } from '../services/auth/gate';
 
@@ -114,6 +115,19 @@ export function createUsersRouter(prisma: PrismaClient): Router {
         select: { firstName: true, lastName: true, phone: true, avatarUrl: true },
       });
 
+      // Checked only where something changes: an old value that no longer fits must not block saving the rest.
+      const wrong: Record<string, string> = {};
+      const changed = (field: keyof NonNullable<typeof beforeState>) => data[field] && data[field] !== beforeState?.[field];
+      for (const field of ['firstName', 'lastName'] as const) {
+        if (changed(field) && !plainLine(data[field], 100)) wrong[field] = 'Enter a name without signs like < or >.';
+      }
+      if (changed('phone')) {
+        const phone = parse.phone(data.phone);
+        if (phone) data.phone = phone; else wrong.phone = SAY.phone;
+      }
+      if (changed('avatarUrl') && !/^https:\/\//i.test(data.avatarUrl!)) wrong.avatarUrl = 'Use a link that starts with https://.';
+      if (Object.keys(wrong).length) throw new ValidationError(Object.values(wrong)[0], wrong);
+
       await prisma.user.update({
         where: { id: userId },
         data,
@@ -160,7 +174,7 @@ export function createUsersRouter(prisma: PrismaClient): Router {
       const { email, roleId } = req.body as { email: string; roleId: string };
 
       if (!email || !roleId) throw new ValidationError('email and roleId are required.');
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) throw new ValidationError('Invalid email address.');
+      if (!parse.email(email)) throw new ValidationError('Invalid email address.');
 
       await checkInviteCreation(userId, tenantId, addressOf(req));
 

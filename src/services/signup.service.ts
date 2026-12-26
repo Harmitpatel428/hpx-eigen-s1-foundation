@@ -1,5 +1,5 @@
 import { Prisma, PrismaClient } from '@prisma/client';
-import bcrypt from 'bcryptjs';
+import { hashPassword } from './auth/passwords';
 import { check, isHeldName, prefixFrom, splitName } from '../domain/identity';
 import { validatePasswordStrength } from '../domain/password-policy';
 import { AppException, RetryTag, TooManyTriesError, ValidationError } from '../types/exceptions';
@@ -14,9 +14,9 @@ import OrgInitService from './OrgInitService';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type Db = PrismaClient | Prisma.TransactionClient;
-/** Older accounts were stored with the capitals their owner typed. Newest first: one address can have an account in several firms, and a website that cannot ask which one opens the one joined last. */
+/** Older accounts were stored with the capitals their owner typed. Confirmed ones first, or five strangers could hide the real one. Then newest first: one address can have an account in several firms, and a website that cannot ask which one opens the one joined last. */
 export async function accountsOf(db: Db, email: string): Promise<string[]> {
-  const rows = await db.$queryRaw<{ id: string }[]>`SELECT id FROM "User" WHERE lower(email) = ${email} AND "deletedAt" IS NULL ORDER BY "createdAt" DESC, id LIMIT 5`;
+  const rows = await db.$queryRaw<{ id: string }[]>`SELECT id FROM "User" WHERE lower(email) = ${email} AND "deletedAt" IS NULL ORDER BY "emailVerified" IS NULL, "createdAt" DESC, id LIMIT 5`;
   return rows.map((row) => row.id);
 }
 
@@ -75,7 +75,7 @@ export class SignupService {
     const who = splitName(name);
     const weak = validatePasswordStrength(password, { email, ...who });
     if (weak) throw new ValidationError(weak, { password: weak });
-    const passwordHash = await bcrypt.hash(password as string, 12);
+    const passwordHash = await hashPassword(password as string);
 
     return this.prisma.$transaction(async (tx) => {
       // One address cannot open two firms at the same moment. The function returns nothing, which only $executeRaw can read.

@@ -1,7 +1,7 @@
 /**
  * Signup / Org Initiation — Integration Tests
  *
- * Proves POST /api/auth/signup atomically provisions Tenant + User + admin
+ * Proves POST /api/v1/auth/signup/finish atomically provisions Tenant + User + admin
  * role assignment, rolls back completely on mid-transaction failure, and is
  * idempotent under duplicate and concurrent requests.
  *
@@ -18,12 +18,13 @@ import express, { Request, Response, NextFunction } from 'express';
 
 import { createAuthRouter } from '../../src/routes/auth.router';
 import { AppException } from '../../src/types/exceptions';
+import { TokenService } from '../../src/services/auth/TokenService';
+import { openWorld, World } from '../helpers/world';
 import { PRESET_ROLES } from '../../src/domain/preset-roles';
 
 const prisma = new PrismaClient();
 
-let server: http.Server;
-let baseUrl: string;
+let w: World;
 
 const EMAIL_A = `signup-test-a-${crypto.randomUUID().slice(0, 8)}@example.com`;
 const EMAIL_B = `signup-test-b-${crypto.randomUUID().slice(0, 8)}@example.com`;
@@ -44,64 +45,27 @@ function makeTestApp(client: PrismaClient) {
   return app;
 }
 
-async function api(
-  path: string,
-  body: unknown,
-): Promise<{ status: number; body: any }> {
-  const res = await fetch(`${baseUrl}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  let parsed: any;
-  try { parsed = await res.json(); } catch { parsed = null; }
-  if (res.status >= 500 && parsed?.detail) {
-    console.error(`[signup-test] ${path} → ${res.status}:`, parsed.detail);
-  }
-  return { status: res.status, body: parsed };
+/** Opens a firm through the link in the letter, the only way there is. */
+async function openFirm(email: string, url = w.base): Promise<{ status: number; body: any }> {
+  const token = crypto.randomUUID();
+  await prisma.signupRequest.create({ data: { email, tokenHash: new TokenService().hashToken(token), expiresAt: new Date(Date.now() + 60_000), data: { companyName: companyOf(email), name: 'Asha Rao', phone: '+919825010001', age: 34 } } });
+  const res = await fetch(`${url}/api/v1/auth/signup/finish`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, password: 'Mango-Tree-41-Lane' }) });
+  const body = await res.json() as any;
+  if (body.data?.firm) w.track(body.data.firm.id);
+  return { status: res.status, body };
 }
+const companyOf = (email: string) => `Test Co ${email.slice(12, 20)}`;
 
-function signupBody(email: string) {
-  return { email, password: 'S3curePassw0rd!', companyName: `Test Co ${email.slice(12, 20)}` };
-}
-
-/** Deletes every row created for the given test emails, children first. */
-async function cleanup(emails: string[]) {
-  const users = await prisma.user.findMany({ where: { email: { in: emails } }, select: { id: true, tenantId: true } });
-  const userIds = users.map(u => u.id);
-  const tenantIds = [...new Set(users.map(u => u.tenantId))];
-
-  await prisma.rolePermission.deleteMany({ where: { role: { tenantId: { in: tenantIds } } } });
-  await prisma.userRole.deleteMany({ where: { userId: { in: userIds } } });
-  await prisma.role.deleteMany({ where: { tenantId: { in: tenantIds } } });
-  await prisma.team.deleteMany({ where: { tenantId: { in: tenantIds } } });
-  await prisma.department.deleteMany({ where: { tenantId: { in: tenantIds } } });
-  await prisma.verificationToken.deleteMany({ where: { userId: { in: userIds } } });
-  await prisma.auditLog.deleteMany({ where: { tenantId: { in: tenantIds } } });
-  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
-  await prisma.tenant.deleteMany({ where: { id: { in: tenantIds } } });
-}
-
-beforeAll(async () => {
-  const app = makeTestApp(prisma);
-  await new Promise<void>((resolve) => {
-    server = app.listen(0, () => {
-      const addr = server.address() as { port: number };
-      baseUrl = `http://127.0.0.1:${addr.port}`;
-      resolve();
-    });
-  });
-});
-
+beforeAll(async () => { w = await openWorld(); });
 afterAll(async () => {
-  await cleanup([EMAIL_A, EMAIL_B]);
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await prisma.signupRequest.deleteMany({ where: { email: { in: [EMAIL_A, EMAIL_B] } } });
+  await w.close();
   await prisma.$disconnect();
 });
 
-describe('POST /api/v1/auth/signup', () => {
+describe('POST /api/v1/auth/signup/finish', () => {
   it('creates tenant + user + admin role assignment atomically', async () => {
-    const { status, body } = await api('/api/v1/auth/signup', signupBody(EMAIL_A));
+    const { status, body } = await openFirm(EMAIL_A);
     expect(status).toBe(201);
     expect(body.success).toBe(true);
 
@@ -137,17 +101,13 @@ describe('POST /api/v1/auth/signup', () => {
     const dept = await prisma.department.findUnique({ where: { id: user!.departmentId! } });
     expect(dept!.tenantId).toBe(tenant!.id);
 
-    // Verification token persisted
-    const tokenRow = await prisma.verificationToken.findFirst({ where: { userId: user!.id } });
-    expect(tokenRow).not.toBeNull();
-
-    // Audit chain connects USER_REGISTERED → RBAC init entries
+    // Audit chain connects FIRM_OPENED → RBAC init entries
     const registered = await prisma.auditLog.findFirst({
-      where: { tenantId: tenant!.id, eventType: 'USER_REGISTERED' },
+      where: { tenantId: tenant!.id, eventType: 'FIRM_OPENED' },
     });
     expect(registered).not.toBeNull();
     // Chain continuity within THIS org's provisioning entries. The first
-    // RBAC entry must chain directly onto USER_REGISTERED. (The global tip
+    // RBAC entry must chain directly onto FIRM_OPENED. (The global tip
     // can't be compared — parallel suites append to the same chain.)
     const deptAudit = await prisma.auditLog.findFirst({
       where: { tenantId: tenant!.id, eventType: 'department_created' },
@@ -181,7 +141,7 @@ describe('POST /api/v1/auth/signup', () => {
     const tenantsBefore = await prisma.tenant.count();
     const usersBefore = await prisma.user.count({ where: { email: EMAIL_A } });
 
-    const { status, body } = await api('/api/v1/auth/signup', signupBody(EMAIL_A));
+    const { status, body } = await openFirm(EMAIL_A);
     expect(status).toBe(409);
     expect(body.code).toBe('USER_EXISTS');
 
@@ -191,8 +151,8 @@ describe('POST /api/v1/auth/signup', () => {
 
   it('serializes concurrent same-email signups into exactly one org', async () => {
     const results = await Promise.allSettled([
-      api('/api/v1/auth/signup', signupBody(EMAIL_B)),
-      api('/api/v1/auth/signup', signupBody(EMAIL_B)),
+      openFirm(EMAIL_B),
+      openFirm(EMAIL_B),
     ]);
     const settled = results.map(r => (r.status === 'fulfilled' ? r.value : null)).filter(Boolean);
 
@@ -251,30 +211,18 @@ describe('POST /api/v1/auth/signup', () => {
 
     try {
       const email = `signup-test-fail-${crypto.randomUUID().slice(0, 8)}@example.com`;
-      const res = await fetch(`${poisonedUrl}/api/v1/auth/signup`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(signupBody(email)),
-      });
+      const res = await openFirm(email, poisonedUrl);
       expect(res.status).toBe(500);
 
       // Nothing may persist — no orphaned tenant, user, role, or audit rows.
       expect(await prisma.user.count({ where: { email } })).toBe(0);
       const orphans = await prisma.tenant.findMany({
-        where: { name: signupBody(email).companyName },
+        where: { name: companyOf(email) },
       });
       expect(orphans.length).toBe(0);
-      await cleanup([email]); // no-op if rollback held; fails loudly below if not
+      await prisma.signupRequest.deleteMany({ where: { email } });
     } finally {
       await new Promise<void>((resolve) => poisonedServer.close(() => resolve()));
     }
-  });
-
-  it('rejects invalid payloads with 400', async () => {
-    const missing = await api('/api/v1/auth/signup', { email: 'x@example.com', password: 'longenough1' });
-    expect(missing.status).toBe(400);
-
-    const shortPassword = await api('/api/v1/auth/signup', { email: 'y@example.com', password: 'short', companyName: 'C' });
-    expect(shortPassword.status).toBe(400);
   });
 });

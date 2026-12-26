@@ -1,5 +1,5 @@
 import { PrismaClient, Prisma, UserStatus, SessionStatus } from '@prisma/client';
-import bcrypt from 'bcryptjs';
+import { hashPassword } from './auth/passwords';
 import { AuditService } from './audit.service';
 import {
   ResourceNotFoundError,
@@ -187,7 +187,7 @@ export class UserService {
     });
     if (policyError) throw new ValidationError(policyError);
 
-    const hashed = await bcrypt.hash(newPassword, 12);
+    const hashed = await hashPassword(newPassword);
 
     const sessionsRevoked = await this.prisma.$transaction(async (tx) => {
       // Tenant-scoped write (defence in depth) — also fails closed if the target was

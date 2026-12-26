@@ -1,5 +1,5 @@
 import { PrismaClient, InvitationStatus, InvitationEmailStatus } from '@prisma/client';
-import bcrypt from 'bcryptjs';
+import { hashPassword } from './auth/passwords';
 import { AuditService } from './audit.service';
 import { EmailService, emailCanSend } from './email.service';
 import { assertNameApproved, FirmService } from './firm.service';
@@ -191,7 +191,7 @@ export class InvitationService {
     // Pre-hash password outside the transaction (slow bcrypt should not hold DB lock)
     let passwordHash: string | undefined;
     if (typeof password === 'string' && password.length <= 200) {
-      passwordHash = await bcrypt.hash(password, 12);
+      passwordHash = await hashPassword(password);
     }
 
     const accepted = await this.prisma.$transaction(async (tx) => {

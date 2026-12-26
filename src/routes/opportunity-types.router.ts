@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { ValidationError } from '../types/exceptions';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { OpportunityTypesService } from '../services/opportunity-types.service';
 
@@ -62,7 +63,8 @@ export function createOpportunityTypesRouter(prisma: PrismaClient): Router {
         res.status(401).json({ message: 'Tenant ID missing from token' });
         return;
       }
-      const { typeIds } = req.body as { typeIds: string[] };
+      const { typeIds } = (req.body ?? {}) as { typeIds: string[] };
+      if (!Array.isArray(typeIds) || !typeIds.every((id) => typeof id === 'string')) throw new ValidationError('typeIds must be a list of IDs.');
       await service.reorderTypes({ tenantId: user.tenantId, userId: user.userId }, typeIds);
       res.json({ success: true });
     } catch (err) {

@@ -1,5 +1,4 @@
 import { Prisma, PrismaClient, SessionStatus, UserStatus } from '@prisma/client';
-import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import {
@@ -14,7 +13,6 @@ export interface RefreshResult {
   accessToken: string;
 }
 
-const BCRYPT_COST = parseInt(process.env.BCRYPT_COST ?? '12', 10);
 // Single source of truth for the access-token TTL. signAccessToken() is the ONE signer used by
 // login, signup/accept-invite (router delegates) AND refresh, so every access token is minted
 // identically. A NUMBER of seconds (never a day-based string literal like '7d'), so the reg#9
@@ -303,12 +301,5 @@ export class AuthService {
     });
 
     return { accessToken };
-  }
-
-  /**
-   * Hash a password using bcrypt.
-   */
-  async hashPassword(password: string): Promise<string> {
-    return bcrypt.hash(password, BCRYPT_COST);
   }
 }

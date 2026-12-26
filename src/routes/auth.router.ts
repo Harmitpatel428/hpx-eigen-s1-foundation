@@ -2,12 +2,12 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
 import { authMiddleware, AuthenticatedRequest, firmIsClosed } from '../middleware/auth.middleware';
 import { AuthService, DISABLED_USER_STATUSES } from '../services/auth.service';
-import { AccountDisabledError, AppException, AuthenticationFailedError, FirmClosedError, ValidationError, InvitationAlreadyAcceptedError, RetryTag } from '../types/exceptions';
-import bcrypt from 'bcryptjs';
+import { AccountDisabledError, AppException, AuthenticationFailedError, FirmClosedError, ValidationError, InvitationAlreadyAcceptedError, RetryTag, TooManyTriesError } from '../types/exceptions';
 import crypto from 'crypto';
 import { emailService } from '../services/email.service';
 import { PermissionService } from '../services/permission.service';
 import { TokenService } from '../services/auth/TokenService';
+import { hashPassword, isPassword } from '../services/auth/passwords';
 import { checkInviteTokenLookup, checkAcceptAttempts, tries } from '../services/auth/RateLimitService';
 import { addressOf, gate, mayWriteTo } from '../services/auth/gate';
 import { checkCode, codeGone, codesAreOn, isKnownDevice, namedOwner, readToken, sendCode, tokenFor, wrongCode } from '../services/auth/device';
@@ -17,7 +17,6 @@ import { validatePasswordStrength } from '../domain/password-policy';
 import { InvitationService } from '../services/invitation.service';
 import { NotificationService } from '../services/notification.service';
 import { AuditService } from '../services/audit.service';
-import OrgInitService from '../services/OrgInitService';
 import { FirmService, publicFirm } from '../services/firm.service';
 import { logger } from '../utils/logger';
 
@@ -55,7 +54,6 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   const invitationService = new InvitationService(prisma);
   const notificationService = new NotificationService(prisma);
   const auditService = new AuditService(prisma);
-  const orgInitService = new OrgInitService(prisma);
   const firms = new FirmService(prisma);
   const signups = new SignupService(prisma);
 
@@ -162,105 +160,10 @@ export function createAuthRouter(prisma: PrismaClient): Router {
   });
 
   // ─── POST /api/auth/signup ────────────────────────────────────────
-  router.post('/signup', async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      if (req.body.password === undefined) {
-        const typed = readSignupForm(req.body);
-        await gate(req, [{ key: `signup:${addressOf(req)}`, most: 5, seconds: HOUR }]);
-        return void res.status(202).json({ email: typed.email, ...await signups.request(typed) });
-      }
-      // The form of the website before this release: three fields. Goes away once the new website is live.
-      const { email, password, companyName } = req.body;
-      if (!email || !password || !companyName || [email, password, companyName].some((v) => typeof v !== 'string')) throw new ValidationError('Email, password, and companyName are required.');
-      if (password.length < 8) throw new ValidationError('Password must be at least 8 chars.');
-
-      // Fast-path duplicate check outside the transaction (authoritative
-      // check happens inside, under the advisory lock).
-      const existingUser = await prisma.user.findFirst({ where: { email } });
-      if (existingUser) return res.status(409).json({ code: 'USER_EXISTS', message: 'Email already registered' });
-
-      const hashedPassword = await bcrypt.hash(password, 12);
-
-      let verificationTokenValue = '';
-
-      // Everything — Tenant, User, verification token, admin role assignment,
-      // RBAC scaffolding, audit entries — commits atomically or not at all.
-      // There is no intermediate state where the org exists without its admin.
-      await prisma.$transaction(async (tx) => {
-        // Serialize concurrent signups of the same email. The schema's user
-        // uniqueness is composite (tenantId, email) by design — invitations
-        // legitimately place one person in multiple tenants — so a global
-        // unique index is not an option; this lock + re-check is the guard.
-        // $executeRaw (not $queryRaw): the lock function returns VOID, which
-        // $queryRaw cannot deserialize ("Failed to deserialize column of type 'void'").
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${email}))`;
-
-        const duplicate = await tx.user.findFirst({ where: { email } });
-        if (duplicate) {
-          throw new AppException('USER_EXISTS', 'Email already registered', RetryTag.USER_ACTION_REQUIRED, 409);
-        }
-
-        const tenant = await tx.tenant.create({ data: { name: companyName } });
-
-        const user = await tx.user.create({
-          data: {
-            email,
-            password: hashedPassword,
-            tenantId: tenant.id,
-            emailVerified: null // CRITICAL: Start unverified
-          }
-        });
-
-        // Verification token (row is data → belongs in the transaction; the
-        // email itself is sent after commit below).
-        const token = tokenService.generateToken();
-        const tokenHash = tokenService.hashToken(token);
-        verificationTokenValue = token;
-
-        await tx.verificationToken.create({
-          data: {
-            userId: user.id,
-            token,
-            tokenHash,
-            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-          }
-        });
-
-        // Audit entry chained onto the global hash chain
-        const auditRecord = await auditService.appendInTx(tx, {
-          tenantId: tenant.id,
-          eventType: 'USER_REGISTERED',
-          entityType: 'User',
-          entityId: user.id,
-          actorUserId: user.id,
-          operation: 'CREATE',
-          payload: { email, emailVerified: false },
-        });
-
-        // Admin role + department/team + role assignment for THIS user,
-        // inside the same transaction. Throws on failure → full rollback.
-        await orgInitService.initializeOrgRBACWithinTx(tx, tenant.id, user.id, {
-          previousAuditHash: auditRecord.currentHash,
-        });
-
-        // Org fully provisioned — leave PROVISIONING.
-        await tx.tenant.update({ where: { id: tenant.id }, data: { status: 'ACTIVE' } });
-      }).catch((err) => {
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          throw new AppException('USER_EXISTS', 'Email already registered', RetryTag.USER_ACTION_REQUIRED, 409);
-        }
-        throw err;
-      });
-
-      // External side effect — strictly AFTER commit, never inside the
-      // transaction. Failure to send is logged; the user can request a resend
-      // via /resend-verification.
-      emailService
-        .sendVerificationEmail(email, verificationTokenValue)
-        .catch((e) => console.error('Email send failed', e));
-
-      res.status(201).json({ success: true, message: 'Account created. Please verify your email.', email });
-    } catch (err) { next(err); }
+  router.post('/signup', async (req: Request, res: Response) => {
+    const typed = readSignupForm(req.body);
+    await gate(req, [{ key: `signup:${addressOf(req)}`, most: 5, seconds: HOUR }]);
+    res.status(202).json({ email: typed.email, ...await signups.request(typed) });
   });
 
   // ─── POST /api/auth/login ─────────────────────────────────────────
@@ -279,7 +182,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
 
     // One address can have an account in several firms, each with its own password. Whoever the password fits is let in.
     const accounts = await prisma.user.findMany({ where: { id: { in: await accountsOf(prisma, email) } }, include: withFirm, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }] });
-    const fits = await Promise.all((accounts.length ? accounts : [{ password: NOBODY }]).map((one) => bcrypt.compare(password, one.password || NOBODY)));
+    const fits = await Promise.all((accounts.length ? accounts : [{ password: NOBODY }]).map((one) => isPassword(password, one.password || NOBODY)));
     const right = accounts.filter((_, i) => fits[i]);
     if (!right.length) return void res.status(401).json(invalidCredentials);
     await Promise.all([undo(), tries.undo(account)]);
@@ -498,7 +401,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
     const { userId, user } = resetToken;
     const weak = validatePasswordStrength(newPassword, user);
     if (weak) throw new ValidationError(weak, { password: weak });
-    const hashedPassword = await bcrypt.hash(newPassword, 12);
+    const hashedPassword = await hashPassword(newPassword);
 
     // Every open session ends in the same step as the new password, or neither happens.
     const sessionsInvalidated = await prisma.$transaction(async (tx) => {
@@ -543,12 +446,16 @@ export function createAuthRouter(prisma: PrismaClient): Router {
       const weak = typeof currentPassword === 'string' ? validatePasswordStrength(newPassword, user) : 'currentPassword must be text.';
       if (weak) return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: weak });
 
-      const valid = await bcrypt.compare(currentPassword, user.password);
-      if (!valid) {
+      // A session left open on somebody's computer must not become a place to guess their password.
+      const guesses = `change-password:${userId}`;
+      const { count, until } = await tries.add(guesses, 15 * 60);
+      if (count > 5) throw new TooManyTriesError(until);
+      if (!await isPassword(currentPassword, user.password)) {
         return res.status(401).json({ success: false, code: 'INVALID_CREDENTIALS', message: 'Current password is incorrect.' });
       }
+      await tries.undo(guesses);
 
-      const hashed = await bcrypt.hash(newPassword, 12);
+      const hashed = await hashPassword(newPassword);
 
       // A password change revokes every session, this one included — the whole point is that
       // a leaked password stops working everywhere, so the caller re-authenticates too. The
