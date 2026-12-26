@@ -796,51 +796,59 @@ export class LeadService {
     return lead;
   }
 
-  /** Soft-delete a lead */
+  /** Soft-delete a lead. The change and its audit row are one transaction: both happen or neither. */
   async deleteLead(ctx: TenantContext, leadId: string, ownerFilter: LeadOwnerFilter = {}) {
     await this.getLeadById(ctx, leadId);
 
-    await orNotFound(this.prisma.lead.update({
-      where: { id: leadId, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter } as Prisma.LeadWhereUniqueInput,
-      data: { deletedAt: new Date() },
-    }));
-
-    await this.audit.log({
-      tenantId: ctx.tenantId,
-      eventType: 'LEAD_DELETED',
-      entityType: 'Lead',
-      entityId: leadId,
-      actorUserId: ctx.userId,
-      operation: 'DELETE',
-      payload: {},
-    });
+    await this.prisma.$transaction(async (tx) => {
+      await orNotFound(tx.lead.update({
+        where: { id: leadId, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter } as Prisma.LeadWhereUniqueInput,
+        data: { deletedAt: new Date() },
+      }));
+      await this.audit.appendInTx(tx, {
+        tenantId: ctx.tenantId,
+        eventType: 'LEAD_DELETED',
+        entityType: 'Lead',
+        entityId: leadId,
+        actorUserId: ctx.userId,
+        operation: 'DELETE',
+        payload: {},
+      });
+    }, { maxWait: 5000, timeout: 15000 });
   }
 
-  /** Bulk soft-delete */
+  /** Bulk soft-delete: every lead asked for, with its audit row, or nothing. */
   async bulkSoftDelete(ctx: TenantContext, leadIds: string[], ownerFilter: LeadOwnerFilter = {}) {
-    const result = await this.prisma.lead.updateMany({
-      where: { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter },
-      data: { deletedAt: new Date() },
-    });
+    const ids = [...new Set(leadIds)];
 
-    // entityId uses "bulk:N" instead of the comma-joined UUID list — a list of
-    // ~75+ UUIDs exceeds PostgreSQL's 2704-byte btree index row cap on
-    // AuditLog_entityType_entityId_idx (error 54000). The delete itself had
-    // already committed by then, so the caller got a 500 while every selected
-    // lead WAS soft-deleted — the production "bulk delete fails" incident.
-    // Same failure/fix as bulkAssign (see its comment); the affected leads are
-    // recoverable from Lead.deletedAt + payload count.
-    await this.audit.log({
-      tenantId: ctx.tenantId,
-      eventType: 'LEADS_BULK_DELETED',
-      entityType: 'Lead',
-      entityId: `bulk:${result.count}`,
-      actorUserId: ctx.userId,
-      operation: 'DELETE',
-      payload: { count: result.count },
-    });
+    await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.lead.updateMany({
+        where: { id: { in: ids }, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter },
+        data: { deletedAt: new Date() },
+      });
+      // One answer for already deleted, out of the caller's view and another firm's id: nothing leaks.
+      if (count !== ids.length) {
+        throw new AppException(
+          'NOTHING_DELETED',
+          'Nothing was deleted. Some of these leads were already deleted or are not yours to delete. Refresh and try again.',
+          RetryTag.USER_ACTION_REQUIRED,
+          409,
+        );
+      }
+      await this.audit.appendInTx(tx, {
+        tenantId: ctx.tenantId,
+        eventType: 'LEADS_BULK_DELETED',
+        entityType: 'Lead',
+        // "bulk:N", never the joined ids: ~75+ UUIDs exceed PostgreSQL's 2704-byte btree
+        // row cap on AuditLog_entityType_entityId_idx (error 54000). The ids go in the payload.
+        entityId: `bulk:${count}`,
+        actorUserId: ctx.userId,
+        operation: 'DELETE',
+        payload: { count, leadIds: ids },
+      });
+    }, { maxWait: 5000, timeout: 15000 });
 
-    return { count: result.count };
+    return { count: ids.length };
   }
 
   /** List soft-deleted leads */

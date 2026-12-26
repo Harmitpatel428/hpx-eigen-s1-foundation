@@ -414,12 +414,14 @@ describe('E. writes and bulk endpoints never act on a lead outside the caller\'s
     expect((await row(W.L.Adel.id)).deletedAt).not.toBeNull();
   });
 
-  it('bulk delete / restore / permanent-delete act on own ids and skip foreign ids', async () => {
+  it('bulk delete refuses a mix with a foreign id; restore / permanent-delete act on own ids and skip it', async () => {
     const t = W.exB.token;
     const own = await ownLead(W.exB.id, 'bulkOwn');
     const del = await call('POST', '/leads/bulk-delete', t, { ids: [own.id, W.L.A1.id] });
-    expect([del.status, del.body.data.count]).toEqual([200, 1]);
+    expect([del.status, del.body.code]).toEqual([409, 'NOTHING_DELETED']);
     expect((await row(W.L.A1.id)).deletedAt).toBeNull();
+    expect((await row(own.id)).deletedAt).toBeNull();
+    expect((await call('POST', '/leads/bulk-delete', t, { ids: [own.id] })).body.data.count).toBe(1);
     const res = await call('POST', '/leads/bulk-restore', t, { ids: [own.id, W.L.Adel.id] });
     expect([res.status, res.body.data.count]).toEqual([200, 1]);
     expect((await row(W.L.Adel.id)).deletedAt).not.toBeNull();

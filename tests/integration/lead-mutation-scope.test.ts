@@ -171,11 +171,11 @@ describe('lead:edit / lead:delete mutations - caller scope', () => {
     expect((await call('POST', `/leads/${s.lead.id}/restore`, s.owner.token)).status).toBe(200);
   });
 
-  it('BULK variant: non-owner affects 0 rows (restrict, not reject); owner affects own', async () => {
+  it('BULK variant: non-owner changes 0 rows (delete refuses, restore/purge restrict); owner affects own', async () => {
     const s = await seed();
     const del = await call('POST', '/leads/bulk-delete', s.other.token, { ids: [s.lead.id] });
-    expect(del.status).toBe(200);
-    expect(del.body.data.count).toBe(0);
+    expect(del.status).toBe(409);
+    expect(del.body.code).toBe('NOTHING_DELETED');
     expect(await prisma.lead.count({ where: { id: s.lead.id, deletedAt: null } })).toBe(1);
 
     await prisma.lead.update({ where: { id: s.lead.id, deletedAt: null }, data: { deletedAt: new Date() } });

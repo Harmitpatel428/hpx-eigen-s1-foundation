@@ -194,10 +194,10 @@ describe('POST /api/v1/leads/bulk-delete — HTTP integration', () => {
     });
     expect(audits.map((a2) => a2.entityId)).toContain('bulk:3');
 
-    // Second bulk delete of already-deleted ids reports zero — no double effect.
+    // Second bulk delete of already-deleted ids is refused — no double effect.
     const again = await api('POST', '/api/v1/leads/bulk-delete', { token: a.token, body: { ids } });
-    expect(again.status).toBe(200);
-    expect(again.body.data.count).toBe(0);
+    expect(again.status).toBe(409);
+    expect(again.body.code).toBe('NOTHING_DELETED');
   });
 
   it('BD2 — authorization: without lead:delete → 403', async () => {
