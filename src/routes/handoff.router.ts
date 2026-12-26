@@ -7,6 +7,7 @@ import { CaseIdService } from '../services/case-id.service';
 import { CaseLifecycleService, CaseClosedReason } from '../services/case-lifecycle.service';
 import { ValidationError } from '../types/exceptions';
 import { assertLeadInScope } from '../utils/lead-scope.helper';
+import { requireFileInReach } from '../middleware/file-reach.middleware';
 
 const RETURN_REASONS = Object.values(HandoffReturnReason);
 
@@ -35,6 +36,8 @@ export function createCasesRouter(prisma: PrismaClient): Router {
   const portal = new PortalService(prisma);
   const caseId = new CaseIdService(prisma);
   const lifecycle = new CaseLifecycleService(prisma);
+  const inReach = requireFileInReach(prisma);
+  router.param('caseId', (_req, _res, next, id: string) => next(UUID_RE.test(id) ? undefined : new ValidationError('Invalid caseId format.')));
 
   /** GET /api/v1/cases/incoming — Documentation handoff inbox */
   router.get('/incoming', authMiddleware, permissionMiddleware('handoff:accept'),
@@ -82,7 +85,7 @@ export function createCasesRouter(prisma: PrismaClient): Router {
     });
 
   /** POST /api/v1/cases/:caseId/return — AFTER acceptance only */
-  router.post('/:caseId/return', authMiddleware, permissionMiddleware('handoff:return'),
+  router.post('/:caseId/return', authMiddleware, permissionMiddleware('handoff:return'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -95,7 +98,7 @@ export function createCasesRouter(prisma: PrismaClient): Router {
     });
 
   /** POST /api/v1/cases/:caseId/handoff/resend — enforces Fix & Resend gating */
-  router.post('/:caseId/handoff/resend', authMiddleware, permissionMiddleware('handoff:resend'),
+  router.post('/:caseId/handoff/resend', authMiddleware, permissionMiddleware('handoff:resend'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -106,7 +109,7 @@ export function createCasesRouter(prisma: PrismaClient): Router {
     });
 
   /** POST /api/v1/cases/:caseId/handoff/manager-review — clears the lock */
-  router.post('/:caseId/handoff/manager-review', authMiddleware, permissionMiddleware('handoff:manager_review'),
+  router.post('/:caseId/handoff/manager-review', authMiddleware, permissionMiddleware('handoff:manager_review'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -119,7 +122,7 @@ export function createCasesRouter(prisma: PrismaClient): Router {
   // ─── Portal administration (staff side) ────────────────────────────────────
 
   /** POST /api/v1/cases/:caseId/portal-contact/change-request */
-  router.post('/:caseId/portal-contact/change-request', authMiddleware, permissionMiddleware('portal:contact_request'),
+  router.post('/:caseId/portal-contact/change-request', authMiddleware, permissionMiddleware('portal:contact_request'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -132,7 +135,7 @@ export function createCasesRouter(prisma: PrismaClient): Router {
     });
 
   /** POST /api/v1/cases/:caseId/portal-sessions/revoke */
-  router.post('/:caseId/portal-sessions/revoke', authMiddleware, permissionMiddleware('portal:session_revoke'),
+  router.post('/:caseId/portal-sessions/revoke', authMiddleware, permissionMiddleware('portal:session_revoke'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -141,48 +144,42 @@ export function createCasesRouter(prisma: PrismaClient): Router {
     });
 
   /** POST /api/v1/cases/:caseId/portal/activate */
-  router.post('/:caseId/portal/activate', authMiddleware, permissionMiddleware('portal:activate'),
+  router.post('/:caseId/portal/activate', authMiddleware, permissionMiddleware('portal:activate'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const caseId = req.params.caseId;
-        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(caseId)) {
-          throw new ValidationError('Invalid caseId format.');
-        }
         res.json({ success: true, data: await portal.activatePortal({ tenantId, userId }, caseId) });
       } catch (err) { next(err); }
     });
 
   /** POST /api/v1/cases/:caseId/generate-case-id — manually mint a Case ID */
-  router.post('/:caseId/generate-case-id', authMiddleware, permissionMiddleware('cases:generate-id'),
+  router.post('/:caseId/generate-case-id', authMiddleware, permissionMiddleware('cases:generate-id'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const { caseId: cId } = req.params;
-        if (!UUID_RE.test(cId)) throw new ValidationError('Invalid caseId format.');
         res.json({ success: true, data: await caseId.generateCaseIdManual({ tenantId, userId }, cId) });
       } catch (err) { next(err); }
     });
 
   /** POST /api/v1/cases/:caseId/close-no-docs — close without documentation */
-  router.post('/:caseId/close-no-docs', authMiddleware, permissionMiddleware('cases:close'),
+  router.post('/:caseId/close-no-docs', authMiddleware, permissionMiddleware('cases:close'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const { caseId: cId } = req.params;
-        if (!UUID_RE.test(cId)) throw new ValidationError('Invalid caseId format.');
         const reason = parseCloseReason((req.body as { reason?: unknown }).reason);
         res.json({ success: true, data: await lifecycle.closeWithoutDocs({ tenantId, userId }, cId, reason) });
       } catch (err) { next(err); }
     });
 
   /** POST /api/v1/cases/:caseId/reopen — reopen a CLOSED_NO_DOCS case */
-  router.post('/:caseId/reopen', authMiddleware, permissionMiddleware('cases:reopen'),
+  router.post('/:caseId/reopen', authMiddleware, permissionMiddleware('cases:reopen'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const { caseId: cId } = req.params;
-        if (!UUID_RE.test(cId)) throw new ValidationError('Invalid caseId format.');
         res.json({ success: true, data: await lifecycle.reopenCase({ tenantId, userId }, cId) });
       } catch (err) { next(err); }
     });
@@ -216,8 +213,10 @@ export function createLeadHandoffRouter(prisma: PrismaClient): Router {
 export function createContactChangeRouter(prisma: PrismaClient): Router {
   const router = Router();
   const portal = new PortalService(prisma);
+  const inReach = requireFileInReach(prisma, (p) => ({ contactChangeRequests: { some: { id: p.requestId } } }));
+  router.param('requestId', (_req, _res, next, id: string) => next(UUID_RE.test(id) ? undefined : new ValidationError('Invalid requestId format.')));
 
-  router.post('/:requestId/approve', authMiddleware, permissionMiddleware('portal:contact_approve'),
+  router.post('/:requestId/approve', authMiddleware, permissionMiddleware('portal:contact_approve'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -225,7 +224,7 @@ export function createContactChangeRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
-  router.post('/:requestId/reject', authMiddleware, permissionMiddleware('portal:contact_approve'),
+  router.post('/:requestId/reject', authMiddleware, permissionMiddleware('portal:contact_approve'), inReach,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;

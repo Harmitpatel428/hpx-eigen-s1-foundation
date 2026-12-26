@@ -72,7 +72,7 @@ async function seed() {
 
   // Admin is the full-visibility actor: include process:case:view-all so the queue is
   // unscoped (Phase 0 self-scopes non-view-all callers to processAssignedTo = self).
-  const slugs = ['doc:transfer', 'process:view', 'process:accept', 'process:return', 'process:case:view-all', 'process:case:complete'];
+  const slugs = ['doc:transfer', 'doc:view', 'doc:case:view-all', 'process:view', 'process:accept', 'process:return', 'process:case:view-all', 'process:case:complete'];
   const perms = await prisma.permission.findMany({ where: { slug: { in: slugs } } });
   if (perms.length !== slugs.length) {
     throw new Error(`process/doc permissions not seeded (found ${perms.length}/${slugs.length}) — run prisma migrate deploy`);

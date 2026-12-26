@@ -32,12 +32,9 @@ import {
 } from '../domain/portal';
 import { clientFile } from '../domain/client-file';
 import type { AuthenticatedRequest } from '../middleware/auth.middleware';
-import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
-import { leadOwnerFilter } from '../utils/lead-scope.helper';
-import { handedToProcessWhere, processCaseVisibilityWhere } from '../utils/process-case-visibility.helper';
+import { filesInReach } from '../middleware/file-reach.middleware';
 import { CASE, LIFECYCLE } from './client-facts';
 import { caseMoves, standing } from './client-journeys.service';
-import { lineAccess } from './client-line.service';
 import type { TenantContext } from './documentation.service';
 import { FirmService, publicFirm, type Firm } from './firm.service';
 
@@ -137,17 +134,8 @@ export class PortalService {
 
   /** The file with this Case ID, if this person can open it in their own department anyway. */
   async reachable(user: AuthenticatedRequest['user'], caseNumber: string): Promise<Prisma.DocCaseWhereInput> {
-    const { sees, docUser, processUser, leadScope } = lineAccess(user);
-    const own = sees.Sales ? await leadOwnerFilter({ ...user, scope: leadScope.scope }, this.prisma) : null;
-    const ways: Prisma.DocCaseWhereInput[] = [
-      ...(sees.Documentation ? [docCaseVisibilityWhere(docUser)] : []),
-      ...(sees.Process ? [{ AND: [processCaseVisibilityWhere(processUser), handedToProcessWhere] }] : []),
-      ...(own ? [Object.keys(own).length ? { lead: own } : {}] : []),
-    ];
-    // An empty way means "every file", but Prisma would drop it out of an OR and leave only the others.
-    const reach = ways.some((way) => !Object.keys(way).length) ? {} : { OR: ways };
     const code = caseCodeOf(caseNumber);
-    return { tenantId: user.tenantId, deletedAt: null, AND: [{ OR: [{ caseNumber }, ...(code ? fileWithCode(code) : [])] }, reach] };
+    return { tenantId: user.tenantId, deletedAt: null, AND: [{ OR: [{ caseNumber }, ...(code ? fileWithCode(code) : [])] }, await filesInReach(user, this.prisma)] };
   }
 
   /** Exactly what the client gets, for staff. */

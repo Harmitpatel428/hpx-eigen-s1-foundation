@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { UserService } from '../services/user.service';
+import { PermissionService } from '../services/permission.service';
 import { FirmService } from '../services/firm.service';
 import { InvitationService } from '../services/invitation.service';
 import { AdminLockoutService } from '../services/admin-lockout.service';
@@ -20,6 +21,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export function createUsersRouter(prisma: PrismaClient): Router {
   const router = Router();
   const userService = new UserService(prisma);
+  const permissions = new PermissionService(prisma);
   const firms = new FirmService(prisma);
   const invitationService = new InvitationService(prisma);
   const adminLockoutService = new AdminLockoutService(prisma);
@@ -259,6 +261,8 @@ export function createUsersRouter(prisma: PrismaClient): Router {
         throw new BusinessRuleViolationError('Use account settings to change your own password.');
       }
 
+      // Knowing somebody's password is having their access: never more than the actor's own.
+      await permissions.assertCanGrant(actorUserId, tenantId, Object.keys(await permissions.buildManifestFromDB(targetUserId, tenantId)));
       const { sessionsRevoked, email } = await userService.adminResetPassword(
         targetUserId, tenantId, actorUserId, newPassword,
       );

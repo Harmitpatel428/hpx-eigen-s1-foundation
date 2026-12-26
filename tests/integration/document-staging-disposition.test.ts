@@ -114,12 +114,12 @@ beforeAll(async () => {
   ] });
 
   const adminRole = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'SD Admin', isSystem: true } });
-  for (const s of ['doc:view', 'doc:upload', 'doc:verify', 'doc:file:manage', 'doc:edit']) await grant(adminRole.id, s);
+  for (const s of ['doc:view', 'doc:upload', 'doc:verify', 'doc:file:manage', 'doc:edit', 'doc:case:view-all']) await grant(adminRole.id, s);
   await prisma.userRole.create({ data: { userId: ADMIN_ID, roleId: adminRole.id, scopeType: ScopeType.ORGANIZATION } });
   adminToken = await makeSession(ADMIN_ID, TENANT_ID);
 
   const uploaderRole = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'SD Uploader', isSystem: false } });
-  for (const s of ['doc:view', 'doc:upload']) await grant(uploaderRole.id, s);
+  for (const s of ['doc:view', 'doc:upload', 'doc:case:view-all']) await grant(uploaderRole.id, s);
   await prisma.userRole.create({ data: { userId: UPLOADER_ID, roleId: uploaderRole.id, scopeType: ScopeType.ORGANIZATION } });
   uploaderToken = await makeSession(UPLOADER_ID, TENANT_ID);
 

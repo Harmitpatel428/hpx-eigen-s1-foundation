@@ -124,7 +124,7 @@ afterAll(async () => {
 describe('RED TEAM — admin password reset', () => {
   it('body cannot override the route target (mass assignment)', async () => {
     const t = await mkTenant('rt-massassign');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     const b = await mkUser(t, ['lead:view']);
     const adminBefore = await hashOf(admin.user.id);
@@ -145,7 +145,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it('concurrent resets for different targets do not cross-contaminate', async () => {
     const t = await mkTenant('rt-concurrent');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     const b = await mkUser(t, ['lead:view']);
     const adminBefore = await hashOf(admin.user.id);
@@ -166,7 +166,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it('duplicate rapid submissions for the same target leave consistent state', async () => {
     const t = await mkTenant('rt-dupe');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     const PW = 'Delta8#Repeat!!';
 
@@ -187,7 +187,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it('a rejected request writes nothing (no partial state)', async () => {
     const t = await mkTenant('rt-atomic');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     const before = await hashOf(a.user.id);
     const liveBefore = await prisma.session.count({
@@ -207,7 +207,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it('password boundaries are enforced at the API edge', async () => {
     const t = await mkTenant('rt-bounds');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     const before = await hashOf(a.user.id);
 
@@ -229,7 +229,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it('revoked and expired sessions are rejected', async () => {
     const t = await mkTenant('rt-session');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     const before = await hashOf(a.user.id);
 
@@ -253,7 +253,7 @@ describe('RED TEAM — admin password reset', () => {
   it('cross-tenant target is 404 and writes nothing, even for a real admin', async () => {
     const tA = await mkTenant('rt-xt-a');
     const tB = await mkTenant('rt-xt-b');
-    const admin = await mkUser(tA, ['user:password:reset']);
+    const admin = await mkUser(tA, ['lead:view', 'user:password:reset']);
     const victim = await mkUser(tB, ['lead:view']);
     const before = await hashOf(victim.user.id);
 
@@ -275,7 +275,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it("revokes the target's PENDING reset tokens (an emailed link must not overwrite the new password)", async () => {
     const t = await mkTenant('rt-token');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
 
     // A forgot-password token already sitting in the target's inbox.
@@ -296,7 +296,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it('writes an audit row naming actor and target, never the password', async () => {
     const t = await mkTenant('rt-audit');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     const PW = 'India3#Audited!!';
 
@@ -314,7 +314,7 @@ describe('RED TEAM — admin password reset', () => {
 
   it('soft-deleted target is 404 and writes nothing', async () => {
     const t = await mkTenant('rt-softdel');
-    const admin = await mkUser(t, ['user:password:reset']);
+    const admin = await mkUser(t, ['lead:view', 'user:password:reset']);
     const a = await mkUser(t, ['lead:view']);
     await prisma.user.update({ where: { id: a.user.id }, data: { deletedAt: new Date() } });
     const before = await hashOf(a.user.id);

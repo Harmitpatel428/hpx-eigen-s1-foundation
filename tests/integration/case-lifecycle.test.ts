@@ -94,6 +94,8 @@ async function seedTestData() {
       { roleId: adminRole.id, permissionId: reopenPerm.id },
     ],
   });
+  const wide = await prisma.permission.findMany({ where: { slug: { in: ['doc:view', 'doc:case:view-all'] } } });
+  await prisma.rolePermission.createMany({ data: wide.map(p => ({ roleId: adminRole.id, permissionId: p.id })) });
   await prisma.userRole.create({ data: { userId: USER_ID, roleId: adminRole.id, scopeType: ScopeType.ORGANIZATION } });
   jwtToken = await makeSession(USER_ID, TENANT_ID);
 

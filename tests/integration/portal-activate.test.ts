@@ -74,6 +74,7 @@ async function seedTestData() {
   if (!perm) throw new Error('portal:activate permission not seeded — run prisma migrate deploy');
   await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: perm.id } });
   const handoffPerm = await prisma.permission.findFirst({ where: { slug: 'handoff:accept' } });
+  for (const p of await prisma.permission.findMany({ where: { slug: { in: ['doc:view', 'doc:case:view-all'] } } })) await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: p.id } });
   if (handoffPerm) {
     await prisma.rolePermission.create({ data: { roleId: role.id, permissionId: handoffPerm.id } });
   }

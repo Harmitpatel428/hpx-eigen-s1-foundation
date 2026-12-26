@@ -112,10 +112,10 @@ beforeAll(async () => {
     { tenantId: otherTenantId, caseOperationsEngineEnabled: true },
     { tenantId: disabledTenantId, caseOperationsEngineEnabled: false },
   ]});
-  mgr = await grant(tenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:view', 'doc:edit']);
-  noEdit = await grant(tenantId, ['case-type:view', 'doc:view']);
-  disabledMgr = await grant(disabledTenantId, ['case-type:view', 'case-type:manage', 'doc:edit']);
-  otherMgr = await grant(otherTenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:edit']);
+  mgr = await grant(tenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:view', 'doc:edit', 'doc:case:view-all']);
+  noEdit = await grant(tenantId, ['case-type:view', 'doc:view', 'doc:case:view-all']);
+  disabledMgr = await grant(disabledTenantId, ['case-type:view', 'case-type:manage', 'doc:edit', 'doc:view', 'doc:case:view-all']);
+  otherMgr = await grant(otherTenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:edit', 'doc:view', 'doc:case:view-all']);
   await Promise.all(tracked.map((t) => permissionService.invalidatePermissionCache(t)));
   server = http.createServer(makeApp());
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));

@@ -127,6 +127,39 @@ describe('odd requests are the caller’s mistake, not a crash', () => {
     expect(await w.prisma.docCaseNote.count({ where: { caseId: file.id } })).toBe(2);
   });
 
+  it('nor hand back, close, open to the client or relabel a colleague’s file', async () => {
+    const can = ['doc:view', 'doc:edit', 'handoff:return', 'handoff:resend', 'handoff:manager_review', 'cases:generate-id', 'cases:close', 'cases:reopen', 'portal:activate', 'portal:session_revoke', 'portal:contact_request', 'portal:contact_approve', 'portal:publish'];
+    const [clerk, colleague] = [await w.staff(firm, can, {}, 'OWN'), await w.staff(firm, can, {}, 'OWN')];
+    await w.prisma.tenantSettings.upsert({ where: { tenantId: firm.id }, create: { tenantId: firm.id, caseOperationsEngineEnabled: true }, update: { caseOperationsEngineEnabled: true } });
+    const lead = await w.prisma.lead.create({ data: { tenantId: firm.id, firstName: 'A', lastName: 'B', ownerId: colleague.id } });
+    const file = await w.prisma.docCase.create({ data: { tenantId: firm.id, leadId: lead.id, createdBy: colleague.id, status: 'ACTIVE', caseNumber: `ATK-${crypto.randomUUID().slice(0, 8)}` } });
+    const note = await w.prisma.docCaseNote.create({ data: { tenantId: firm.id, caseId: file.id, createdBy: colleague.id, noteType: 'INTERNAL', content: 'private' } });
+    const paper = await w.prisma.docCaseDocument.create({ data: { tenantId: firm.id, caseId: file.id, name: 'PAN', isMandatory: true, isBlocking: true, displayOrder: 0, status: 'PENDING_COLLECTION', metadataValues: {} } });
+    const wish = await w.prisma.portalContactChangeRequest.create({ data: { tenantId: firm.id, caseId: file.id, requestedBy: colleague.id, newPhone: '+919812345678', reason: 'x' } });
+    const at = `/cases/${file.id}`;
+    const ways: [string, string, object?][] = [
+      ['POST', `${at}/return`, { reasonCode: 'OTHER', note: 'x' }], ['POST', `${at}/handoff/resend`, { resolutionNote: 'x' }], ['POST', `${at}/handoff/manager-review`, { note: 'x' }],
+      ['POST', `${at}/portal-contact/change-request`, { newPhone: '9812345678', reason: 'x' }], ['POST', `${at}/portal-sessions/revoke`], ['POST', `${at}/portal/activate`], ['POST', `${at}/generate-case-id`],
+      ['POST', `${at}/close-no-docs`, { reason: 'FIRM_DECISION' }], ['POST', `${at}/reopen`], ['PATCH', `${at}/case-type`, { caseTypeId: null }], ['GET', `${at}/field-values`], ['PATCH', `${at}/field-values`, { values: [] }], ['GET', `${at}/field-values/history`],
+      ['PATCH', `/publishing/notes/${note.id}/visibility`, { clientVisible: true }], ['PATCH', `/publishing/documents/${paper.id}/visibility`, { clientVisible: true }],
+      ['POST', `/portal-contact-change-requests/${wish.id}/reject`], ['POST', `/portal-contact-change-requests/${wish.id}/approve`],
+    ];
+    const seen: string[] = [];
+    for (const [method, path, body] of ways) { const { status } = await w.call(method, path, { as: clerk, body }); if (status !== 404) seen.push(`${method} ${path} ${status}`); }
+    expect(seen).toEqual([]);
+    for (const path of [`/publishing/notes/${note.id}/visibility`, `/publishing/documents/${paper.id}/visibility`]) expect((await w.call('PATCH', path, { as: colleague, body: { clientVisible: true } })).status).toBe(200);
+    expect((await w.call('GET', `${at}/field-values`, { as: colleague })).status).toBe(200);
+    expect((await w.call('POST', `${at}/portal-sessions/revoke`, { as: colleague })).status).toBe(200);
+  });
+
+  it('somebody allowed to reset passwords cannot take over an account that may do more than theirs', async () => {
+    const [helper, clerk, boss] = [await w.staff(firm, ['user:password:reset', 'lead:view']), await w.staff(firm, ['lead:view']), await w.staff(firm, ['lead:view', 'role:manage'])];
+    const reset = (id: string) => w.call('PUT', `/users/${id}/password`, { as: helper, body: { newPassword: 'Br4nd-new-Secret!9' } });
+    expect((await reset(boss.id)).status).toBe(403);
+    expect((await w.call('GET', '/users/me', { as: boss })).status).toBe(200);
+    expect((await reset(clerk.id)).status).toBe(200);
+  });
+
   it('a list of opportunities has a largest page', async () => {
     const owner = await w.staff(firm, 'admin');
     expect((await w.call('GET', '/opportunities?pageSize=1000000', { as: owner })).body.pageSize).toBe(200);

@@ -88,9 +88,9 @@ beforeAll(async () => {
     { tenantId: disabledTenantId, caseOperationsEngineEnabled: false },
   ]});
   deptId = (await prisma.department.create({ data: { tenantId, name: 'Docs' }, select: { id: true } })).id;
-  admin = await grant(tenantId, ['case-field:view', 'case-field:manage', 'doc:view', 'doc:edit']);
-  viewer = await grant(tenantId, ['doc:view']);
-  disabledAdmin = await grant(disabledTenantId, ['case-field:view', 'case-field:manage', 'doc:view', 'doc:edit']);
+  admin = await grant(tenantId, ['case-field:view', 'case-field:manage', 'doc:view', 'doc:edit', 'doc:case:view-all']);
+  viewer = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
+  disabledAdmin = await grant(disabledTenantId, ['case-field:view', 'case-field:manage', 'doc:view', 'doc:edit', 'doc:case:view-all']);
 
   await Promise.all(tracked.map((t) => permissionService.invalidatePermissionCache(t)));
   server = http.createServer(makeApp());

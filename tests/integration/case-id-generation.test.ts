@@ -67,9 +67,9 @@ async function seedTestData() {
   const role = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'CaseId Test Admin', isSystem: true } });
 
   const perms = await prisma.permission.findMany({
-    where: { slug: { in: ['cases:generate-id', 'handoff:submit'] } },
+    where: { slug: { in: ['cases:generate-id', 'handoff:submit', 'doc:view', 'doc:case:view-all'] } },
   });
-  if (perms.length < 2) throw new Error('cases:generate-id or handoff:submit permission not seeded — run prisma migrate deploy');
+  if (perms.length < 4) throw new Error('cases:generate-id or handoff:submit permission not seeded — run prisma migrate deploy');
 
   await prisma.rolePermission.createMany({
     data: perms.map(p => ({ roleId: role.id, permissionId: p.id })),

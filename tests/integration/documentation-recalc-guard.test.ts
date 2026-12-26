@@ -81,7 +81,7 @@ beforeAll(async () => {
   const editRole = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'RG Editor', isSystem: true } });
   // doc:verify is required to approve/reject via /status (D1); this suite drives those
   // transitions to exercise recalc, so the fixture holds both capabilities.
-  for (const s of ['doc:edit', 'doc:verify', 'doc:transfer']) await grant(editRole.id, s);
+  for (const s of ['doc:edit', 'doc:verify', 'doc:transfer', 'doc:view', 'doc:case:view-all']) await grant(editRole.id, s);
   await prisma.userRole.create({ data: { userId: USER_ID, roleId: editRole.id, scopeType: ScopeType.ORGANIZATION } });
   editToken = await makeSession(USER_ID, TENANT_ID);
 

@@ -116,7 +116,7 @@ describe('PUT /users/:id/password — admin member password reset', () => {
     trackedTenants.push(otherTenant);
     await prisma.tenant.create({ data: { id: otherTenant, name: `pwreset-${otherTenant.slice(0, 8)}` } });
 
-    const admin = await mkUser(tenantId, ['user:password:reset', 'user:view']);
+    const admin = await mkUser(tenantId, ['lead:view', 'user:password:reset', 'user:view']);
     const target = await mkUser(tenantId, ['lead:view']);
     const plain = await mkUser(tenantId, ['lead:view']); // no admin perms at all
     // Delegated manager: holds user:manage (invite/suspend/terminate) but NOT the strictly-admin
@@ -176,7 +176,7 @@ describe('PUT /users/:id/password — admin member password reset', () => {
     trackedTenants.push(tenantId);
     await prisma.tenant.create({ data: { id: tenantId, name: `pwiso-${tenantId.slice(0, 8)}` } });
 
-    const admin = await mkUser(tenantId, ['user:password:reset', 'user:view']);
+    const admin = await mkUser(tenantId, ['lead:view', 'user:password:reset', 'user:view']);
     const memberA = await mkUser(tenantId, ['lead:view']);
     const memberB = await mkUser(tenantId, ['lead:view']);
 

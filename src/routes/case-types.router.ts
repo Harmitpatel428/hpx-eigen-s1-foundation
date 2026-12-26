@@ -2,6 +2,7 @@ import { Router, Request } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
+import { requireFileInReach } from '../middleware/file-reach.middleware';
 import { CaseTypeService, UserContext } from '../services/case-type.service';
 import { DocumentationService } from '../services/documentation.service';
 import { ValidationError } from '../types/exceptions';
@@ -126,7 +127,7 @@ export function createCaseTypeAssignmentRouter(prisma: PrismaClient): Router {
   router.use(authMiddleware);
   router.use(requireCaseEngineEnabled(prisma));
 
-  router.patch('/', permissionMiddleware('doc:edit'), async (req, res, next) => {
+  router.patch('/', permissionMiddleware('doc:edit'), requireFileInReach(prisma), async (req, res, next) => {
     try {
       const caseId = (req.params as { caseId: string }).caseId;
       const body = (req.body ?? {}) as { caseTypeId?: string | null; policies?: unknown; primaryCaseTypeId?: string | null };

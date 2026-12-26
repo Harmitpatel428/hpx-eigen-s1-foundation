@@ -100,10 +100,10 @@ beforeAll(async () => {
   const dept = await prisma.department.create({ data: { tenantId, name: 'Docs' }, select: { id: true } });
   deptId = dept.id;
 
-  editor = await grant(tenantId, ['doc:view', 'doc:edit']);
-  viewer = await grant(tenantId, ['doc:view']);
-  disabledEditor = await grant(disabledTenantId, ['doc:view', 'doc:edit']);
-  otherEditor = await grant(otherTenantId, ['doc:view', 'doc:edit']);
+  editor = await grant(tenantId, ['doc:view', 'doc:edit', 'doc:case:view-all']);
+  viewer = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
+  disabledEditor = await grant(disabledTenantId, ['doc:view', 'doc:edit', 'doc:case:view-all']);
+  otherEditor = await grant(otherTenantId, ['doc:view', 'doc:edit', 'doc:case:view-all']);
 
   const c = await makeCase(tenantId, editor.id); caseId = c.id;
   otherCaseId = (await makeCase(otherTenantId, otherEditor ? (await makeUser(otherTenantId)).id : editor.id)).id;

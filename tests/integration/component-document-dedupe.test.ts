@@ -114,7 +114,7 @@ beforeAll(async () => {
   tracked.push(tenantId);
   await prisma.tenant.create({ data: { id: tenantId, name: 'T' } });
   await prisma.tenantSettings.create({ data: { tenantId, caseOperationsEngineEnabled: true } });
-  mgr = await grant(tenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:view', 'doc:edit']);
+  mgr = await grant(tenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:view', 'doc:edit', 'doc:case:view-all']);
   await permissionService.invalidatePermissionCache(tenantId);
   server = http.createServer(makeApp());
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));

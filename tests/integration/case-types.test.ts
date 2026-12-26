@@ -88,11 +88,11 @@ beforeAll(async () => {
   ]});
   deptId = (await prisma.department.create({ data: { tenantId, name: 'Docs' }, select: { id: true } })).id;
 
-  mgr = await grant(tenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:view', 'doc:edit']);
-  viewer = await grant(tenantId, ['case-type:view', 'doc:view']);
-  noPerm = await grant(tenantId, []);
-  disabledMgr = await grant(disabledTenantId, ['case-type:view', 'case-type:manage', 'doc:edit']);
-  otherMgr = await grant(otherTenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:edit']);
+  mgr = await grant(tenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:view', 'doc:edit', 'doc:case:view-all']);
+  viewer = await grant(tenantId, ['case-type:view', 'doc:view', 'doc:case:view-all']);
+  noPerm = await grant(tenantId, [, 'doc:view', 'doc:case:view-all']);
+  disabledMgr = await grant(disabledTenantId, ['case-type:view', 'case-type:manage', 'doc:edit', 'doc:view', 'doc:case:view-all']);
+  otherMgr = await grant(otherTenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:edit', 'doc:view', 'doc:case:view-all']);
 
   fieldA = await makeField(tenantId, deptId);
   fieldB = await makeField(tenantId, deptId);

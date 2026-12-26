@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { PortalService, WrongDetailsError } from '../services/portal.service';
+import { requireFileInReach } from '../middleware/file-reach.middleware';
 import { FirmService, publicFirm } from '../services/firm.service';
 import { PORTAL_AUTH } from '../domain/portal';
 import { caseCodeOf } from '../domain/caseNumber';
@@ -143,6 +144,7 @@ export function createPublishingRouter(prisma: PrismaClient): Router {
 
   /** PATCH /api/v1/publishing/notes/:noteId/visibility */
   router.patch('/notes/:noteId/visibility', authMiddleware, permissionMiddleware('portal:publish'),
+    requireFileInReach(prisma, (p) => ({ caseNotes: { some: { id: p.noteId } } })),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -154,6 +156,7 @@ export function createPublishingRouter(prisma: PrismaClient): Router {
 
   /** PATCH /api/v1/publishing/documents/:documentId/visibility */
   router.patch('/documents/:documentId/visibility', authMiddleware, permissionMiddleware('portal:publish'),
+    requireFileInReach(prisma, (p) => ({ documents: { some: { id: p.documentId } } })),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;

@@ -143,13 +143,13 @@ beforeAll(async () => {
   adminToken = await makeSession(ADMIN_ID, TENANT_ID);
 
   const uploaderRole = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'FU Uploader', isSystem: false } });
-  for (const s of ['mandate:upload', 'mandate:view', 'doc:view', 'doc:upload']) await grant(uploaderRole.id, s);
+  for (const s of ['mandate:upload', 'mandate:view', 'doc:view', 'doc:upload', 'doc:case:view-all']) await grant(uploaderRole.id, s);
   await prisma.userRole.create({ data: { userId: UPLOADER_ID, roleId: uploaderRole.id, scopeType: ScopeType.ORGANIZATION } });
   uploaderToken = await makeSession(UPLOADER_ID, TENANT_ID);
 
   // Collector/editor: can edit + manage files, but may NOT approve/reject (no doc:verify).
   const editorRole = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'FU Editor', isSystem: false } });
-  for (const s of ['doc:view', 'doc:upload', 'doc:edit', 'doc:file:manage']) await grant(editorRole.id, s);
+  for (const s of ['doc:view', 'doc:upload', 'doc:edit', 'doc:file:manage', 'doc:case:view-all']) await grant(editorRole.id, s);
   await prisma.userRole.create({ data: { userId: EDITOR_ID, roleId: editorRole.id, scopeType: ScopeType.ORGANIZATION } });
   editorToken = await makeSession(EDITOR_ID, TENANT_ID);
 
@@ -158,7 +158,7 @@ beforeAll(async () => {
   noPermsToken = await makeSession(NOPERMS_ID, TENANT_ID);
 
   const otherRole = await prisma.role.create({ data: { tenantId: OTHER_TENANT_ID, name: 'FU Other Admin', isSystem: true } });
-  for (const s of ['mandate:upload', 'mandate:verify', 'mandate:view', 'doc:view', 'doc:upload', 'doc:verify', 'doc:file:manage']) await grant(otherRole.id, s);
+  for (const s of ['mandate:upload', 'mandate:verify', 'mandate:view', 'doc:view', 'doc:upload', 'doc:verify', 'doc:file:manage', 'doc:case:view-all']) await grant(otherRole.id, s);
   await prisma.userRole.create({ data: { userId: OTHER_ADMIN_ID, roleId: otherRole.id, scopeType: ScopeType.ORGANIZATION } });
   otherToken = await makeSession(OTHER_ADMIN_ID, OTHER_TENANT_ID);
 

@@ -2,6 +2,7 @@ import { Router, Request } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
+import { requireFileInReach } from '../middleware/file-reach.middleware';
 import { CaseFieldValueService, UserContext } from '../services/case-field-value.service';
 
 const VIEW = 'doc:view';
@@ -27,14 +28,14 @@ export function createCaseFieldValuesRouter(prisma: PrismaClient): Router {
   router.use(authMiddleware);
   router.use(requireCaseEngineEnabled(prisma));
 
-  router.get('/', permissionMiddleware(VIEW), async (req, res, next) => {
+  router.get('/', permissionMiddleware(VIEW), requireFileInReach(prisma), async (req, res, next) => {
     try {
       const data = await service.getValues(ctxOf(req), req.params.caseId);
       res.json({ success: true, data });
     } catch (err) { next(err); }
   });
 
-  router.patch('/', permissionMiddleware(EDIT), async (req, res, next) => {
+  router.patch('/', permissionMiddleware(EDIT), requireFileInReach(prisma), async (req, res, next) => {
     try {
       const body = req.body as { values?: unknown };
       const data = await service.patchValues(ctxOf(req), req.params.caseId, (body.values ?? []) as any);
@@ -42,14 +43,14 @@ export function createCaseFieldValuesRouter(prisma: PrismaClient): Router {
     } catch (err) { next(err); }
   });
 
-  router.post('/validate', permissionMiddleware(VIEW), async (req, res, next) => {
+  router.post('/validate', permissionMiddleware(VIEW), requireFileInReach(prisma), async (req, res, next) => {
     try {
       const data = await service.validateValues(ctxOf(req), req.params.caseId);
       res.json({ success: true, data });
     } catch (err) { next(err); }
   });
 
-  router.get('/history', permissionMiddleware(VIEW), async (req, res, next) => {
+  router.get('/history', permissionMiddleware(VIEW), requireFileInReach(prisma), async (req, res, next) => {
     try {
       const data = await service.getHistory(ctxOf(req), req.params.caseId);
       res.json({ success: true, data });

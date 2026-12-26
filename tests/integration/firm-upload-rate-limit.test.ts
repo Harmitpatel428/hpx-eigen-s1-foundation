@@ -89,7 +89,7 @@ beforeAll(async () => {
   await prisma.user.create({ data: { id: ADMIN_ID, email: `fu-rl-admin-${TENANT_ID.slice(0, 8)}@x.com`, password: pw, tenantId: TENANT_ID } });
 
   const role = await prisma.role.create({ data: { tenantId: TENANT_ID, name: 'FU RL Admin', isSystem: true } });
-  for (const s of ['mandate:upload', 'doc:upload']) await grant(role.id, s);
+  for (const s of ['mandate:upload', 'doc:upload', 'doc:view', 'doc:case:view-all']) await grant(role.id, s);
   await prisma.userRole.create({ data: { userId: ADMIN_ID, roleId: role.id, scopeType: ScopeType.ORGANIZATION } });
   adminToken = await makeSession(ADMIN_ID, TENANT_ID);
 
