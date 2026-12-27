@@ -3,7 +3,7 @@
  *
  * Cache strategy (thundering-herd safe):
  *   Redis key: tenant:{tenantId}:perm_version  (integer, no TTL)
- *   Redis key: tenant:{tenantId}:user:{userId}:perms:v{version}  (JSON, TTL = 3600s)
+ *   Redis key: tenant:{tenantId}:user:{userId}:perms:{release}:v{version}  (JSON, TTL = 3600s)
  *
  * On any role/assignment change: INCR perm_version.
  * Stale vN keys are orphaned and expire via TTL.

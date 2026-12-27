@@ -172,10 +172,12 @@ Without step 1 nobody can sign in between the two deploys: the old website shows
 
 ## RESOLVED — production deploy path now runs the seed automatically
 
-`render-deploy.sh`, `render.yaml` (`startCommand`), and `Dockerfile` (`CMD`)
-all now run `npm run deploy:db` (`prisma migrate deploy && prisma:seed-permissions`)
+`render-deploy.sh`, `render.yaml` (`startCommand`), `Dockerfile` (`CMD`) and `deploy/supervisord.conf`
+(`tests/unit/start-paths.test.ts` watches them) all now run `npm run deploy:db` (`prisma migrate deploy && prisma:seed-permissions`)
 instead of a bare `prisma migrate deploy`. Step 3 above is automated in every
-deploy path — no manual post-deploy seed step is required.
+deploy path — no manual post-deploy seed step is required. A start command typed into Render's dashboard is not
+in this repository: it must be `npm run deploy:db && node dist/src/server.js`. On 2026-12-27 administrators online
+lacked `firm:manage`, which only the seed hands out, so new permissions also belong in a migration.
 
 Failure semantics are fail-loud by construction, not by extra scripting: each
 entry point chains the seed with `&&` (`render.yaml`, `Dockerfile`) or relies

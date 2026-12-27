@@ -204,13 +204,13 @@ export async function redisDrop(key: string): Promise<void> {
  * Key helpers — canonical Redis key schema.
  *
  * tenant:{tenantId}:perm_version                      → Integer counter
- * tenant:{tenantId}:user:{userId}:perms:v{version}    → JSON permission manifest
+ * tenant:{tenantId}:user:{userId}:perms:{release}:v{version}    → JSON permission manifest; a release may bring permissions, so none outlives it
  */
 export const redisKeys = {
   permVersion: (tenantId: string): string =>
     `tenant:${tenantId}:perm_version`,
   userPerms: (tenantId: string, userId: string, version: number): string =>
-    `tenant:${tenantId}:user:${userId}:perms:v${version}`,
+    `tenant:${tenantId}:user:${userId}:perms:${process.env.RENDER_GIT_COMMIT ?? ''}:v${version}`,
 };
 
 export async function redisClose(): Promise<void> {
