@@ -44,6 +44,30 @@ export function createGlobalLeadActivitiesRouter(prisma: PrismaClient): Router {
     }
   );
 
+  // GET /api/v1/lead-activities/counts?ownerId=&roleId= : how much is in each list, for the Sales header
+  router.get(
+    '/counts',
+    authMiddleware,
+    permissionMiddleware('lead:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { userId, tenantId, scope, teamId, departmentId } = (req as AuthenticatedRequest).user;
+        const { ownerId, roleId } = req.query;
+        const isId = (v: unknown): v is string => typeof v === 'string' && UUID_RE.test(v);
+        if (ownerId !== undefined && ownerId !== 'UNASSIGNED' && !isId(ownerId)) throw new ValidationError('Invalid ownerId.');
+        if (roleId !== undefined && !isId(roleId)) throw new ValidationError('Invalid roleId.');
+        const data = await service.counts(
+          { tenantId, userId },
+          { scope: (scope ?? 'OWN') as ScopeType, teamId: teamId ?? null, departmentId: departmentId ?? null },
+          ownerId, roleId,
+        );
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   // POST /api/v1/lead-activities — schedule a meeting or other activity
   router.post(
     '/',

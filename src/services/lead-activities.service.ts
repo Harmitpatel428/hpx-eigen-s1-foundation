@@ -144,14 +144,18 @@ export class LeadActivitiesService {
     };
   }
 
+  private activityWhere(ctx: TenantContext, filter: 'ALL' | 'MINE', leadFilter: Prisma.LeadWhereInput): Prisma.LeadActivityWhereInput {
+    return {
+      tenantId: ctx.tenantId, deletedAt: null, lead: leadFilter,
+      ...(filter === 'MINE' ? { actorUserId: ctx.userId, state: 'PENDING' as const } : {}),
+    };
+  }
+
   /** ALL / MINE: activity rows, as before. */
   private async listActivities(
     ctx: TenantContext, filter: 'ALL' | 'MINE', skip: number, take: number, leadFilter: Prisma.LeadWhereInput, now: Date,
   ) {
-    const where: Prisma.LeadActivityWhereInput = {
-      tenantId: ctx.tenantId, deletedAt: null, lead: leadFilter,
-      ...(filter === 'MINE' ? { actorUserId: ctx.userId, state: 'PENDING' as const } : {}),
-    };
+    const where = this.activityWhere(ctx, filter, leadFilter);
     const [rows, total] = await Promise.all([
       this.prisma.leadActivity.findMany({ where, orderBy: { scheduledAt: 'asc' }, skip, take, include: { lead: { select: LEAD_SELECT } } }),
       this.prisma.leadActivity.count({ where }),
@@ -229,6 +233,34 @@ export class LeadActivitiesService {
     const { leadWhere, taskWhere } = this.bucketWhere(ctx, bucket, { deletedAt: null, ...owner }, new Date());
     const [leads, tasks] = await Promise.all([this.prisma.lead.count({ where: leadWhere }), this.prisma.leadActivity.count({ where: taskWhere })]);
     return leads + tasks;
+  }
+
+  /** The Sales header's figures: each the total of its own list (same scope, same assignee filter), without the rows. */
+  async counts(ctx: TenantContext, scopeCtx: ActivityScopeContext, ownerId?: string, roleId?: string) {
+    const now = new Date();
+    const [owner, assignee] = await Promise.all([
+      buildOwnerFilter(scopeCtx.scope, ctx.userId, scopeCtx.teamId, scopeCtx.departmentId, this.prisma, true),
+      buildAssigneeConjuncts(ownerId, roleId, ctx.tenantId, this.prisma),
+    ]);
+    const leadFilter: Prisma.LeadWhereInput = { deletedAt: null, ...owner, AND: assignee };
+    const total = async (bucket: FollowUpBucket) => {
+      const { leadWhere, taskWhere } = this.bucketWhere(ctx, bucket, leadFilter, now);
+      const [leads, tasks] = await Promise.all([this.prisma.lead.count({ where: leadWhere }), this.prisma.leadActivity.count({ where: taskWhere })]);
+      return leads + tasks;
+    };
+    // Upcoming only says whether there is any, so it stops at the first one.
+    const any = async (bucket: FollowUpBucket) => {
+      const { leadWhere, taskWhere } = this.bucketWhere(ctx, bucket, leadFilter, now);
+      return !!(await this.prisma.lead.findFirst({ where: leadWhere, select: { id: true } })
+        ?? await this.prisma.leadActivity.findFirst({ where: taskWhere, select: { id: true } }));
+    };
+    const mineWhere = this.activityWhere(ctx, 'MINE', leadFilter);
+    const [overdue, dueToday, upcoming, mine, mineLate] = await Promise.all([
+      total('OVERDUE'), total('DUE_TODAY'), any('UPCOMING'),
+      this.prisma.leadActivity.count({ where: mineWhere }),
+      this.prisma.leadActivity.findFirst({ where: { ...mineWhere, scheduledAt: bucketRange('OVERDUE', now) }, select: { id: true } }),
+    ]);
+    return { overdue, dueToday, upcoming, mine, mineOverdue: !!mineLate };
   }
 
   /** Every lead in the OVERDUE list with the date of its oldest row there: the list without its rows. */
