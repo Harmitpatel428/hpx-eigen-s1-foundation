@@ -27,9 +27,8 @@ async function main([answer, id, name, ...more]: string[]) {
     const waiting = await firms.waitingNames();
     console.log(waiting.length ? `${waiting.length} name(s) waiting:` : 'No name is waiting.');
     for (const firm of waiting) {
-      console.log(`\n  ${firm.asked}\n    ${firm.now ? `now called: ${firm.now}` : 'new firm, its client portal is closed until you approve'}\n    contact:    ${[firm.contactEmail, firm.contactPhone].filter(Boolean).join(', ') || 'none saved'}\n    firm id:    ${firm.id}`);
+      console.log(`\n  ${firm.asked}\n    ${firm.now ? `now called: ${firm.now}` : 'new firm, its client portal is closed until you approve'}\n    contact:    ${[firm.contactEmail, firm.contactPhone].filter(Boolean).join(', ') || 'none saved'}\n    to approve: npx tsx scripts/review-firm-names.ts approve ${firm.id} "${firm.asked}"\n    to refuse:  npx tsx scripts/review-firm-names.ts refuse ${firm.id} "${firm.asked}"`);
     }
-    if (waiting.length) console.log(`\nTo answer: ${HOW}`);
   } finally {
     await prisma.$disconnect();
   }

@@ -18,6 +18,8 @@ import { AuthorizationError } from '../types/exceptions';
 export type PermissionManifest = Record<string, string | AuthorizationDecision>;
 
 const PERM_CACHE_TTL = 3600; // seconds
+/** The version each firm had at its last request: only a guess at what to ask for, never an answer. */
+const lastVersion = new Map<string, number>();
 
 export class PermissionService {
   constructor(private readonly prisma: PrismaClient) {}
@@ -35,13 +37,18 @@ export class PermissionService {
     userId: string,
     tenantId: string
   ): Promise<PermissionManifest> {
-    // Fetch current version (fallback to 1 if Redis unavailable or key missing)
-    const versionStr = await redisGet(redisKeys.permVersion(tenantId));
-    const version = versionStr ? parseInt(versionStr, 10) : 1;
+    // The version, and with it, in the same trip, the manifest of the version seen last. Redis may be far away,
+    // and every request asks. The version read now decides: a manifest of another one is never used.
+    const guess = lastVersion.get(tenantId) ?? 1;
+    const [versionStr, guessed] = await Promise.all([
+      redisGet(redisKeys.permVersion(tenantId)),
+      redisGet(redisKeys.userPerms(tenantId, userId, guess)),
+    ]);
+    const version = versionStr ? parseInt(versionStr, 10) : 1; // 1 if Redis is unavailable or the key is missing
+    lastVersion.set(tenantId, version);
 
-    // Attempt cache hit
     const cacheKey = redisKeys.userPerms(tenantId, userId, version);
-    const cached = await redisGet(cacheKey);
+    const cached = version === guess ? guessed : await redisGet(cacheKey);
     if (cached) {
       try {
         return JSON.parse(cached) as PermissionManifest;
