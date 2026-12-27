@@ -64,6 +64,39 @@ describe('a firm whose name waits for a review', () => {
   });
 });
 
+describe('a name that waits for a review', () => {
+  const desk = 'desk@hpx.test', before = process.env.NAME_REVIEW_EMAIL;
+  beforeEach(() => { process.env.NAME_REVIEW_EMAIL = desk; });
+  afterAll(() => { if (before === undefined) delete process.env.NAME_REVIEW_EMAIL; else process.env.NAME_REVIEW_EMAIL = before; });
+  const rename = async (firm: { id: string }, name: string) => (await w.call('PATCH', '/firm', { as: await w.staff(firm, 'admin'), body: { name } })).body;
+
+  it('tells HPX Eigen, with everything needed to answer', async () => {
+    const firm = await w.firm('Honest Desk', contact);
+    await rename(firm, 'HPX Desk');
+    const [letter] = await box.arrived();
+    expect(letter).toMatchObject({ to: desk, from: '"HPX Eigen" <noreply@hpxeigen.com>', subject: 'A company name waits for your answer' });
+    for (const words of ['HPX Desk', 'Honest Desk', firm.id, 'review-firm-names']) expect(letter!.text).toContain(words);
+  });
+
+  it('writes nothing for an ordinary name, for other changes, or when no address is set', async () => {
+    const firm = await w.firm('Plain Desk');
+    await rename(firm, 'Plainer Desk');
+    delete process.env.NAME_REVIEW_EMAIL;
+    expect((await rename(firm, 'HPX Plain')).pendingName).toBe('HPX Plain');
+    await new Promise((r) => setTimeout(r, 200));
+    expect(box.sent).toEqual([]);
+  });
+
+  it('cannot flood the desk, and a refused letter does not stop the firm from saving', async () => {
+    const firm = await w.firm('Busy Desk');
+    for (const name of ['HPX One', 'HPX Two', 'HPX Three', 'HPX Four', 'HPX Five']) await rename(firm, name);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(box.sent).toHaveLength(3);
+    box.state = 'refuses';
+    expect((await rename(await w.firm('Down Desk'), 'HPX Down')).pendingName).toBe('HPX Down');
+  });
+});
+
 describe('letters to staff', () => {
   it('an invitation comes from the firm, and is marked as failed when the mail service refuses it', async () => {
     const firm = await w.firm('V4UB Invites', contact);

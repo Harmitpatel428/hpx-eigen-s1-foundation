@@ -257,7 +257,7 @@ describe('an opened file', () => {
   it('is no way into the CRM, and a staff session is no way into a file', async () => {
     const staff = await w.staff(v4ub, 'admin'), f = await file(v4ub);
     const { token } = (await open(f.caseNumber)).body;
-    for (const path of ['/users/me', '/leads', '/firm', `/portal/file/${f.caseNumber}`, `/portal/preview/${f.caseNumber}`, '/portal/session-stats']) expect([path, (await w.call('GET', path, { as: { token } })).status]).toEqual([path, 401]);
+    for (const path of ['/users/me', '/leads', '/firm', `/portal/file/${f.caseNumber}`, '/portal/session-stats']) expect([path, (await w.call('GET', path, { as: { token } })).status]).toEqual([path, 401]);
     for (const other of [staff.token, staff.refreshToken, staff.sessionId]) expect((await read(other)).status).toBe(401);
     for (const other of [staff.token, 'nobody', token, token]) expect((await w.call('POST', '/portal/sign-out', { as: { token: other } })).status).toBe(204);
     expect((await w.call('GET', '/firm', { as: staff })).status).toBe(200); // still signed in
@@ -325,6 +325,7 @@ describe('the staff preview', () => {
     expect((await preview(f.caseNumber, await w.staff(v4ub, ['doc:view', 'doc:case:view-all']))).status).toBe(403);
     expect((await preview(f.caseNumber, null)).status).toBe(401);
     expect((await preview('nonsense')).status).toBe(404);
+    expect((await w.call('GET', `/portal/preview/${f.caseNumber}`, { as: owner })).status).toBe(404); // the address before 2026-12-27
   });
 
   it('shows staff only the files they can open elsewhere in the CRM', async () => {
@@ -351,7 +352,7 @@ it('nothing private is kept by a browser or a proxy, whatever the answer is', as
   const f = await file(v4ub), owner = await w.staff(v4ub, 'admin');
   const { token } = (await open(f.caseNumber)).body;
   const replies = { open: await open(f.caseNumber), refused: await open(f.caseNumber, '9825022109'), file: await read(token), over: await read('x'), signOut: await w.call('POST', '/portal/sign-out', { as: { token: 'x' } }),
-    staff: await w.call('GET', `/portal/file/${f.caseNumber}`, { as: owner }), preview: await w.call('GET', `/portal/preview/${f.caseNumber}`, { as: owner }), noFirm: await w.call('GET', '/portal/firm?at=no-such-firm') };
+    staff: await w.call('GET', `/portal/file/${f.caseNumber}`, { as: owner }), noFirm: await w.call('GET', '/portal/firm?at=no-such-firm') };
   expect(Object.entries(replies).filter(([, { headers }]) => headers.get('cache-control') !== 'no-store').map(([name]) => name)).toEqual([]);
 });
 

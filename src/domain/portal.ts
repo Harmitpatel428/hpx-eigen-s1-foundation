@@ -117,34 +117,3 @@ export function toClientDocStatus(status: string): ClientDocStatus | null {
   return status in CLIENT_DOC_STATUS ? CLIENT_DOC_STATUS[status] : 'ACTION_REQUIRED';
 }
 
-export const PORTAL_PROGRESS_STAGES = [
-  { key: 'RECEIVED', label: 'Application received' },
-  { key: 'IN_REVIEW', label: 'Documents under review' },
-  { key: 'VERIFIED', label: 'Verification complete' },
-  { key: 'PROCESSING', label: 'Processing' },
-  { key: 'COMPLETED', label: 'Case completed' },
-] as const;
-
-/** Map internal case status onto the 5 client-facing progress stages. */
-export function progressStageFor(status: DocCaseStatus): string {
-  switch (status) {
-    case DocCaseStatus.INCOMING:
-    case DocCaseStatus.RETURNED:
-      return 'RECEIVED';
-    case DocCaseStatus.ACTIVE:
-      return 'IN_REVIEW';
-    case DocCaseStatus.DOCUMENTATION_READY:
-      return 'VERIFIED';
-    // Handed to Process (awaiting acceptance) or accepted — the client sees "processing".
-    case DocCaseStatus.PENDING_PROCESS_REVIEW:
-    case DocCaseStatus.TRANSFERRED_TO_PROCESS:
-      return 'PROCESSING';
-    // Process sent it back; Documentation is reworking it — back to "under review".
-    case DocCaseStatus.RETURNED_TO_DOCUMENTATION:
-      return 'IN_REVIEW';
-    case DocCaseStatus.CLOSED:
-      return 'COMPLETED';
-    default:
-      return 'RECEIVED';
-  }
-}

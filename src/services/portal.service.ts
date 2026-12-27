@@ -1,6 +1,5 @@
 import {
   PrismaClient,
-  DocCaseStatus,
   DocEventType,
   PortalContactChangeStatus,
   PortalPhoneSource,
@@ -25,10 +24,6 @@ import {
   samePhone,
   isPortalEligibleStatus,
   PORTAL_CLOSED_STATUSES,
-  toClientDocStatus,
-  type ClientDocStatus,
-  progressStageFor,
-  PORTAL_PROGRESS_STAGES,
 } from '../domain/portal';
 import { clientFile } from '../domain/client-file';
 import type { AuthenticatedRequest } from '../middleware/auth.middleware';
@@ -60,19 +55,6 @@ export class WrongDetailsError extends AppException {
   constructor() {
     super('VERIFICATION_FAILED', 'These details don’t match a file.', RetryTag.USER_ACTION_REQUIRED, 401);
   }
-}
-
-export interface PortalCaseView {
-  caseNumber: string;
-  clientName: string;
-  company: string | null;
-  status: string;
-  mandateStatus: 'UPLOADED' | 'PENDING';
-  portalActive: boolean;
-  portalActivatedAt: string;
-  progressStages: Array<{ key: string; label: string; completedAt: string | null; isCurrent: boolean }>;
-  documents: Array<{ id: string; name: string; status: ClientDocStatus; receivedAt: string | null }>;
-  notes: Array<{ id: string; content: string; createdAt: string }>;
 }
 
 export class PortalService {
@@ -181,78 +163,6 @@ export class PortalService {
       where: { tokenHash: hash, revokedAt: null },
       data: { revokedAt: new Date() },
     });
-  }
-
-  // ─── The older staff preview ───────────────────────────────────────────────
-
-  /**
-   * Everything the client may see, and nothing else, whether or not the portal is activated: portalActive says which.
-   *
-   * Document `status` is the 3-category client abstraction (toClientDocStatus); NOT_APPLICABLE/WAIVED
-   * are dropped entirely. Explicitly excluded: internal notes, owner/assignee identity, completion
-   * percentages, storage references, rejection reasons, audit history, return counts, every handoff
-   * field, and any per-document verification detail.
-   */
-  async getCaseView(caseId: string): Promise<PortalCaseView> {
-    const docCase = await this.prisma.docCase.findFirst({
-      where: { id: caseId, deletedAt: null },
-      include: {
-        lead: { select: { firstName: true, lastName: true, company: true } },
-        documents: {
-          where: { clientVisible: true, deletedAt: null },
-          select: { id: true, name: true, status: true, receivedAt: true },
-          orderBy: { displayOrder: 'asc' },
-        },
-        caseNotes: {
-          where: { clientVisible: true, deletedAt: null },
-          select: { id: true, content: true, createdAt: true },
-          orderBy: { createdAt: 'desc' },
-        },
-        // Mandate status is DERIVED, never a client-supplied flag: a request counts as uploaded once its
-        // status reaches UPLOADED/VERIFIED or it has any upload row. Tenant+case scoped (children of this case).
-        mandateRequests: { select: { status: true, _count: { select: { uploads: true } } } },
-      },
-    });
-
-    if (!docCase) throw new ResourceNotFoundError();
-    const firm = await this.firms.get(docCase.tenantId);
-
-    // When not yet activated, fall back to the case creation date for the "opened" timestamps.
-    const openedAt = (docCase.portalEnabledAt ?? docCase.createdAt).toISOString();
-
-    const currentStage = progressStageFor(docCase.status);
-    const currentIdx = PORTAL_PROGRESS_STAGES.findIndex(s => s.key === currentStage);
-
-    return {
-      caseNumber: docCase.caseNumber!,
-      clientName: [docCase.lead.firstName, docCase.lead.lastName].filter(Boolean).join(' '),
-      company: docCase.lead.company ?? null,
-      status: docCase.status,
-      mandateStatus: docCase.mandateRequests.some(
-        r => r.status === 'UPLOADED' || r.status === 'VERIFIED' || r._count.uploads > 0,
-      ) ? 'UPLOADED' : 'PENDING',
-      portalActive: docCase.portalEnabledAt != null,
-      portalActivatedAt: openedAt,
-      progressStages: PORTAL_PROGRESS_STAGES.map((s, i) => ({
-        key: s.key,
-        label: s.label,
-        completedAt: i < currentIdx ? openedAt : null,
-        isCurrent: i === currentIdx,
-      })),
-      // NOT_APPLICABLE/WAIVED map to null → dropped (nothing actionable for the client). The
-      // delivered `status` is the 3-category client abstraction; reasons/storage refs stay excluded.
-      documents: !firm.portal.showDocuments ? [] : docCase.documents.flatMap(d => {
-        const status = toClientDocStatus(d.status);
-        return status === null
-          ? []
-          : [{ id: d.id, name: d.name, status, receivedAt: d.receivedAt?.toISOString() ?? null }];
-      }),
-      notes: !firm.portal.showUpdates ? [] : docCase.caseNotes.map(n => ({
-        id: n.id,
-        content: n.content,
-        createdAt: n.createdAt.toISOString(),
-      })),
-    };
   }
 
   /** Audit a staff preview of a case's client portal. Read-only; never mints a client session. */

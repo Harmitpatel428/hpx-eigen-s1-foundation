@@ -7,7 +7,6 @@ import {
   samePhone,
   isPortalEligibleStatus,
   toClientDocStatus,
-  progressStageFor,
   PORTAL_AUTH,
 } from '../../src/domain/portal';
 import { caseCodeOf, newCaseCode, phoneLast4, writeCaseNumber } from '../../src/domain/caseNumber';
@@ -139,21 +138,6 @@ describe('client-facing document status (3 categories)', () => {
 
   it('never surfaces REJECTED as its own client label', () => {
     expect(toClientDocStatus('REJECTED')).toBe('ACTION_REQUIRED');
-  });
-});
-
-describe('progress stage mapping', () => {
-  it.each([
-    [DocCaseStatus.INCOMING, 'RECEIVED'],
-    [DocCaseStatus.RETURNED, 'RECEIVED'],
-    [DocCaseStatus.ACTIVE, 'IN_REVIEW'],
-    [DocCaseStatus.DOCUMENTATION_READY, 'VERIFIED'],
-    [DocCaseStatus.PENDING_PROCESS_REVIEW, 'PROCESSING'],
-    [DocCaseStatus.RETURNED_TO_DOCUMENTATION, 'IN_REVIEW'],
-    [DocCaseStatus.TRANSFERRED_TO_PROCESS, 'PROCESSING'],
-    [DocCaseStatus.CLOSED, 'COMPLETED'],
-  ])('%s → %s', (status, expected) => {
-    expect(progressStageFor(status)).toBe(expected);
   });
 });
 

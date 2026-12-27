@@ -170,10 +170,14 @@ describe('choosing a password', () => {
     expect(one).not.toBe(two);
   });
 
-  it('lets a firm with a bank’s name in, but without a portal until someone has looked', async () => {
+  it('lets a firm with a bank’s name in, but without a portal until someone has looked, and tells HPX Eigen', async () => {
+    process.env.NAME_REVIEW_EMAIL = 'desk@hpx.test';
     const reply = await finish((await ask({ companyName: 'State Bаnk of India' })).token); // the second "a" is Cyrillic
     expect(reply.status).toBe(201);
     expect(reply.body.data.firm).toMatchObject({ held: true, portalUrl: null });
     expect(await w.prisma.portalAddress.count({ where: { tenantId: reply.body.data.organization.id } })).toBe(0);
+    await box.arrived(2);
+    expect(box.sent.at(-1)).toMatchObject({ to: 'desk@hpx.test', text: expect.stringContaining('This firm is new') });
+    delete process.env.NAME_REVIEW_EMAIL;
   });
 });

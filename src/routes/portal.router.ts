@@ -127,24 +127,6 @@ export function createPortalRouter(prisma: PrismaClient): Router {
 
   // ─── Staff-only, authenticated ─────────────────────────────────────────────
 
-  /** GET /api/v1/portal/preview/:caseId — internal staff preview. */
-  router.get('/preview/:caseId', authMiddleware, permissionMiddleware('portal:preview'),
-    async (req: Request, res: Response, next: NextFunction) => {
-      try {
-        const { user } = req as AuthenticatedRequest;
-        // The preview URL carries a CASE NUMBER (V4UB-7K3M-92QD), not the internal UUID — resolve by caseNumber,
-        // tenant-scoped (permission alone does not authorise reading another tenant's case). Resolving by `id`
-        // would throw P2023 on the non-UUID input and surface as a generic 500.
-        const caseNumber = req.params.caseId as string;
-        const owned = await prisma.docCase.findFirst({ where: await portal.reachable(user, caseNumber), select: { id: true } });
-        if (!owned) { res.status(404).json({ code: 'RESOURCE_NOT_FOUND', message: 'Case not found.' }); return; }
-
-        // Audit the staff preview access (read-only; no client session is ever minted here).
-        await portal.recordPreviewAccess(user, owned.id);
-        res.json({ success: true, data: { ...await portal.getCaseView(owned.id), isPreview: true } });
-      } catch (err) { next(err); }
-    });
-
   /** GET /api/v1/portal/session-stats — powers the settings panel. */
   router.get('/session-stats', authMiddleware, permissionMiddleware('portal:view'),
     async (req: Request, res: Response, next: NextFunction) => {

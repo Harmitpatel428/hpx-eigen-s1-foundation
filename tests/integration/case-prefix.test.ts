@@ -48,7 +48,7 @@ describe('an ID printed with older letters', () => {
     const kase = await file(firm.id, writeCaseNumber('READ', code), code);
     for (const typed of [writeCaseNumber('HPX', code), writeCaseNumber('OLD', code).toLowerCase(), code]) {
       expect((await w.call('GET', `/cases/search?caseNumber=${encodeURIComponent(typed)}`, { as: owner })).body.data).toMatchObject([{ id: kase.id }]);
-      expect((await w.call('GET', `/portal/preview/${encodeURIComponent(typed)}`, { as: owner })).body.data.caseNumber).toBe(writeCaseNumber('READ', code));
+      expect((await w.call('GET', `/portal/file/${encodeURIComponent(typed)}`, { as: owner })).body.file.caseNumber).toBe(writeCaseNumber('READ', code));
       expect((await open(typed)).status).toBe(200);
     }
   });
@@ -67,7 +67,7 @@ describe('an ID printed with older letters', () => {
     const code = newCaseCode();
     await file(theirs.id, writeCaseNumber('THEIR', code), code);
     expect((await w.call('GET', `/cases/search?caseNumber=${writeCaseNumber('MINE', code)}`, { as: owner })).body.data).toEqual([]);
-    expect((await w.call('GET', `/portal/preview/${writeCaseNumber('MINE', code)}`, { as: owner })).status).toBe(404);
+    expect((await w.call('GET', `/portal/file/${writeCaseNumber('MINE', code)}`, { as: owner })).status).toBe(404);
   });
 
   it('cannot be used to get fresh tries: changing the letters in front keeps the count', async () => {

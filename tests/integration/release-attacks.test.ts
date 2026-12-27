@@ -114,7 +114,7 @@ describe('odd requests are the caller’s mistake, not a crash', () => {
       ['PATCH', `/documentation/documents/${paper.id}/status`, { status: 'RECEIVED' }], ['PATCH', `/documentation/documents/${paper.id}/verify`, { result: 'APPROVED' }], ['POST', `/documentation/documents/${paper.id}/storage-refs`, { storageType: 'PHYSICAL', reference: 'x' }],
       ['POST', `${at}/files/upload-url`, { fileName: 'a.pdf', contentType: 'application/pdf', fileSizeBytes: 5 }], ['POST', `${at}/files/confirm-upload`, { uploadId: crypto.randomUUID(), fileName: 'a.pdf', category: 'GENERAL', name: 'a', sourceChannel: 'EMAIL' }],
       ['PATCH', `/documentation/files/${upload.id}/status`, { status: 'VERIFIED' }], ['POST', `/documentation/files/${upload.id}/replace`, { uploadId: crypto.randomUUID(), fileName: 'a.pdf', sourceChannel: 'EMAIL' }], ['DELETE', `/documentation/files/${upload.id}`],
-      ['GET', `/portal/preview/${file.caseNumber}`], ['GET', `/portal/file/${file.caseNumber}`],
+      ['GET', `/portal/file/${file.caseNumber}`],
     ];
     const seen: string[] = [];
     for (const [method, path, body] of ways) { const { status } = await w.call(method, path, { as: clerk, body }); if (status !== 404) seen.push(`${method} ${path} ${status}`); }
@@ -122,7 +122,7 @@ describe('odd requests are the caller’s mistake, not a crash', () => {
     for (const one of [colleague, manager]) {
       expect((await w.call('POST', `${at}/notes`, { as: one, body: { content: 'mine' } })).status).toBe(201);
       expect((await w.call('PATCH', `/documentation/documents/${paper.id}/status`, { as: one, body: { status: 'RECEIVED' } })).status).not.toBe(404);
-      expect((await w.call('GET', `/portal/preview/${file.caseNumber}`, { as: one })).status).toBe(200);
+      expect((await w.call('GET', `/portal/file/${file.caseNumber}`, { as: one })).status).toBe(200);
     }
     expect(await w.prisma.docCaseNote.count({ where: { caseId: file.id } })).toBe(2);
   });

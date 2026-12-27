@@ -57,5 +57,7 @@ services:
         sync: false               # prod URL — boot guard rejects localhost
       - key: RESEND_API_KEY
         sync: false
+      - key: NAME_REVIEW_EMAIL
+        sync: false               # optional; who hears that a company name waits for a review
       - key: SENTRY_DSN
         sync: false               # omit if the current service has none

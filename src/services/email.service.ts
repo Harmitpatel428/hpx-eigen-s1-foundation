@@ -132,6 +132,17 @@ export class EmailService {
     });
   }
 
+  /** To HPX Eigen, whose address is a setting. Without it nothing is sent, and the list in scripts/review-firm-names.ts still holds the name. */
+  async sendNameWaitsEmail({ firmId, asked, now }: { firmId: string; asked: string; now: string | null }): Promise<void> {
+    const to = process.env.NAME_REVIEW_EMAIL;
+    if (!to) return;
+    await deliver({
+      to, subject: 'A company name waits for your answer', title: 'A company name waits for your answer', log: `Waiting name of ${firmId}`,
+      lines: [`Asked for: ${asked}`, now ? `The firm is called ${now} until you answer.` : 'This firm is new. Its client portal stays closed until you answer.', `Firm id: ${firmId}`],
+      small: ['In the server’s Shell on Render, this lists all waiting names and shows how to approve or refuse one: npx tsx scripts/review-firm-names.ts'],
+    });
+  }
+
   /** For an account that exists but whose address was never confirmed. */
   async sendVerificationEmail(to: string, token: string): Promise<void> {
     await deliver({

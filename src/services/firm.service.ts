@@ -4,7 +4,10 @@
  */
 import * as crypto from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
+import { logger } from '../utils/logger';
 import { AuditService } from './audit.service';
+import { mayWriteTo } from './auth/gate';
+import { emailService } from './email.service';
 import { isHeldName, parse, plainLine, SAY, slugsFrom } from '../domain/identity';
 import { readImage } from '../domain/image';
 import { BusinessRuleViolationError, DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
@@ -47,6 +50,15 @@ const describeFirm = (row: Row) => {
   };
 };
 export type Firm = ReturnType<typeof describeFirm>;
+
+/** Tells HPX Eigen after the save, at most three times an hour for each firm. A letter that fails costs the firm nothing: the name stays on the list. */
+export async function announceWaitingName(firmId: string, asked: string, now: string | null): Promise<void> {
+  try {
+    if ((await mayWriteTo(firmId, 'name')).allowed) await emailService.sendNameWaitsEmail({ firmId, asked, now });
+  } catch (err) {
+    logger.error({ err }, 'The letter about a waiting name was not delivered');
+  }
+}
 
 /** A firm whose name waits for a review can use the CRM, but nobody outside it hears from it yet. */
 export function assertNameApproved(firm: Firm): void {
@@ -161,7 +173,7 @@ export class FirmService {
     };
     if (Object.keys(wrong).length) throw new ValidationError('Please check the marked fields.', wrong);
 
-    await this.prisma.$transaction(async (tx) => {
+    const waits = await this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT 1 FROM "Tenant" WHERE "id" = ${who.tenantId}::uuid FOR UPDATE`;
       const before = await tx.tenant.findUniqueOrThrow({ where: { id: who.tenantId }, select: SELECT });
 
@@ -190,7 +202,9 @@ export class FirmService {
       if (Object.keys(rest).length) {
         await this.log(tx, who, 'FIRM_UPDATED', rest, Object.fromEntries(Object.keys(rest).map((key) => [key, key === 'portalAddress' ? before.portalAddresses[0]?.value ?? null : was[key] ?? null])));
       }
+      return (newName.name || newName.pendingName) && isHeldName(name!) ? { asked: name!, now: newName.pendingName ? before.name : null } : null;
     }, { maxWait: 5000, timeout: 15_000 });
+    if (waits) void announceWaitingName(who.tenantId, waits.asked, waits.now);
     return this.read(who.tenantId);
   }
 

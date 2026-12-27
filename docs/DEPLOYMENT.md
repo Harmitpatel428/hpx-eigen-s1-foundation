@@ -173,7 +173,8 @@ Without step 1 nobody can sign in between the two deploys: the old website shows
 ## Company names that wait for a review
 
 A new or changed company name that reads like a bank, a public office or HPX Eigen waits: the firm keeps its old name, or
-a new firm's client portal stays closed. Nobody is told by mail, so look now and then, in Render's Shell:
+a new firm's client portal stays closed. With `NAME_REVIEW_EMAIL` set to an address of HPX Eigen, a letter goes there
+for each such name (at most three an hour for one firm). Without it, look now and then. In Render's Shell:
 
     npx tsx scripts/review-firm-names.ts                             # lists them, changes nothing
     npx tsx scripts/review-firm-names.ts approve <firm id> "<name>"
