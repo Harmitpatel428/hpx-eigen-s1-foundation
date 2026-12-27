@@ -217,6 +217,15 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
+  /** GET /api/v1/process/activities/counts : how much is in each list, for the page header. */
+  router.get('/activities/counts', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await activities.counts({ tenantId, userId }, restrictTo(req)) });
+      } catch (err) { next(err); }
+    });
+
   // ─── Per-case Process activity feed (Phase 1b) ───────────────────────────────
   /** GET /api/v1/process/cases/:caseId/activities — the case's Process activity feed. */
   router.get('/cases/:caseId/activities', authMiddleware, permissionMiddleware('process:view'),

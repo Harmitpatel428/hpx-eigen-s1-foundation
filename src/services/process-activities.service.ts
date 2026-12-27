@@ -96,13 +96,13 @@ export class ProcessActivitiesService {
     const where: Prisma.ProcessActivityWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
-      case: { deletedAt: null, ...processCaseVisibilityWhere(restrictToUserId), AND: [handedToProcessWhere] },
+      case: { deletedAt: null, lead: { deletedAt: null }, ...processCaseVisibilityWhere(restrictToUserId), AND: [handedToProcessWhere] },
     };
     if (filter === 'DUE_TODAY' || filter === 'UPCOMING' || filter === 'OVERDUE') {
       where.scheduledAt = bucketRange(filter); // Indian calendar day, as in Sales
       where.state = ProcessActivityState.PENDING;
     } else if (filter === 'MINE') {
-      where.case = { deletedAt: null, ...processCaseVisibilityWhere(ctx.userId), AND: [handedToProcessWhere] };
+      where.case = { deletedAt: null, lead: { deletedAt: null }, ...processCaseVisibilityWhere(ctx.userId), AND: [handedToProcessWhere] };
       where.state = ProcessActivityState.PENDING;
     }
     return where;
@@ -111,6 +111,17 @@ export class ProcessActivitiesService {
   /** How many rows a list has, without the rows. */
   total(ctx: TenantContext, restrictToUserId: string | undefined, filter: ProcessActivityFilter): Promise<number> {
     return this.prisma.processActivity.count({ where: this.listWhere(ctx, restrictToUserId, filter) });
+  }
+
+  /** The header's figures: each the total of its own list. Upcoming only says whether there is any. */
+  async counts(ctx: TenantContext, restrictToUserId: string | undefined) {
+    const [overdue, dueToday, next, mine, mineLate] = await Promise.all([
+      this.total(ctx, restrictToUserId, 'OVERDUE'), this.total(ctx, restrictToUserId, 'DUE_TODAY'),
+      this.prisma.processActivity.findFirst({ where: this.listWhere(ctx, restrictToUserId, 'UPCOMING'), select: { id: true } }),
+      this.total(ctx, restrictToUserId, 'MINE'),
+      this.prisma.processActivity.findFirst({ where: { ...this.listWhere(ctx, restrictToUserId, 'MINE'), scheduledAt: bucketRange('OVERDUE') }, select: { id: true } }),
+    ]);
+    return { overdue, dueToday, upcoming: !!next, mine, mineOverdue: !!mineLate };
   }
 
   /** Every case in the OVERDUE list with its client and the date of its oldest row there: the list without its rows. */

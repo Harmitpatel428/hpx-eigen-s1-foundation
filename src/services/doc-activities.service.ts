@@ -2,6 +2,7 @@ import { PrismaClient, DocActivityState, DocActivityType, Prisma } from '@prisma
 import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { withClient } from '../utils/overdue.helper';
+import { bucketRange } from '../utils/follow-up.helper';
 
 export type DocActivityFilter = 'ALL' | 'DUE_TODAY' | 'UPCOMING' | 'OVERDUE' | 'MINE';
 
@@ -55,22 +56,11 @@ export class DocActivitiesService {
     const where: Prisma.DocActivityWhereInput = {
       tenantId: ctx.tenantId,
       deletedAt: null,
-      case: { deletedAt: null, ...docCaseVisibilityWhere(restrictToUserId) },
+      case: { deletedAt: null, lead: { deletedAt: null }, AND: [docCaseVisibilityWhere(restrictToUserId)] },
     };
 
-    // Follow-up dates are stored as UTC midnight — use UTC day boundaries (same as LeadActivity).
-    const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const todayEnd = new Date(todayStart.getTime() + 86_400_000);
-
-    if (filter === 'DUE_TODAY') {
-      where.scheduledAt = { gte: todayStart, lt: todayEnd };
-      where.state = DocActivityState.PENDING;
-    } else if (filter === 'UPCOMING') {
-      where.scheduledAt = { gte: todayEnd };
-      where.state = DocActivityState.PENDING;
-    } else if (filter === 'OVERDUE') {
-      where.scheduledAt = { lt: todayStart };
+    if (filter === 'DUE_TODAY' || filter === 'UPCOMING' || filter === 'OVERDUE') {
+      where.scheduledAt = bucketRange(filter); // Indian calendar day, as in Sales and Process
       where.state = DocActivityState.PENDING;
     } else if (filter === 'MINE') {
       where.actorUserId = ctx.userId; // the caller's own, not restrictToUserId
@@ -83,6 +73,15 @@ export class DocActivitiesService {
   /** How many rows a list has, without the rows. */
   total(ctx: DocActivityCtx, restrictToUserId: string | undefined, filter: DocActivityFilter): Promise<number> {
     return this.prisma.docActivity.count({ where: this.listWhere(ctx, restrictToUserId, filter) });
+  }
+
+  /** The header's figures: each the total of its own list. Upcoming only says whether there is any. */
+  async counts(ctx: DocActivityCtx, restrictToUserId: string | undefined) {
+    const [overdue, dueToday, next] = await Promise.all([
+      this.total(ctx, restrictToUserId, 'OVERDUE'), this.total(ctx, restrictToUserId, 'DUE_TODAY'),
+      this.prisma.docActivity.findFirst({ where: this.listWhere(ctx, restrictToUserId, 'UPCOMING'), select: { id: true } }),
+    ]);
+    return { overdue, dueToday, upcoming: !!next };
   }
 
   /** Every case in the OVERDUE list with its client and the date of its oldest row there: the list without its rows. */

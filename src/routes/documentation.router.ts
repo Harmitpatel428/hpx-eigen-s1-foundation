@@ -279,6 +279,16 @@ export function createDocumentationRouter(prisma: PrismaClient): Router {
     }
   );
 
+  /** GET /api/v1/documentation/activities/counts : how much is in each list, for the page header */
+  router.get('/activities/counts', authMiddleware, permissionMiddleware('doc:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId, permissions } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await docActs.counts({ tenantId, userId }, permissions['doc:case:view-all'] ? undefined : userId) });
+      } catch (err) { next(err); }
+    }
+  );
+
   /** POST /api/v1/documentation/cases/:caseId/activities */
   router.post('/cases/:caseId/activities', authMiddleware, permissionMiddleware('doc:edit'),
     async (req: Request, res: Response, next: NextFunction) => {

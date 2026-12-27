@@ -21,6 +21,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import { createDocumentationRouter } from '../../src/routes/documentation.router';
 import { createGlobalLeadActivitiesRouter } from '../../src/routes/global-lead-activities.router';
 import { AppException } from '../../src/types/exceptions';
+import { dayBounds } from '../../src/utils/follow-up.helper';
 
 const prisma = new PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
@@ -216,22 +217,20 @@ describe('DocActivity isolation', () => {
     expect(res.body.data.map((x: any) => x.id)).toContain(a.id);
   });
 
-  it('T6 — filters ALL/DUE_TODAY/UPCOMING/OVERDUE/MINE incl. UTC day boundary', async () => {
+  it('T6 — filters ALL/DUE_TODAY/UPCOMING/OVERDUE/MINE incl. the Indian day boundary', async () => {
     const tenantId = await makeTenant();
     const mgr = await makeUser(tenantId, ['doc:view', 'doc:case:view-all']);
     const other = await makeUser(tenantId, ['doc:view']);
     const { caseId } = await makeLeadCase(tenantId, mgr.userId, mgr.userId, mgr.userId);
 
-    const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const todayEnd = new Date(todayStart.getTime() + 86_400_000);       // tomorrow 00:00 UTC (exclusive)
+    const { todayStart, tomorrowStart: todayEnd } = dayBounds();        // midnight in India, tonight's exclusive
     const yesterday = new Date(todayStart.getTime() - 3_600_000);
     const future = new Date(todayEnd.getTime() + 3_600_000);
 
     const mk = (scheduledAt: Date | null, state: 'PENDING' | 'COMPLETED', actorUserId: string | null) =>
       prisma.docActivity.create({ data: { tenantId, caseId, type: 'FOLLOW_UP', subject: 's', state, scheduledAt, actorUserId } });
 
-    const aToday   = await mk(todayStart, 'PENDING', mgr.userId);       // exactly UTC midnight → DUE_TODAY (gte inclusive)
+    const aToday   = await mk(todayStart, 'PENDING', mgr.userId);       // exactly midnight → DUE_TODAY (gte inclusive)
     const aEnd     = await mk(todayEnd, 'PENDING', other.userId);       // exactly tomorrow 00:00 → UPCOMING (lt exclusive), NOT DUE_TODAY
     const aFuture  = await mk(future, 'PENDING', other.userId);
     const aOverdue = await mk(yesterday, 'PENDING', other.userId);
@@ -244,7 +243,7 @@ describe('DocActivity isolation', () => {
 
     const due = await ids('DUE_TODAY');
     expect(due).toContain(aToday.id);
-    expect(due).not.toContain(aEnd.id);     // UTC boundary: todayEnd is NOT due today
+    expect(due).not.toContain(aEnd.id);     // boundary: todayEnd is NOT due today
     expect(due).not.toContain(aFuture.id);
     expect(due).not.toContain(aOverdue.id);
     expect(due).not.toContain(aDone.id);    // completed excluded
@@ -288,8 +287,7 @@ describe('DocActivity isolation', () => {
     const doc = await makeUser(tenantId, ['doc:view', 'doc:edit', 'doc:case:view-all']);
     const { caseId } = await makeLeadCase(tenantId, doc.userId, doc.userId, doc.userId);
 
-    const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const { todayStart } = dayBounds();
     const act = await prisma.docActivity.create({ data: { tenantId, caseId, type: 'FOLLOW_UP', subject: 'due', state: 'PENDING', scheduledAt: todayStart, actorUserId: doc.userId } });
 
     const done = await call('PATCH', `/api/v1/documentation/activities/${act.id}/complete`, doc.token);
