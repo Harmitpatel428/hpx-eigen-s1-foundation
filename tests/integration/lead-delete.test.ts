@@ -4,6 +4,8 @@
  * A delete and its audit row are all-or-nothing, and a trigger or rule made by hand is reported.
  */
 import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
 import { Prisma, ScopeType, Tenant } from '@prisma/client';
 import { openWorld, World, Person } from '../helpers/world';
@@ -11,6 +13,8 @@ import { strayDatabaseRules } from '../../src/config/stray-db-rules';
 import { prisma as appPrisma } from '../../src/db';
 
 const NOTHING = 'Nothing was deleted. Some of these leads were already deleted or are not yours to delete. Refresh and try again.';
+
+const RELEASE = path.join(__dirname, '../../prisma/migrations/20261226000000_switch_off_stray_lead_triggers/migration.sql');
 
 let w: World;
 let firm: Tenant;
@@ -207,5 +211,27 @@ describe('deleting leads', () => {
     expect(await isDeleted(a.id, b.id)).toEqual([false, false]);
     expect(await deleteAudits()).toBe(before);
     expect(await strayDatabaseRules(appPrisma)).toEqual([]);
+  });
+
+  it('the release switches a stray update trigger on Lead off: deleting works again, and nothing is erased', async () => {
+    const [a, b] = [await mkLead(), await mkLead()];
+    const state = async (name: string) =>
+      (await w.prisma.$queryRaw<{ state: string }[]>`SELECT tgenabled::text AS state FROM pg_trigger WHERE tgname = ${name}`)[0]?.state;
+    // One that runs on delete only cannot cause this error (it may be guarding the Recycle Bin), so it stays on.
+    await withTrigger(`BEFORE DELETE ON "Lead" FOR EACH ROW WHEN (OLD."tenantId" = '${firm.id}')`, () => `RAISE EXCEPTION 'kept'`, (guard) =>
+      withTrigger(
+        `AFTER UPDATE ON "Lead" FOR EACH ROW WHEN (NEW."tenantId" = '${firm.id}' AND OLD."deletedAt" IS NULL AND NEW."deletedAt" IS NOT NULL)`,
+        (probe) => `INSERT INTO "${probe}" SELECT NEW.*`,
+        async (probe) => {
+          expect((await del(a.id)).status).toBe(500);
+          await w.prisma.$executeRawUnsafe(fs.readFileSync(RELEASE, 'utf8')); // the real file the deploy runs
+          expect((await del(a.id)).status).toBe(204);
+          expect((await bulk([b.id])).status).toBe(200);
+          expect(await isDeleted(a.id, b.id)).toEqual([true, true]);
+          // Switched off, not erased: its text stays in the database. The delete-only one is untouched.
+          expect([await state(probe), await state(guard)]).toEqual(['D', 'O']);
+          expect(await strayDatabaseRules(appPrisma)).toEqual([`trigger ${guard} on "Lead"`]);
+        },
+      ));
   });
 });
