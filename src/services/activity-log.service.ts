@@ -63,7 +63,7 @@ function saidInTheRow({ eventType, entityType, entityId, actorUserId, payload }:
   const said = (payload ?? {}) as Record<string, unknown>, text = (key: string) => (typeof said[key] === 'string' && said[key] ? String(said[key]) : null);
   const many = /^bulk:(\d+)$/.exec(entityId)?.[1];
   if (many) return `${many} client${many === '1' ? '' : 's'}`;
-  if (eventType === 'FIRM_RENAMED' || eventType === 'FIRM_RENAME_HELD') return text('to');
+  if (['FIRM_RENAMED', 'FIRM_RENAME_HELD', 'APPROVED_THE_FIRM_NAME', 'REFUSED_THE_FIRM_NAME'].includes(eventType)) return text('to');
   if (eventType === 'FIRM_EXPORTED') return text('list');
   if (eventType === 'LEAD_PERMANENTLY_DELETED') return [text('firstName'), text('lastName')].filter(Boolean).join(' ') || null;
   if (eventType === 'PROCESS_CASE_COMPLETED' && text('caseNumber')) return text('caseNumber');

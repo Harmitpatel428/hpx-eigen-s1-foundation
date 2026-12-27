@@ -177,7 +177,7 @@ export class FirmService {
       if (Object.keys({ ...newName, ...newFirm }).length) await tx.tenant.update({ where: { id: who.tenantId }, data: { ...newName, ...newFirm } });
       if (Object.keys(newSettings).length) await tx.tenantSettings.upsert({ where: { tenantId: who.tenantId }, create: { tenantId: who.tenantId, ...newSettings }, update: newSettings });
       if (newName.name) {
-        await tx.tenantSettings.updateMany({ where: { tenantId: who.tenantId, pendingReminderOrgName: before.name }, data: { pendingReminderOrgName: name } });
+        await this.takeSignature(tx, who.tenantId, before.name, name!);
         if (before.nameHeldAt && !isHeldName(name!)) await claimAddress(tx, who.tenantId, name!);
       }
       const moved = address !== undefined && address !== before.portalAddresses[0]?.value;
@@ -193,6 +193,37 @@ export class FirmService {
     }, { maxWait: 5000, timeout: 15_000 });
     return this.read(who.tenantId);
   }
+
+  /** Names that wait for HPX Eigen, across all firms: for scripts/review-firm-names.ts, never for a route. `now` is what clients see meanwhile, null for a closed portal. */
+  async waitingNames() {
+    const firms = await this.prisma.tenant.findMany({
+      where: { deletedAt: null, OR: [{ nameHeldAt: { not: null } }, { pendingName: { not: null } }] }, orderBy: { createdAt: 'asc' },
+      select: { id: true, name: true, nameHeldAt: true, pendingName: true, contactEmail: true, contactPhone: true },
+    });
+    return firms.map(({ name, nameHeldAt, pendingName, ...firm }) => ({ ...firm, asked: nameHeldAt ? name : pendingName!, now: nameHeldAt ? null : name }));
+  }
+
+  /** HPX Eigen's answer to a waiting name. It holds for exactly the name that was read, not for one typed meanwhile. */
+  async review(tenantId: string, asked: string, approve: boolean): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT 1 FROM "Tenant" WHERE "id" = ${tenantId}::uuid FOR UPDATE`;
+      const before = await tx.tenant.findFirst({ where: { id: tenantId, deletedAt: null }, select: SELECT });
+      if (!before || asked !== (before.nameHeldAt ? before.name : before.pendingName)) throw new BusinessRuleViolationError(`"${asked}" does not wait for a review at this firm. List the waiting names again.`);
+      if (!approve && before.nameHeldAt) throw new BusinessRuleViolationError('This firm stays closed to clients until its admin chooses another name. There is nothing to refuse.');
+
+      await tx.tenant.update({ where: { id: tenantId }, data: { pendingName: null, ...(approve && { name: asked, nameHeldAt: null }) } });
+      if (approve && before.nameHeldAt) await claimAddress(tx, tenantId, asked);
+      else if (approve) await this.takeSignature(tx, tenantId, before.name, asked);
+      // The activity log reads an event as a sentence: "The system approved the firm name".
+      const event = !approve ? 'REFUSED_THE_FIRM_NAME' : before.nameHeldAt ? 'APPROVED_THE_FIRM_NAME' : 'FIRM_RENAMED';
+      await this.log(tx, { tenantId }, event, { from: before.name, to: asked, reviewed: true });
+    }, { maxWait: 5000, timeout: 15_000 });
+    forgetFirm(tenantId);
+  }
+
+  /** Reminders to clients are signed with the firm's name, unless it typed something else. */
+  private takeSignature = (tx: Prisma.TransactionClient, tenantId: string, from: string, to: string) =>
+    tx.tenantSettings.updateMany({ where: { tenantId, pendingReminderOrgName: from }, data: { pendingReminderOrgName: to } });
 
   /** The old address keeps working. Nobody else can take it, because its row stays. */
   private async moveTo(tx: Prisma.TransactionClient, tenantId: string, value: string): Promise<void> {
@@ -259,7 +290,7 @@ export class FirmService {
     return found;
   }
 
-  private log(tx: Prisma.TransactionClient, who: Actor, eventType: string, payload: Record<string, unknown>, beforeState?: Record<string, unknown>) {
+  private log(tx: Prisma.TransactionClient, who: Partial<Actor> & { tenantId: string }, eventType: string, payload: Record<string, unknown>, beforeState?: Record<string, unknown>) {
     return this.audit.appendInTx(tx, {
       tenantId: who.tenantId, eventType, entityType: 'Tenant', entityId: who.tenantId, operation: 'UPDATE',
       actorUserId: who.userId, actorIp: who.ip, actorUserAgent: who.userAgent, payload, beforeState,
