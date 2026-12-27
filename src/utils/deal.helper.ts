@@ -23,22 +23,26 @@ export const wonCase = { deletedAt: null, handoffState: { in: [HandoffState.ACCE
 export const wonAt = (c: { handoffState: HandoffState; acceptedAt: Date | null; createdAt: Date }): Date | null =>
   c.handoffState === HandoffState.ACCEPTED ? c.acceptedAt : c.handoffState === HandoffState.NONE ? c.createdAt : null;
 
-/** Lead filter for a deal state. AND it with the caller's tenant and scope; it carries neither. */
-export function dealWhere(filter: DealFilter, now = new Date()): Prisma.LeadWhereInput {
+/**
+ * Lead filter for a deal state. AND it with the caller's tenant and scope; it carries neither. The tenant given here only
+ * keeps the look at files and activities inside the firm: without it the database reads those of every firm.
+ */
+export function dealWhere(tenantId: string, filter: DealFilter, now = new Date()): Prisma.LeadWhereInput {
   const since = new Date(now.getTime() - DEAL_WINDOW_DAYS * 86_400_000);
   const open: Prisma.LeadWhereInput = {
     stage: { notIn: [LeadStage.DISQUALIFIED, LeadStage.CONVERTED] }, // CONVERTED: legacy stage, already closed
-    docCases: { none: wonCase },
+    docCases: { none: { tenantId, ...wonCase } },
   };
-  const won: Prisma.LeadWhereInput = { docCases: { some: { deletedAt: null, OR: [
+  const won: Prisma.LeadWhereInput = { docCases: { some: { tenantId, deletedAt: null, OR: [
     { handoffState: HandoffState.ACCEPTED, acceptedAt: { gte: since } },
     { handoffState: HandoffState.NONE, createdAt: { gte: since } },
   ] } } };
   const lost: Prisma.LeadWhereInput = {
     stage: LeadStage.DISQUALIFIED,
-    docCases: { none: wonCase },
+    docCases: { none: { tenantId, ...wonCase } },
     OR: [
       { leadActivities: { some: {
+        tenantId,
         type: LeadActivityType.STAGE_CHANGE, deletedAt: null, createdAt: { gte: since },
         metadata: { path: ['to'], equals: LeadStage.DISQUALIFIED },
       } } },

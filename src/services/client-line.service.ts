@@ -162,7 +162,7 @@ export async function clientLine(prisma: PrismaClient, user: AuthenticatedReques
     return { items, total: (sales?.total ?? 0) + (docs?.total ?? 0) + (process?.total ?? 0) };
   };
 
-  const inSales: Prisma.LeadWhereInput | false = sees.Sales && { tenantId, deletedAt: null, ...(await leadOwnerFilter({ ...user, scope: leadScope.scope }, prisma)), AND: [dealWhere('open', now)] };
+  const inSales: Prisma.LeadWhereInput | false = sees.Sales && { tenantId, deletedAt: null, ...(await leadOwnerFilter({ ...user, scope: leadScope.scope }, prisma)), AND: [dealWhere(tenantId, 'open', now)] };
   const inDocs: Prisma.DocCaseWhereInput | false = sees.Documentation && { tenantId, deletedAt: null, status: { in: STAGES.Documentation as DocCaseStatus[] }, AND: [docCaseVisibilityWhere(docUser)] };
   const inProcess: Prisma.DocCaseWhereInput | false = sees.Process && {
     tenantId, deletedAt: null, AND: [processCaseVisibilityWhere(processUser), handedToProcessWhere],

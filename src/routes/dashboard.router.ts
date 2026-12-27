@@ -45,7 +45,7 @@ export function createDashboardRouter(prisma: PrismaClient): Router {
       const filters = await leadFilters(req.query, user.tenantId, prisma);
       // One instant for every figure. AND, never a spread: scope and deal filters can both hold an OR.
       const now = new Date();
-      const deals = (filter: Parameters<typeof dealWhere>[0]): Prisma.LeadWhereInput => ({ ...scope, AND: [dealWhere(filter, now), ...filters] });
+      const deals = (filter: Parameters<typeof dealWhere>[1]): Prisma.LeadWhereInput => ({ ...scope, AND: [dealWhere(user.tenantId, filter, now), ...filters] });
 
       const [byStage, dealsWithoutValue, won, lostCount, openLeads, lastMoves] = await Promise.all([
         prisma.lead.groupBy({ by: ['stage'], where: deals('open'), _count: { _all: true }, _sum: { expectedValue: true } }),

@@ -751,6 +751,8 @@ model LeadActivity {
 
   @@index([tenantId, leadId])
   @@index([tenantId, leadId, createdAt(sort: Desc)])
+  @@index([tenantId, type, createdAt])
+  @@index([tenantId, scheduledAt])
   @@index([leadId, state])
   @@index([deletedAt])
 }

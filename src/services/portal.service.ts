@@ -109,15 +109,18 @@ export class PortalService {
     if (!isPortalEligibleStatus(status)) throw new CaseClosedError('This file is closed.');
     const token = generateSessionToken();
     const now = new Date();
-    await this.prisma.portalSession.create({
+    const visit = await this.prisma.portalSession.create({
       data: { tenantId, caseId: id, tokenHash: hashSessionToken(token), expiresAt: sessionExpiry(now), lastSeenAt: now, ipAddress: ip, userAgent: userAgent?.slice(0, 300) },
     });
-    return { token, ...await this.read(token) };
+    return { token, ...await this.show(visit) };
   }
 
   /** The file behind a session, as it is now, and the seconds until it is hidden again. 401 once the session is over, for whatever reason. */
   async read(token: string) {
-    const session = await this.liveSession(token);
+    return this.show(await this.liveSession(token));
+  }
+
+  private async show(session: { caseId: string; expiresAt: Date } | null) {
     const c = session && await this.prisma.docCase.findFirst({
       where: { id: session.caseId, deletedAt: null, portalEnabledAt: { not: null }, status: { notIn: PORTAL_CLOSED_STATUSES } }, select: FILE,
     });

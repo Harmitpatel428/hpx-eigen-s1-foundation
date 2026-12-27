@@ -6,10 +6,12 @@ import 'dotenv/config';
 import { afterAll, afterEach, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import * as crypto from 'crypto';
 import type { DocCase, Prisma } from '@prisma/client';
-import { openCaptcha, openWorld, type Person, type Reply, type World } from '../helpers/world';
+import { openCaptcha, openWorld, someAddress, type Person, type Reply, type World } from '../helpers/world';
 import { newCaseCode, writeCaseNumber } from '../../src/domain/caseNumber';
 import { DocumentationService } from '../../src/services/documentation.service';
 import { forgetFirm } from '../../src/services/firm.service';
+import { PortalService } from '../../src/services/portal.service';
+import { PORTAL_AT_ONCE } from '../../src/routes/portal.router';
 
 jest.setTimeout(60_000);
 const PHONE = '+91 98250 22001';
@@ -369,5 +371,49 @@ describe('a firm’s own web address', () => {
       const reply = await w.call(method, path, { as: owner, headers: { origin }, ...(method === 'POST' && { body: {} }) });
       expect([reply.status, reply.body.code]).toEqual([403, 'ORIGIN_NOT_ALLOWED']);
     }
+  });
+});
+
+describe('many clients at one moment', () => {
+  const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  /** Counts how many files the server reads side by side; every reading takes 40 ms longer than it would. */
+  const watched = () => {
+    const real = PortalService.prototype.read, seen = { now: 0, most: 0, all: 0 };
+    const spy = jest.spyOn(PortalService.prototype, 'read').mockImplementation(async function (this: PortalService, token: string) {
+      seen.all++; seen.most = Math.max(seen.most, ++seen.now);
+      try { await pause(40); return await real.call(this, token); } finally { seen.now--; }
+    });
+    return { seen, stop: () => spy.mockRestore() };
+  };
+
+  it('wait their turn, so the firm’s staff still get the database', async () => {
+    const f = await file(v4ub), { token } = (await open(f.caseNumber)).body, { seen, stop } = watched();
+    const replies = await Promise.all(Array.from({ length: 40 }, () => read(token)));
+    stop();
+    expect(replies.filter(({ status }) => status !== 200)).toEqual([]);
+    expect(seen.most).toBe(PORTAL_AT_ONCE);
+  });
+
+  it('who has gone in the meantime costs nothing', async () => {
+    const f = await file(v4ub), { token } = (await open(f.caseNumber)).body, { seen, stop } = watched();
+    const gone = new AbortController();
+    const left = Array.from({ length: 30 }, () => fetch(`${w.base}/api/v1/portal/file`, { headers: { authorization: `Bearer ${token}` }, signal: gone.signal }).catch(() => 'left'));
+    await pause(30); gone.abort(); await Promise.all(left);
+    expect((await read(token)).status).toBe(200);
+    stop();
+    expect(seen.all).toBeLessThanOrEqual(PORTAL_AT_ONCE + 1); // those already being served, and the one who stayed
+  });
+
+  it('and loses none of the tries for that file', async () => {
+    const f = await file(v4ub), { token } = (await open(f.caseNumber)).body, { stop } = watched(), from = someAddress(), gone = new AbortController();
+    const busy = Array.from({ length: PORTAL_AT_ONCE * 10 }, () => read(token)); // about 400 ms of work
+    await pause(30);
+    const left = Array.from({ length: 8 }, () => fetch(`${w.base}/api/v1/portal/open`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': from }, body: JSON.stringify({ at: page.v4ub, caseId: f.caseNumber, phone: PHONE }), signal: gone.signal,
+    }).catch(() => 'left'));
+    await pause(120); gone.abort(); await Promise.all([...left, ...busy]); await pause(50);
+    stop();
+    expect((await open(f.caseNumber, '9825022109', { from })).status).toBe(401); // counted from one again, not from nine
+    expect((await open(f.caseNumber, PHONE, { from })).status).toBe(200);
   });
 });

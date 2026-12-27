@@ -12,6 +12,7 @@ import { runSlaSweep } from './workers/sla.worker';
 import { isStorageConfigured } from './services/storage.service';
 import { virusScanService } from './services/virus-scan.service';
 import { assertClientUrlsNotLocalhost } from './config/production-url-guard';
+import { keepOpen } from './config/keep-open';
 import { strayDatabaseRules } from './config/stray-db-rules';
 import * as Sentry from '@sentry/node';
 
@@ -20,7 +21,7 @@ const PORT = Number(process.env.PORT ?? 3000);
 // Fail fast at boot if a client-facing base URL still points at localhost in prod.
 assertClientUrlsNotLocalhost();
 
-const server = app.listen(PORT, '0.0.0.0');
+const server = keepOpen(app.listen(PORT, '0.0.0.0'));
 
 server.on('listening', () => {
   logger.info(

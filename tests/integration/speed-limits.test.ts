@@ -9,13 +9,20 @@
 import 'dotenv/config';
 import { randomUUID } from 'crypto';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { newCaseCode, writeCaseNumber } from '../../src/domain/caseNumber';
 import { PRESET_ROLES } from '../../src/domain/preset-roles';
 import type { Person, World } from '../helpers/world';
 
 let questions = 0;
+/** Tables a question looked through without naming the firm: right today, slower with every firm that joins. */
+const acrossFirms = new Set<string>();
+const ofFirms = new Set(Prisma.dmmf.datamodel.models.filter((m) => m.fields.some((f) => f.name === 'tenantId')).map((m) => m.name));
 const counting = new PrismaClient({ log: [{ emit: 'event', level: 'query' }] });
-counting.$on('query', () => { questions++; });
+counting.$on('query', ({ query }) => {
+  questions++;
+  for (const [, table, as] of query.matchAll(/FROM "public"\."(\w+)" AS "(t\d+)" WHERE/g)) if (ofFirms.has(table) && !query.includes(`"${as}"."tenantId"`)) acrossFirms.add(table);
+});
 global.__prisma = counting as unknown as PrismaClient; // the app takes this one, see src/db.ts
 
 const SLACK = Number(process.env.SPEED_SLACK ?? 1), MS = 300, QUESTIONS = 30, KB = 300;
@@ -86,7 +93,7 @@ async function fill(firm: string) {
 const REPLIES: Array<[who: string, path: string, limits?: { ms?: number; questions?: number; kb?: number }]> = [
   ['owner', '/users/me'],
   ['owner', '/dashboard/metrics'], ['owner', '/dashboard/line'], ['owner', '/dashboard/journeys', { ms: 1000, kb: 750 }] /* every client's last 90 days: the one reply above the limit, and the page stands before it arrives */, ['docs', '/dashboard/line'], ['docs', '/dashboard/journeys'], ['process', '/dashboard/journeys'],
-  ['owner', '/leads?page=1&pageSize=100'], ['owner', '/leads?search=client%2077&page=1&pageSize=100'], ['sales', '/leads?page=1&pageSize=100'], ['owner', '/leads/stage-counts'], ['owner', '/lead-activities?filter=OVERDUE&page=1&pageSize=50'],
+  ['owner', '/leads?page=1&pageSize=100'], ['owner', '/leads?search=client%2077&page=1&pageSize=100'], ['sales', '/leads?page=1&pageSize=100'], ['owner', '/leads?deal=closed&page=1&pageSize=100'], ['owner', '/leads/stage-counts'], ['owner', '/lead-activities?filter=OVERDUE&page=1&pageSize=50'],
   ['owner', '/documentation/cases?pageSize=50'], ['owner', '/documentation/cases?search=client%2077&pageSize=50'], ['owner', '/documentation/dashboard'], ['owner', '/cases/incoming'],
   ['docs', '/documentation/cases?pageSize=50'], ['docs', '/documentation/cases?search=client%2077&pageSize=50'], ['docs', '/documentation/dashboard'],
   ['owner', '/process/cases?pageSize=50'], ['owner', '/process/dashboard'], ['process', '/process/cases?pageSize=50'], ['process', '/process/dashboard'], ['process', '/process/components/mine', { kb: 500 }] /* all of one person's work: the page counts and searches it itself */,
@@ -96,6 +103,7 @@ const REPLIES: Array<[who: string, path: string, limits?: { ms?: number; questio
 describe('with 10,000 clients', () => {
   it.each(REPLIES)('%s: %s', async (who, path, limits = {}) => { // the default matters: jest takes a third parameter without one for its "done"
     const ms: number[] = []; let asked = 0, kb = 0;
+    acrossFirms.clear();
     for (let i = 0; i < 5; i++) {
       questions = 0;
       const start = performance.now(), reply = await w.call('GET', path, { as: people[who] });
@@ -104,7 +112,22 @@ describe('with 10,000 clients', () => {
     }
     const reached = { ms: Math.round(Math.min(...ms)), questions: asked, kb: Math.round(kb) }, allowed = { ms: MS, questions: QUESTIONS, kb: KB, ...limits };
     allowed.ms *= SLACK;
+    expect([...acrossFirms]).toEqual([]);
     if (process.env.PRINT) console.log(`${who} ${path}: ${Object.values(reached).join(', ')}`);
     expect((['ms', 'questions', 'kb'] as const).filter((of) => reached[of] > allowed[of]).map((of) => `${of}: ${reached[of]}, allowed ${allowed[of]}`)).toEqual([]);
+  }, 60_000);
+
+  /** Every visit costs the server this much; a thousand clients at one moment cost it a thousand times. */
+  it('a client opens a file, and the open page asks again', async () => {
+    const file = await w.prisma.docCase.findFirstOrThrow({ where: { tenantId: people.owner.tenantId, status: 'ACTIVE' }, select: { id: true } });
+    const phone = '+919825022001', caseCode = newCaseCode(), caseNumber = writeCaseNumber('HPX', caseCode), at = (await w.call('GET', '/firm', { as: people.owner })).body.portalUrl.replace('/p/', '');
+    await w.prisma.docCase.update({ where: { id: file.id }, data: { caseCode, caseNumber, portalEnabledAt: new Date(), portalPhoneSnapshot: phone } });
+    const open = () => w.call('POST', '/portal/open', { body: { at, caseId: caseNumber, phone } });
+    expect((await open()).status).toBe(200);
+    questions = 0; const { body: { token } } = await open(); const opening = questions;
+    questions = 0; const again = await w.call('GET', '/portal/file', { as: { token } }); const asking = questions;
+    expect(again.status).toBe(200);
+    // Opening: file, phone, the try, the visit, and what the page shows (6). Asking again: the visit and what the page shows.
+    expect({ opening, asking }).toEqual({ opening: 10, asking: 7 });
   }, 60_000);
 });

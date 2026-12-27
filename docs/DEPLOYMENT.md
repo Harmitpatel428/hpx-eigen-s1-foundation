@@ -295,3 +295,16 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "Lead_company_idx" ON "Lead" USING GIN (
 
 The migration then finds them and does nothing. The check for an `INVALID` index above applies here too.
 Undo: `DROP INDEX CONCURRENTLY IF EXISTS` for the three names; the code works without them, only slower.
+
+### Activity indexes (migration `20261227000000_activity_indexes`)
+
+Same rule again. Overview, the overdue lists and the "lost" and "closed" client lists read the activities of every firm
+to find one firm's. `LeadActivity` is large and write-hot, so **pre-apply concurrently before `migrate deploy`**; each
+statement on its own, outside a transaction:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "LeadActivity_tenantId_type_createdAt_idx" ON "LeadActivity" ("tenantId", "type", "createdAt");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "LeadActivity_tenantId_scheduledAt_idx" ON "LeadActivity" ("tenantId", "scheduledAt");
+```
+
+Undo: drop the two indexes; nothing else depends on them.

@@ -10,11 +10,17 @@ import { caseCodeOf } from '../domain/caseNumber';
 import { addressOf, gate } from '../services/auth/gate';
 import { tries } from '../services/auth/RateLimitService';
 import { ResourceNotFoundError, TooManyTriesError } from '../types/exceptions';
+import { inTurn } from '../utils/in-turn';
 
 const HOUR = 3600;
 const HALF_HOUR = PORTAL_AUTH.LOCKOUT_MINUTES * 60;
 /** This many wrong tries on one file, from anywhere, and the next ones need a CAPTCHA. A stranger can cause that, but never lock the client out. */
 const SUSPICIOUS = 10;
+/**
+ * So many clients are served side by side, the others wait a moment. A thousand at once would otherwise take every
+ * database connection, and the firms' staff would wait behind them.
+ */
+export const PORTAL_AT_ONCE = 6;
 
 /**
  * PUBLIC router — no authMiddleware on the client-facing routes.
@@ -27,6 +33,10 @@ export function createPortalRouter(prisma: PrismaClient): Router {
   const router = Router();
   const portal = new PortalService(prisma);
   const firms = new FirmService(prisma);
+  const turn = inTurn(PORTAL_AT_ONCE);
+  /** Sends what `work` finds, when its turn comes. Whoever has left by then is not served any more; `left` clears up after them. */
+  const serve = (res: Response, work: () => Promise<unknown>, left?: () => Promise<unknown>) =>
+    turn(async () => { if (res.closed) await left?.(); else res.json(await work()); });
 
   /** Nothing here is kept by a browser or a proxy; the two answers for anyone, /firm and /logo, say otherwise themselves. */
   router.use((_req: Request, res: Response, next: NextFunction) => { res.setHeader('Cache-Control', 'no-store'); next(); });
@@ -83,18 +93,20 @@ export function createPortalRouter(prisma: PrismaClient): Router {
     });
     if (!code) throw new WrongDetailsError();
 
-    const page = at === undefined || at === null ? undefined : await firms.atAddress(at).catch((err) => {
-      if (err instanceof ResourceNotFoundError) return null;
-      throw err;
-    });
-    const found = await portal.identify(code, phone, page, ip);
-    await Promise.all([undo(), tries.undo(file), tries.clear(here)]);
-    res.json(await portal.open(found, ip, req.headers['user-agent']));
+    await serve(res, async () => {
+      const page = at === undefined || at === null ? undefined : await firms.atAddress(at).catch((err) => {
+        if (err instanceof ResourceNotFoundError) return null;
+        throw err;
+      });
+      const found = await portal.identify(code, phone, page, ip);
+      await Promise.all([undo(), tries.undo(file), tries.clear(here)]);
+      return portal.open(found, ip, req.headers['user-agent']);
+    }, () => Promise.all([undo(), tries.undo(file), tries.undo(here)])); // nobody looked at it either
   });
 
   /** GET /api/v1/portal/file — the open file as it is now. The page asks once a minute while someone looks at it. */
   router.get('/file', async (req: Request, res: Response) => {
-    res.json(await portal.read(bearer(req)));
+    await serve(res, () => portal.read(bearer(req)));
   });
 
   /** GET /api/v1/portal/file/V4UB-7K3M-92QD — the same for staff, without a client session. */

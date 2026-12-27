@@ -128,8 +128,8 @@ export async function clientJourneys(prisma: PrismaClient, user: AuthenticatedRe
   const wholeFirm = everyLead || (sees.Documentation && !docUser) || (sees.Process && !processUser);
   const [[, myDocs, myProcess], openIds, lostIds, overdue, leads, cases] = await Promise.all([
     visible,
-    sees.Sales ? leadsOf({ ...scope, AND: [dealWhere('open', now)] }) : [],
-    sees.Sales ? leadsOf({ ...scope, AND: [dealWhere('lost', now)] }) : [],
+    sees.Sales ? leadsOf({ ...scope, AND: [dealWhere(tenantId, 'open', now)] }) : [],
+    sees.Sales ? leadsOf({ ...scope, AND: [dealWhere(tenantId, 'lost', now)] }) : [],
     overdueClients(prisma, user),
     !sees.Sales ? [] : everyLead ? leadFacts(prisma, tenantId, null) : visible.then(([mine]) => leadFacts(prisma, tenantId, mine)),
     wholeFirm ? caseFacts(prisma, tenantId, null) : visible.then(([l, d, p]) => caseFacts(prisma, tenantId, { cases: [...d!, ...p], leads: l! })),

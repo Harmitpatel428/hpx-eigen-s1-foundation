@@ -107,7 +107,7 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
     if (!DEAL_FILTERS.includes(deal as DealFilter)) {
       throw new ValidationError(`deal must be one of: ${DEAL_FILTERS.join(', ')}`);
     }
-    return [dealWhere(deal as DealFilter)];
+    return [dealWhere((req as AuthenticatedRequest).user.tenantId, deal as DealFilter)];
   };
 
   // Shared filter parsing for GET / (list) and GET /export — single source of
@@ -182,10 +182,10 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
       textConditions.push({ phone: { contains: search, mode: 'insensitive' } });
       // M8/C4: Search matches contact phone/email (semi-join, no row duplication)
       textConditions.push({
-        contacts: { some: { phone: { contains: search, mode: 'insensitive' }, deletedAt: null } },
+        contacts: { some: { tenantId, phone: { contains: search, mode: 'insensitive' }, deletedAt: null } },
       });
       textConditions.push({
-        contacts: { some: { email: { contains: search, mode: 'insensitive' }, deletedAt: null } },
+        contacts: { some: { tenantId, email: { contains: search, mode: 'insensitive' }, deletedAt: null } },
       });
       // Through AND, never `whereClause.OR =`: the OWN scope is itself a top-level OR
       // (ownerId | managerId) and assigning OR here replaced it, so any search returned

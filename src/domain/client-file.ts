@@ -3,7 +3,7 @@
  *
  * Every date is one the CRM recorded. Names of staff, reasons and internal notes never enter here.
  */
-import { BUSINESS_TZ } from '../utils/follow-up.helper';
+import { businessDay } from '../utils/follow-up.helper';
 import { toClientDocStatus } from './portal';
 
 export interface Shows { showExpected: boolean; showDocuments: boolean; showUpdates: boolean }
@@ -42,7 +42,6 @@ const documentState = (status: string): DocState | null => {
 /** A paper to sign, asked for by email. */
 const PAPER: Record<string, DocState | undefined> = { PENDING_UPLOAD: 'SEND', EXPIRED: 'SEND', REJECTED: 'SEND_AGAIN', UPLOADED: 'RECEIVED', VERIFIED: 'ACCEPTED' };
 
-const dayInIndia = (date: Date) => date.toLocaleDateString('en-CA', { timeZone: BUSINESS_TZ });
 
 function historyOf(moves: { at: Date; to: string }[]) {
   const history: { at: string; step: Step }[] = [];
@@ -67,12 +66,12 @@ export function clientFile(c: FileRow, stands: string, moves: { at: Date; to: st
   const open = all.filter((doc) => doc.state.startsWith('SEND'));
   const asked = shows.showDocuments ? open.filter((doc) => doc.shown).length : 0;
   const due = shows.showExpected ? c.dueDate ?? c.timeline?.targetDate : null;
-  const expected = due ? dayInIndia(due) : null;
+  const expected = due ? businessDay(due) : null;
   return {
     caseNumber: c.caseNumber ?? '', state, done,
     /** null: something is open that the firm has not shown. "Nothing is needed from you" would be a lie. */
     needed: asked || (open.length ? null : 0),
-    late: !finished && expected !== null && expected < dayInIndia(now),
+    late: !finished && expected !== null && expected < businessDay(now),
     expected,
     history: historyOf(moves),
     documents: shows.showDocuments ? all.filter((doc) => doc.shown).map(({ name, state: is }) => ({ name, state: is })) : null,

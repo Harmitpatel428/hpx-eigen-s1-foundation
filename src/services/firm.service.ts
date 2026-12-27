@@ -68,6 +68,8 @@ export const publicFirm = (firm: Firm) => ({
 /** Read on every portal visit and every sign-in, so kept for a minute. Another server process sees a change within that minute. */
 const KEEP_MS = 60_000;
 const kept = new Map<string, { firm: Firm; until: number }>();
+/** Whose an address is. It never moves to another firm (moveTo below), so only a deleted firm makes this wrong, for a minute. */
+const owners = new Map<string, { tenantId: string; until: number }>();
 export const forgetFirm = (tenantId: string) => { kept.delete(tenantId); };
 
 const UNMISTAKABLE = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -118,7 +120,10 @@ export class FirmService {
   /** The firm behind a portal address ("v4ub", or "track.v4ub.com"). Unknown and held are the same "not found". */
   async atAddress(address: unknown): Promise<Firm> {
     const value = typeof address === 'string' && /^[a-z0-9.-]{1,253}$/i.test(address) ? address.toLowerCase() : null;
-    const found = value && await this.prisma.portalAddress.findUnique({ where: { value }, select: { tenantId: true } });
+    const known = value ? owners.get(value) : undefined;
+    const found = known && known.until > Date.now() ? known
+      : value && await this.prisma.portalAddress.findUnique({ where: { value }, select: { tenantId: true } });
+    if (value && found && found !== known) owners.set(value, { tenantId: found.tenantId, until: Date.now() + KEEP_MS });
     const firm = found ? await this.get(found.tenantId) : null;
     if (!firm || firm.held) throw new ResourceNotFoundError();
     return firm;
