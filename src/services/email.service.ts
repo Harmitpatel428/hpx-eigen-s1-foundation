@@ -10,7 +10,7 @@ const resend = new Resend(process.env.RESEND_API_KEY || 're_placeholder');
 // on a fresh checkout. Read at call time so config changes/tests don't require a restart.
 export const emailCanSend = () => (process.env.RESEND_API_KEY ?? '').startsWith('re_');
 
-const site = () => process.env.FRONTEND_URL || 'http://localhost:5173';
+export const site = () => process.env.FRONTEND_URL || 'http://localhost:5173';
 const WAIT_MS = 5000;
 
 /** One letter. Every field is plain text and gets escaped here, so nothing a person typed can become markup or a header. */
@@ -31,7 +31,7 @@ type Letter = {
   log: string;
 };
 
-const esc = (text: string) => text.replace(/[&<>"']/g, (sign) => `&#${sign.charCodeAt(0)};`);
+export const esc = (text: string) => text.replace(/[&<>"']/g, (sign) => `&#${sign.charCodeAt(0)};`);
 /** For a sender's name or a subject: one line, no quotes or brackets, no signs that turn text around. */
 const header = (text: string) => text.replace(/[\p{Cc}\p{Zl}\p{Zp}"\\<>\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu, ' ').replace(/ +/g, ' ').trim();
 const day = (date: Date) => new Intl.DateTimeFormat('en-GB', { timeZone: BUSINESS_TZ, dateStyle: 'short' }).format(date);

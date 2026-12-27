@@ -12,11 +12,11 @@ import crypto from 'crypto';
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
 import { emailService } from './email.service';
-import { assertNameApproved, Firm, FirmService } from './firm.service';
+import { assertNameApproved, Firm, FirmService, publicFirm } from './firm.service';
 import { storageService } from './storage.service';
 import { virusScanService } from './virus-scan.service';
 import { logger } from '../utils/logger';
-import { checkMandateUploadAttempts } from './auth/RateLimitService';
+import { checkMandateUploadAttempts, checkUploadPageVisits } from './auth/RateLimitService';
 import {
   ResourceNotFoundError,
   BusinessRuleViolationError,
@@ -171,6 +171,25 @@ export class MandateService {
     }
 
     return { mandateRequestId: result.request.id, uploadToken: rawToken, expiresAt, emailSent };
+  }
+
+  /** What the page behind an upload link shows. The link is the only proof, so nothing about the client or the file. Changes nothing. */
+  async uploadPage(tokenHash: string) {
+    await checkUploadPageVisits(tokenHash);
+    const request = await this.prisma.mandateRequest.findUnique({
+      where: { uploadTokenHash: tokenHash },
+      select: { tenantId: true, caseId: true, mandateType: true, status: true, tokenExpiresAt: true },
+    });
+    if (!request) throw new ResourceNotFoundError();
+    const [firm, closed] = await Promise.all([
+      this.firms.get(request.tenantId),
+      this.assertCaseAcceptsUploads(request.caseId, request.tenantId).then(() => false, (err) => { if (err instanceof CaseClosedError) return true; throw err; }),
+    ]);
+    const { status, tokenExpiresAt } = request;
+    const state = status === 'UPLOADED' || status === 'VERIFIED' ? 'RECEIVED'
+      : closed || status === 'REJECTED' || status === 'SUPERSEDED' ? 'OVER'
+      : status === 'EXPIRED' || isTokenExpired(tokenExpiresAt) ? 'EXPIRED' : 'OPEN';
+    return { firm: publicFirm(firm), document: request.mandateType, state, until: tokenExpiresAt };
   }
 
   // ─── 7b. generateUploadUrl ─────────────────────────────────────────────────

@@ -4,6 +4,7 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { PortalService, WrongDetailsError } from '../services/portal.service';
 import { requireFileInReach } from '../middleware/file-reach.middleware';
 import { FirmService, publicFirm } from '../services/firm.service';
+import { linkCard } from '../services/link-card';
 import { PORTAL_AUTH } from '../domain/portal';
 import { caseCodeOf } from '../domain/caseNumber';
 import { addressOf, gate } from '../services/auth/gate';
@@ -35,6 +36,13 @@ export function createPortalRouter(prisma: PrismaClient): Router {
     const firm = publicFirm(await firms.atAddress(req.query.at));
     res.setHeader('Cache-Control', 'public, max-age=60');
     res.json(firm);
+  });
+
+  /** GET /api/v1/portal/card?at=v4ub — the words and the picture a message app draws under a portal link. An unknown address names nobody. */
+  router.get('/card', async (req: Request, res: Response) => {
+    const firm = await firms.atAddress(req.query.at).catch((err) => { if (err instanceof ResourceNotFoundError) return null; throw err; });
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.type('html').send(linkCard(firm));
   });
 
   /** GET /api/v1/portal/logo/<sha256>. The name is the content, so it can be kept for ever. */

@@ -115,6 +115,9 @@ export async function checkMandateUploadAttempts(tokenHash: string): Promise<voi
   if (count > 5) throw new RateLimitExceededError();
 }
 
+/** Opening the upload page. Counted apart from the five tries above, so that a look does not use one up. */
+export const checkUploadPageVisits = (tokenHash: string) => allow(`upload-page:${tokenHash}`, 60, 3600);
+
 // M3: per-user (userId scoped within tenant) cap on the two firm presign endpoints so an
 // authenticated firm user cannot request unbounded presigned PUT URLs. Generous default,
 // env-overridable (FIRM_UPLOAD_URL_CAP_PER_HOUR). fail-OPEN: this is an availability guard,

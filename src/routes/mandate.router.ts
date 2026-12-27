@@ -240,6 +240,15 @@ export function createMandateRouter(prisma: PrismaClient): Router {
 
   // ─── Public routes (token-based auth) ───────────────────────────────────
 
+  /** POST /mandate/upload-page — whose page the link opens and what it asks for. In the body, because the token is a secret and addresses are logged. */
+  router.post('/mandate/upload-page', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { token } = req.body as { token?: unknown };
+      if (typeof token !== 'string' || !isUuid(token)) throw new ResourceNotFoundError();
+      res.json({ success: true, data: await svc.uploadPage(hashUploadToken(token)) });
+    } catch (err) { mapError(err, res, next); }
+  });
+
   /** POST /mandate/upload-url — client requests a presigned upload URL */
   router.post('/mandate/upload-url',
     async (req: Request, res: Response, next: NextFunction) => {
