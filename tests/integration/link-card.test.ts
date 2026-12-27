@@ -43,10 +43,8 @@ it('uses a firm’s own web address when it has one', async () => {
   expect(read((await card('?at=portal.own-address.test')).text)).toMatchObject({ title: 'Own Address Tax', url: 'https://portal.own-address.test/' });
 });
 
-it('never guesses a firm: no address, an unknown one, and a name that waits for its review look alike', async () => {
-  const held = await w.firm('Reserve Bank Portal', { nameHeldAt: new Date() });
-  await w.prisma.portalAddress.create({ data: { value: 'held-card', tenantId: held.id } });
-  for (const query of ['', '?at=', '?at=nobody-here', '?at=held-card', '?at=a&at=b', '?at[x]=1', '?at=%3Cscript%3E', `?at=${'a'.repeat(5000)}`, '?at=%00']) {
+it('never guesses a firm: no address, and an unknown one look alike', async () => {
+  for (const query of ['', '?at=', '?at=nobody-here', '?at=a&at=b', '?at[x]=1', '?at=%3Cscript%3E', `?at=${'a'.repeat(5000)}`, '?at=%00']) {
     const { status, text } = await card(query);
     expect([query, status, read(text)]).toEqual([query, 200, NOBODY]);
   }

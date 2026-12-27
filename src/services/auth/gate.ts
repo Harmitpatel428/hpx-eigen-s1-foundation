@@ -56,7 +56,7 @@ export async function gate(req: Request, limits: Limit[], { askFirst = false } =
 }
 
 /** For letters: over the limit nothing helps but time, or the form could be used to flood someone's inbox. */
-export async function mayWriteTo(email: string, letter: 'signup' | 'reset' | 'confirm' | 'name'): Promise<{ allowed: boolean; until: Date }> {
+export async function mayWriteTo(email: string, letter: 'signup' | 'reset' | 'confirm'): Promise<{ allowed: boolean; until: Date }> {
   const { count, until } = await tries.add(`letter:${letter}:${email}`, 3600);
   return { allowed: count <= 3, until };
 }

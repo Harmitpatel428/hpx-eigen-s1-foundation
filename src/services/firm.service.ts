@@ -4,11 +4,8 @@
  */
 import * as crypto from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
-import { logger } from '../utils/logger';
 import { AuditService } from './audit.service';
-import { mayWriteTo } from './auth/gate';
-import { emailService } from './email.service';
-import { isHeldName, parse, plainLine, SAY, slugsFrom } from '../domain/identity';
+import { parse, plainLine, SAY, slugsFrom } from '../domain/identity';
 import { readImage } from '../domain/image';
 import { BusinessRuleViolationError, DuplicateResourceError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 
@@ -17,7 +14,7 @@ export type Actor = { tenantId: string; userId: string; ip?: string; userAgent?:
 
 const SELECT = {
   id: true, name: true, status: true, isActive: true, deletedAt: true, casePrefix: true, brandColor: true,
-  contactEmail: true, contactPhone: true, contactAddress: true, nameHeldAt: true, pendingName: true,
+  contactEmail: true, contactPhone: true, contactAddress: true,
   logo: { select: { sha256: true } },
   portalAddresses: { where: { isCurrent: true }, select: { value: true } },
   settings: { select: { portalOpen: true, portalShowExpected: true, portalShowDocuments: true, portalShowUpdates: true, portalWelcome: true, portalLanguage: true } },
@@ -33,9 +30,6 @@ const describeFirm = (row: Row) => {
     logoUrl: row.logo ? `/api/v1/portal/logo/${row.logo.sha256}` : null,
     casePrefix: row.casePrefix ?? 'HPX',
     portalUrl: !address ? null : address.includes('.') ? `https://${address}/` : `/p/${address}`,
-    /** The name waits for a review: no portal, no invites, no mail to clients. */
-    held: row.nameHeldAt !== null,
-    pendingName: row.pendingName,
     /** Closed by HPX Eigen. PROVISIONING is not closed: such firms are in daily use. */
     closed: !row.isActive || row.deletedAt !== null || row.status === 'SUSPENDED' || row.status === 'ARCHIVED',
     contact: { email: row.contactEmail, phone: row.contactPhone, address: row.contactAddress },
@@ -50,20 +44,6 @@ const describeFirm = (row: Row) => {
   };
 };
 export type Firm = ReturnType<typeof describeFirm>;
-
-/** Tells HPX Eigen after the save, at most three times an hour for each firm. A letter that fails costs the firm nothing: the name stays on the list. */
-export async function announceWaitingName(firmId: string, asked: string, now: string | null): Promise<void> {
-  try {
-    if ((await mayWriteTo(firmId, 'name')).allowed) await emailService.sendNameWaitsEmail({ firmId, asked, now });
-  } catch (err) {
-    logger.error({ err }, 'The letter about a waiting name was not delivered');
-  }
-}
-
-/** A firm whose name waits for a review can use the CRM, but nobody outside it hears from it yet. */
-export function assertNameApproved(firm: Firm): void {
-  if (firm.held) throw new BusinessRuleViolationError('Your firm’s name is being reviewed. You can write to clients and invite people once it is approved.');
-}
 
 /** All that a stranger on the portal page may know. No IDs, no counts. */
 export const publicFirm = (firm: Firm) => ({
@@ -120,7 +100,7 @@ export class FirmService {
     const find = () => this.prisma.tenant.findUnique({ where: { id: tenantId }, select: SELECT });
     let row = await find();
     if (!row) throw new ResourceNotFoundError();
-    if (!row.portalAddresses.length && !row.nameHeldAt) { // a firm from before firms had an address
+    if (!row.portalAddresses.length) { // a firm from before firms had an address
       await claimAddress(this.prisma, row.id, row.name);
       row = (await find())!;
     }
@@ -129,7 +109,7 @@ export class FirmService {
     return firm;
   }
 
-  /** The firm behind a portal address ("v4ub", or "track.v4ub.com"). Unknown and held are the same "not found". */
+  /** The firm behind a portal address ("v4ub", or "track.v4ub.com"). An unknown one is a plain "not found". */
   async atAddress(address: unknown): Promise<Firm> {
     const value = typeof address === 'string' && /^[a-z0-9.-]{1,253}$/i.test(address) ? address.toLowerCase() : null;
     const known = value ? owners.get(value) : undefined;
@@ -137,7 +117,7 @@ export class FirmService {
       : value && await this.prisma.portalAddress.findUnique({ where: { value }, select: { tenantId: true } });
     if (value && found && found !== known) owners.set(value, { tenantId: found.tenantId, until: Date.now() + KEEP_MS });
     const firm = found ? await this.get(found.tenantId) : null;
-    if (!firm || firm.held) throw new ResourceNotFoundError();
+    if (!firm) throw new ResourceNotFoundError();
     return firm;
   }
 
@@ -173,66 +153,29 @@ export class FirmService {
     };
     if (Object.keys(wrong).length) throw new ValidationError('Please check the marked fields.', wrong);
 
-    const waits = await this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT 1 FROM "Tenant" WHERE "id" = ${who.tenantId}::uuid FOR UPDATE`;
       const before = await tx.tenant.findUniqueOrThrow({ where: { id: who.tenantId }, select: SELECT });
 
-      const rename: Prisma.TenantUpdateInput = {};
-      if (name !== undefined && name === before.name) rename.pendingName = null;
-      else if (name !== undefined && isHeldName(name) && !before.nameHeldAt) rename.pendingName = name;
-      else if (name !== undefined) Object.assign(rename, { name, pendingName: null, nameHeldAt: isHeldName(name) ? before.nameHeldAt : null });
-
       const was = { ...before, ...before.settings } as Record<string, unknown>;
       const changed = (next: object) => Object.fromEntries(Object.entries(next).filter(([key, value]) => value !== undefined && value !== (was[key] ?? null)));
-      const [newName, newFirm, newSettings] = [changed(rename), changed(firm), changed(settings)];
+      const [newName, newFirm, newSettings] = [changed({ name }), changed(firm), changed(settings)];
 
       if (Object.keys({ ...newName, ...newFirm }).length) await tx.tenant.update({ where: { id: who.tenantId }, data: { ...newName, ...newFirm } });
       if (Object.keys(newSettings).length) await tx.tenantSettings.upsert({ where: { tenantId: who.tenantId }, create: { tenantId: who.tenantId, ...newSettings }, update: newSettings });
       if (newName.name) {
         await this.takeSignature(tx, who.tenantId, before.name, name!);
-        if (before.nameHeldAt && !isHeldName(name!)) await claimAddress(tx, who.tenantId, name!);
       }
       const moved = address !== undefined && address !== before.portalAddresses[0]?.value;
       if (moved) await this.moveTo(tx, who.tenantId, address);
 
-      if (newName.name || newName.pendingName) {
-        await this.log(tx, who, newName.name ? 'FIRM_RENAMED' : 'FIRM_RENAME_HELD', { from: before.name, to: name! });
-      }
+      if (newName.name) await this.log(tx, who, 'FIRM_RENAMED', { from: before.name, to: name! });
       const rest = { ...newFirm, ...newSettings, ...(moved && { portalAddress: address }) };
       if (Object.keys(rest).length) {
         await this.log(tx, who, 'FIRM_UPDATED', rest, Object.fromEntries(Object.keys(rest).map((key) => [key, key === 'portalAddress' ? before.portalAddresses[0]?.value ?? null : was[key] ?? null])));
       }
-      return (newName.name || newName.pendingName) && isHeldName(name!) ? { asked: name!, now: newName.pendingName ? before.name : null } : null;
     }, { maxWait: 5000, timeout: 15_000 });
-    if (waits) void announceWaitingName(who.tenantId, waits.asked, waits.now);
     return this.read(who.tenantId);
-  }
-
-  /** Names that wait for HPX Eigen, across all firms: for scripts/review-firm-names.ts, never for a route. `now` is what clients see meanwhile, null for a closed portal. */
-  async waitingNames() {
-    const firms = await this.prisma.tenant.findMany({
-      where: { deletedAt: null, OR: [{ nameHeldAt: { not: null } }, { pendingName: { not: null } }] }, orderBy: { createdAt: 'asc' },
-      select: { id: true, name: true, nameHeldAt: true, pendingName: true, contactEmail: true, contactPhone: true },
-    });
-    return firms.map(({ name, nameHeldAt, pendingName, ...firm }) => ({ ...firm, asked: nameHeldAt ? name : pendingName!, now: nameHeldAt ? null : name }));
-  }
-
-  /** HPX Eigen's answer to a waiting name. It holds for exactly the name that was read, not for one typed meanwhile. */
-  async review(tenantId: string, asked: string, approve: boolean): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT 1 FROM "Tenant" WHERE "id" = ${tenantId}::uuid FOR UPDATE`;
-      const before = await tx.tenant.findFirst({ where: { id: tenantId, deletedAt: null }, select: SELECT });
-      if (!before || asked !== (before.nameHeldAt ? before.name : before.pendingName)) throw new BusinessRuleViolationError(`"${asked}" does not wait for a review at this firm. List the waiting names again.`);
-      if (!approve && before.nameHeldAt) throw new BusinessRuleViolationError('This firm stays closed to clients until its admin chooses another name. There is nothing to refuse.');
-
-      await tx.tenant.update({ where: { id: tenantId }, data: { pendingName: null, ...(approve && { name: asked, nameHeldAt: null }) } });
-      if (approve && before.nameHeldAt) await claimAddress(tx, tenantId, asked);
-      else if (approve) await this.takeSignature(tx, tenantId, before.name, asked);
-      // The activity log reads an event as a sentence: "The system approved the firm name".
-      const event = !approve ? 'REFUSED_THE_FIRM_NAME' : before.nameHeldAt ? 'APPROVED_THE_FIRM_NAME' : 'FIRM_RENAMED';
-      await this.log(tx, { tenantId }, event, { from: before.name, to: asked, reviewed: true });
-    }, { maxWait: 5000, timeout: 15_000 });
-    forgetFirm(tenantId);
   }
 
   /** Reminders to clients are signed with the firm's name, unless it typed something else. */

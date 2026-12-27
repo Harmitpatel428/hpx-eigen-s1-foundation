@@ -49,51 +49,14 @@ describe('a mandate', () => {
   });
 });
 
-describe('a firm whose name waits for a review', () => {
-  it('can neither write to clients nor invite people, and is told why', async () => {
-    const firm = await w.firm('State Bank of India', { nameHeldAt: new Date() });
+describe('a firm with a bank’s name', () => {
+  it('writes to clients and invites people like any other firm, even if it was held before', async () => {
+    const firm = await w.firm('State Bank of India', { ...contact, nameHeldAt: new Date() });
     const owner = await w.staff(firm, 'admin');
     const role = await w.prisma.role.create({ data: { tenantId: firm.id, name: 'Clerk' } });
-    for (const res of [await ask((await file(firm.id)).id, owner), await w.call('POST', '/users/invite', { as: owner, body: { email: 'ravi@v4ub.test', roleId: role.id } })]) {
-      expect(res.status).toBe(422);
-      expect(res.body.message).toMatch(/name is being reviewed/);
-    }
-    expect(box.sent).toEqual([]);
-    expect(await w.prisma.mandateRequest.count({ where: { tenantId: firm.id } })).toBe(0);
-    expect(await w.prisma.userInvitation.count({ where: { tenantId: firm.id } })).toBe(0);
-  });
-});
-
-describe('a name that waits for a review', () => {
-  const desk = 'desk@hpx.test', before = process.env.NAME_REVIEW_EMAIL;
-  beforeEach(() => { process.env.NAME_REVIEW_EMAIL = desk; });
-  afterAll(() => { if (before === undefined) delete process.env.NAME_REVIEW_EMAIL; else process.env.NAME_REVIEW_EMAIL = before; });
-  const rename = async (firm: { id: string }, name: string) => (await w.call('PATCH', '/firm', { as: await w.staff(firm, 'admin'), body: { name } })).body;
-
-  it('tells HPX Eigen, with everything needed to answer', async () => {
-    const firm = await w.firm('Honest Desk', contact);
-    await rename(firm, 'HPX Desk');
-    const [letter] = await box.arrived();
-    expect(letter).toMatchObject({ to: desk, from: '"HPX Eigen" <noreply@hpxeigen.com>', subject: 'A company name waits for your answer' });
-    for (const words of ['HPX Desk', 'Honest Desk', firm.id, 'review-firm-names']) expect(letter!.text).toContain(words);
-  });
-
-  it('writes nothing for an ordinary name, for other changes, or when no address is set', async () => {
-    const firm = await w.firm('Plain Desk');
-    await rename(firm, 'Plainer Desk');
-    delete process.env.NAME_REVIEW_EMAIL;
-    expect((await rename(firm, 'HPX Plain')).pendingName).toBe('HPX Plain');
-    await new Promise((r) => setTimeout(r, 200));
-    expect(box.sent).toEqual([]);
-  });
-
-  it('cannot flood the desk, and a refused letter does not stop the firm from saving', async () => {
-    const firm = await w.firm('Busy Desk');
-    for (const name of ['HPX One', 'HPX Two', 'HPX Three', 'HPX Four', 'HPX Five']) await rename(firm, name);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(box.sent).toHaveLength(3);
-    box.state = 'refuses';
-    expect((await rename(await w.firm('Down Desk'), 'HPX Down')).pendingName).toBe('HPX Down');
+    expect((await ask((await file(firm.id)).id, owner)).body.data.emailSent).toBe(true);
+    expect((await w.call('POST', '/users/invite', { as: owner, body: { email: 'ravi@v4ub.test', roleId: role.id } })).body.emailStatus).toBe('SENT');
+    expect(box.sent.map((m) => m.from)).toEqual(Array(2).fill('"State Bank of India" <noreply@hpxeigen.com>'));
   });
 });
 

@@ -1,6 +1,6 @@
 /** A firm's own identity: who may see it, who may change it, and what the public gets. Real app, real Postgres. */
 import { openWorld, World } from '../helpers/world';
-import { FirmService, forgetFirm } from '../../src/services/firm.service';
+import { forgetFirm } from '../../src/services/firm.service';
 
 jest.setTimeout(30_000);
 let w: World;
@@ -28,7 +28,7 @@ describe('a firm that existed before this release', () => {
     const clerk = await w.staff(v4ub, []);
     const replies = await Promise.all(Array.from({ length: 10 }, () => w.call('GET', '/firm', { as: clerk })));
     expect([...new Set(replies.map((r) => `${r.status} ${r.body.portalUrl}`))]).toEqual(['200 /p/vfourub']);
-    expect(replies[0].body).toMatchObject({ name: 'Vfourub Solutions', held: false });
+    expect(replies[0].body).toMatchObject({ name: 'Vfourub Solutions' });
     expect(await w.prisma.portalAddress.count({ where: { tenantId: v4ub.id } })).toBe(1);
   });
 
@@ -80,20 +80,23 @@ describe('a rename', () => {
     expect(log).toMatchObject({ actorUserId: owner.id, payload: { from: 'Oldname Partners', to: 'Newname Partners' } });
   });
 
-  it('to the name of a bank waits: the old name stays live, and typing the old name again cancels it', async () => {
+  it('takes any name at once, a bank’s or HPX Eigen’s too, and clients see it', async () => {
     const firm = await w.firm('Honest Finance');
     const owner = await w.staff(firm, 'admin');
-    const asked = (await w.call('PATCH', '/firm', { as: owner, body: { name: 'State Bank of India' } })).body;
-    expect(asked).toMatchObject({ name: 'Honest Finance', pendingName: 'State Bank of India', held: false });
-    expect((await at(slugOf(asked))).body).toMatchObject({ name: 'Honest Finance', open: true });
-    expect((await w.call('PATCH', '/firm', { as: owner, body: { name: 'Honest Finance' } })).body).toMatchObject({ name: 'Honest Finance', pendingName: null });
+    for (const name of ['State Bank of India', 'Government of Gujarat', 'HPX Eigen Technologies']) {
+      const saved = (await w.call('PATCH', '/firm', { as: owner, body: { name } })).body;
+      expect(saved.name).toBe(name);
+      expect(saved).not.toHaveProperty('pendingName');
+      expect((await at(slugOf(saved))).body).toMatchObject({ name, open: true });
+    }
   });
 
-  it('of a held firm to an honest name opens it', async () => {
-    const firm = await w.firm('HDFC Bank Helpdesk', { nameHeldAt: new Date() });
-    const owner = await w.staff(firm, 'admin');
-    expect((await w.call('GET', '/firm', { as: owner })).body).toMatchObject({ held: true, portalUrl: null });
-    expect((await w.call('PATCH', '/firm', { as: owner, body: { name: 'Helpdesk Advisory' } })).body).toMatchObject({ held: false, portalUrl: '/p/helpdesk-advisory' });
+  it('opens a firm that was held before, at an address from its name', async () => {
+    const firm = await w.firm('Punjab National Bank Loans', { nameHeldAt: new Date() });
+    const seen = (await w.call('GET', '/firm', { as: await w.staff(firm, 'admin') })).body;
+    expect(seen.portalUrl).toMatch(/^\/p\/punjab-national-bank-loans/);
+    expect(seen).not.toHaveProperty('held');
+    expect((await at(slugOf(seen))).body).toMatchObject({ name: 'Punjab National Bank Loans', open: true });
   });
 
   it('leaves invoices that were sent as they are, and a draft goes out under the new name', async () => {
@@ -228,13 +231,10 @@ describe('what the public gets', () => {
     expect((await at(slugOf({ portalUrl }))).body.casePrefix).toBe('V4UB');
   });
 
-  it('is a plain "not found" for unknown, malformed and held addresses alike', async () => {
-    const held = await w.firm('Punjab National Bank Loans', { nameHeldAt: new Date() });
-    await w.call('GET', '/firm', { as: await w.staff(held, []) });
+  it('is a plain "not found" for unknown and malformed addresses alike', async () => {
     const replies = await Promise.all(['nobody-here', "x' OR 1=1 --", '', '%00', 'A'.repeat(5000)].map(at));
     expect(new Set(replies.map((r) => `${r.status} ${r.body.code} ${r.body.message}`)).size).toBe(1);
     expect(replies[0].status).toBe(404);
-    expect(await w.prisma.portalAddress.count({ where: { tenantId: held.id } })).toBe(0);
   });
 
   it.each([['suspended', { status: 'SUSPENDED' }], ['archived', { status: 'ARCHIVED' }], ['switched off', { isActive: false }], ['closed by the firm', { settings: { create: { portalOpen: false } } }]])('says a %s firm is not open, without its contact details unless the firm itself closed it', async (why, data) => {
@@ -254,62 +254,3 @@ describe('what the public gets', () => {
   });
 });
 
-describe('a name that waits for a review', () => {
-  const service = () => new FirmService(w.prisma);
-  const waitsFor = async (id: string) => (await service().waitingNames()).find((firm) => firm.id === id);
-
-  it('is listed with whom to ask, and approving it renames the firm everywhere, like any rename', async () => {
-    const firm = await w.firm('Honest Lending', { contactPhone: '+919825044002', settings: { create: { pendingReminderOrgName: 'Honest Lending' } } });
-    const owner = await w.staff(firm, 'admin');
-    const before = (await w.call('PATCH', '/firm', { as: owner, body: { name: 'HPX Lending' } })).body;
-    expect(await waitsFor(firm.id)).toMatchObject({ asked: 'HPX Lending', now: 'Honest Lending', contactPhone: '+919825044002' });
-
-    await service().review(firm.id, 'HPX Lending', true);
-    expect((await w.call('GET', '/firm', { as: owner })).body).toMatchObject({ name: 'HPX Lending', pendingName: null, held: false, portalUrl: before.portalUrl });
-    expect((await at(slugOf(before))).body.name).toBe('HPX Lending');
-    expect((await w.prisma.tenantSettings.findUniqueOrThrow({ where: { tenantId: firm.id } })).pendingReminderOrgName).toBe('HPX Lending');
-    expect(await w.prisma.auditLog.findFirst({ where: { tenantId: firm.id, eventType: 'FIRM_RENAMED' } })).toMatchObject({ actorUserId: null, payload: { from: 'Honest Lending', to: 'HPX Lending' } });
-    expect(await waitsFor(firm.id)).toBeUndefined();
-    expect((await w.call('PATCH', '/firm', { as: owner, body: { name: 'HPX Lending', contactPhone: '+919825044003' } })).body).toMatchObject({ name: 'HPX Lending', pendingName: null });
-  });
-
-  it('from the sign-up opens the portal once it is approved', async () => {
-    const firm = await w.firm('Kotak Helpdesk', { nameHeldAt: new Date() });
-    const owner = await w.staff(firm, 'admin');
-    expect(await waitsFor(firm.id)).toMatchObject({ asked: 'Kotak Helpdesk', now: null });
-    await expect(service().review(firm.id, 'Kotak Helpdesk', false)).rejects.toThrow('stays closed');
-    await service().review(firm.id, 'Kotak Helpdesk', true);
-    const open = (await w.call('GET', '/firm', { as: owner })).body;
-    expect(open).toMatchObject({ name: 'Kotak Helpdesk', held: false, portalUrl: expect.stringMatching(/^\/p\//) });
-    expect((await at(slugOf(open))).body.name).toBe('Kotak Helpdesk');
-    expect(await w.prisma.auditLog.count({ where: { tenantId: firm.id, eventType: 'APPROVED_THE_FIRM_NAME' } })).toBe(1);
-  });
-
-  it('is dropped when it is refused, and the firm keeps its name', async () => {
-    const firm = await w.firm('Quiet Partners');
-    const owner = await w.staff(firm, 'admin');
-    await w.call('PATCH', '/firm', { as: owner, body: { name: 'Ministry of Loans' } });
-    await service().review(firm.id, 'Ministry of Loans', false);
-    expect((await w.call('GET', '/firm', { as: owner })).body).toMatchObject({ name: 'Quiet Partners', pendingName: null });
-    expect(await w.prisma.auditLog.findFirst({ where: { tenantId: firm.id, eventType: 'REFUSED_THE_FIRM_NAME' } })).toMatchObject({ payload: { from: 'Quiet Partners', to: 'Ministry of Loans' } });
-    expect((await w.call('GET', '/audit-logs?limit=5', { as: owner })).body.data).toContainEqual(expect.objectContaining({ eventType: 'REFUSED_THE_FIRM_NAME', who: null, about: 'Ministry of Loans' }));
-  });
-
-  it('is approved only as it was read: not another name typed meanwhile, not twice, not for another firm', async () => {
-    const [firm, other] = [await w.firm('Slow Partners'), await w.firm('Other Partners')];
-    const owner = await w.staff(firm, 'admin');
-    await w.call('PATCH', '/firm', { as: owner, body: { name: 'HPX Partners' } });
-    await w.call('PATCH', '/firm', { as: owner, body: { name: 'State Bank of India' } });
-    for (const [id, name] of [[firm.id, 'HPX Partners'], [firm.id, 'Slow Partners'], [other.id, 'State Bank of India'], [other.id, 'Other Partners']]) await expect(service().review(id!, name!, true)).rejects.toThrow('does not wait');
-    expect((await w.call('GET', '/firm', { as: owner })).body).toMatchObject({ name: 'Slow Partners', pendingName: 'State Bank of India' });
-    await service().review(firm.id, 'State Bank of India', true);
-    await expect(service().review(firm.id, 'State Bank of India', true)).rejects.toThrow('does not wait');
-  });
-
-  it('cannot be approved by the firm itself, whatever it sends', async () => {
-    const firm = await w.firm('Eager Partners');
-    const owner = await w.staff(firm, 'admin');
-    const sent = await w.call('PATCH', '/firm', { as: owner, body: { name: 'HPX Eager', pendingName: null, nameHeldAt: null, approve: true, held: false } });
-    expect(sent.body).toMatchObject({ name: 'Eager Partners', pendingName: 'HPX Eager' });
-  });
-});

@@ -83,7 +83,7 @@ const RESERVED = new Set(['about', 'account', 'admin', 'api', 'app', 'assets', '
 function slug(value: unknown): string | null {
   const text = typeof value === 'string' && value.length < 60 ? value.trim().toLowerCase() : '';
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(text) || text.length < 3 || text.length > 40) return null;
-  return RESERVED.has(text) || isHeldName(text) ? null : text;
+  return RESERVED.has(text) ? null : text;
 }
 
 /** One line that clients read, such as an address or a welcome. Any language and sign, but no tags and nothing invisible. */
@@ -123,36 +123,11 @@ export function check<K extends keyof Kept>(body: unknown, fields: readonly K[])
   return { values, errors };
 }
 
-// ─── Names that wait for a review ────────────────────────────────────────────
-
 /** Cyrillic and Greek letters that look like Latin ones. */
 const LOOKALIKE: Record<string, string> = {
   а: 'a', в: 'b', с: 'c', ԁ: 'd', е: 'e', һ: 'h', н: 'h', і: 'i', ј: 'j', к: 'k', м: 'm', о: 'o', р: 'p', ԛ: 'q', ѕ: 's', т: 't', у: 'y', ԝ: 'w', х: 'x',
   α: 'a', β: 'b', ε: 'e', η: 'h', ι: 'i', κ: 'k', μ: 'm', ν: 'n', ο: 'o', ρ: 'p', τ: 't', υ: 'y', χ: 'x', ı: 'i', ø: 'o', ł: 'l', đ: 'd',
 };
-const DIGIT: Record<string, string> = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', 8: 'b' };
-
-const HELD_WORDS = new Set(['bank', 'banks', 'sbi', 'rbi', 'pnb', 'hdfc', 'icici', 'idbi', 'hsbc', 'kotak', 'indusind', 'nabard', 'sidbi', 'government', 'govt', 'ministry', 'police', 'uidai', 'aadhaar', 'aadhar', 'epfo', 'gstn', 'sebi', 'irdai', 'embassy', 'consulate', 'hpx', 'सरकारी', 'बैंक', 'मंत्रालय', 'पुलिस', 'આરબીઆઈ', 'બેંક', 'મંત્રાલય']);
-const HELD_PHRASES = ['income tax department', 'income tax office', 'gst department', 'tax department', 'registrar of companies', 'high court', 'supreme court', 'district court', 'municipal corporation', 'nagar nigam', 'india post', 'indian railways', 'passport office', 'passport seva', 'election commission', 'life insurance corporation', 'eigen crm', 'भारत सरकार', 'भारतीय स्टेट', 'ભારત સરકાર'];
-/** Written without spaces. Only spellings no honest name contains: "riverbank" must pass. */
-const HELD_JOINED = /hpx|eigencrm|(?:hdfc|icici|sbi|state|reserve|axis|yes|kotak|union|canara|idbi|federal|punjabnational)bank|governmentof|incometaxdepartment/;
-
-/**
- * A bank, a government body or HPX Eigen, look-alike letters included. Such a firm can use the CRM,
- * but its portal, invites and client emails wait until someone at HPX Eigen has looked.
- */
-export function isHeldName(name: string): boolean {
-  const plain = [...name.normalize('NFKD').replace(/[\u0300-\u036f\u200b-\u200d\u2060\ufeff]/g, '').toLowerCase()].map((c) => LOOKALIKE[c] ?? c).join('');
-  const undigit = plain.replace(/[013-578]/g, (d) => DIGIT[d]);
-  return [plain, undigit, undigit.replace(/i/g, 'l')].some((text) => {
-    const words = text.split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
-    const spaced = words.join(' ').replace(/(?<=^| )(\S)(?: (?=\S(?: |$)))/gu, '$1'); // "s b i loans" → "sbi loans"
-    return spaced.split(' ').some((word) => HELD_WORDS.has(word))
-      || HELD_PHRASES.some((phrase) => ` ${spaced} `.includes(` ${phrase} `))
-      || HELD_JOINED.test(words.join(''));
-  });
-}
-
 // ─── What a name suggests ────────────────────────────────────────────────────
 
 /** Latin words of a name, accents removed: "O'Brien & Søn" → ["obrien", "son"]. */

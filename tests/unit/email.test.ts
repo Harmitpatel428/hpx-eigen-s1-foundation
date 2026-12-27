@@ -4,7 +4,7 @@ import type { Firm } from '../../src/services/firm.service';
 
 const V4UB: Firm = {
   id: '00000000-0000-4000-8000-000000000001', name: 'V4UB Solutions', color: '#1F4E5F', logoUrl: null, casePrefix: 'V4UB', portalUrl: '/p/v4ub',
-  held: false, pendingName: null, closed: false, contact: { email: 'office@v4ub.test', phone: '+919825010001', address: '12 MG Road, Pune' },
+  closed: false, contact: { email: 'office@v4ub.test', phone: '+919825010001', address: '12 MG Road, Pune' },
   portal: { open: true, showExpected: true, showDocuments: true, showUpdates: true, welcome: null, language: 'en' },
 };
 const expiresAt = new Date('2026-12-31T20:00:00Z'); // already 1 January in India
@@ -89,11 +89,6 @@ describe('letters to staff', () => {
     expect(sent[0].text).toContain('15 minutes');
   });
 
-  it('a firm whose name waits for a review never appears as a sender', async () => {
-    await mail.sendPasswordResetEmail('x@bank.test', 't0k', { ...V4UB, name: 'State Bank of India', held: true });
-    expect(JSON.stringify(sent[0])).not.toContain('State Bank');
-    expect(sent[0].from).toBe('"HPX Eigen" <noreply@hpxeigen.com>');
-  });
 });
 
 describe('sign-up', () => {

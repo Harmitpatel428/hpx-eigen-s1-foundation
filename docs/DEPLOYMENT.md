@@ -170,18 +170,6 @@ Without step 1 nobody can sign in between the two deploys: the old website shows
   password" sends one letter for each firm.
 - **Undo.** `SIGN_IN_CODES=off` is enough. Nothing is stored in the database.
 
-## Company names that wait for a review
-
-A new or changed company name that reads like a bank, a public office or HPX Eigen waits: the firm keeps its old name, or
-a new firm's client portal stays closed. With `NAME_REVIEW_EMAIL` set to an address of HPX Eigen, a letter goes there
-for each such name (at most three an hour for one firm). Without it, look now and then. In Render's Shell:
-
-    npx tsx scripts/review-firm-names.ts                             # lists them, changes nothing
-    npx tsx scripts/review-firm-names.ts approve <firm id> "<name>"
-    npx tsx scripts/review-firm-names.ts refuse <firm id> "<name>"
-
-An answer changes that one firm's record and its activity log, nothing else.
-
 ## RESOLVED — production deploy path now runs the seed automatically
 
 `render-deploy.sh`, `render.yaml` (`startCommand`), `Dockerfile` (`CMD`) and `deploy/supervisord.conf`

@@ -170,8 +170,7 @@ model Tenant {
   contactEmail       String?
   contactPhone       String?
   contactAddress     String?
-  // Set when the name is that of a bank, a public body or HPX Eigen: portal, invites and client
-  // mail wait for scripts/review-firm-names.ts. A held rename waits in pendingName instead.
+  // Not read any more: every name is accepted as typed (owner, 2026-12-27). Kept so that no migration is needed.
   nameHeldAt         DateTime?
   pendingName        String?
 

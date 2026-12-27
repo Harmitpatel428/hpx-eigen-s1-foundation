@@ -1,6 +1,6 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import { hashPassword } from './auth/passwords';
-import { check, isHeldName, prefixFrom, splitName } from '../domain/identity';
+import { check, prefixFrom, splitName } from '../domain/identity';
 import { validatePasswordStrength } from '../domain/password-policy';
 import { AppException, RetryTag, TooManyTriesError, ValidationError } from '../types/exceptions';
 import { logger } from '../utils/logger';
@@ -8,7 +8,7 @@ import { AuditService } from './audit.service';
 import { mayWriteTo } from './auth/gate';
 import { TokenService } from './auth/TokenService';
 import { emailService } from './email.service';
-import { announceWaitingName, claimAddress } from './firm.service';
+import { claimAddress } from './firm.service';
 import OrgInitService from './OrgInitService';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -77,7 +77,6 @@ export class SignupService {
     if (weak) throw new ValidationError(weak, { password: weak });
     const passwordHash = await hashPassword(password as string);
 
-    const held = isHeldName(companyName);
     const opened = await this.prisma.$transaction(async (tx) => {
       // One address cannot open two firms at the same moment. The function returns nothing, which only $executeRaw can read.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${email}))`;
@@ -87,20 +86,19 @@ export class SignupService {
 
       const { id: tenantId } = await tx.tenant.create({
         data: {
-          name: companyName, status: 'ACTIVE', brandColor: color, casePrefix: prefixFrom(companyName), nameHeldAt: held ? now : null,
+          name: companyName, status: 'ACTIVE', brandColor: color, casePrefix: prefixFrom(companyName),
           contactEmail: email, contactPhone: phone, settings: { create: { portalShowExpected: true } },
         },
       });
       const { id: userId } = await tx.user.create({ data: { tenantId, email, password: passwordHash, ...who, phone, age, status: 'ACTIVE', emailVerified: now, verifiedAt: now } });
       const entry = await this.audit.appendInTx(tx, {
-        tenantId, eventType: 'FIRM_OPENED', entityType: 'Tenant', entityId: tenantId, actorUserId: userId, operation: 'CREATE', payload: { name: companyName, held },
+        tenantId, eventType: 'FIRM_OPENED', entityType: 'Tenant', entityId: tenantId, actorUserId: userId, operation: 'CREATE', payload: { name: companyName },
       });
       await this.orgInit.initializeOrgRBACWithinTx(tx, tenantId, userId, { previousAuditHash: entry.currentHash });
-      if (!held) await claimAddress(tx, tenantId, companyName);
+      await claimAddress(tx, tenantId, companyName);
       await tx.signupRequest.deleteMany({ where: { email, usedAt: null } });
       return { userId, tenantId };
     }, { maxWait: 5000, timeout: 20_000 });
-    if (held) void announceWaitingName(opened.tenantId, companyName, null);
     return opened;
   }
 }

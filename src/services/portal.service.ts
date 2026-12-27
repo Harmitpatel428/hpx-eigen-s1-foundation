@@ -48,7 +48,7 @@ const NOBODY = '00000000-0000-0000-0000-000000000000';
 const VISIT_NOTED_EVERY_MS = 5 * 60_000;
 
 const describe = (c: FileRow, firm: Firm) => clientFile(c, standing(c), caseMoves(c, c.events), firm.portal, new Date());
-const isOpen = (firm: Firm) => firm.portal.open && !firm.closed && !firm.held;
+const isOpen = (firm: Firm) => firm.portal.open && !firm.closed;
 
 /** One refusal for everything a stranger can try: unknown ID, wrong number, another firm's file, a file its client cannot see. */
 export class WrongDetailsError extends AppException {

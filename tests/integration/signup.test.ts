@@ -130,7 +130,7 @@ describe('choosing a password', () => {
     expect(reply.status).toBe(201);
     const { data } = reply.body;
     expect(data.organization.name).toBe('Vfourub Solutions');
-    expect(data.firm).toMatchObject({ name: 'Vfourub Solutions', color: '#7A1F3D', casePrefix: 'VS', held: false, contact: { email: body.email, phone: '+919825022001' }, portal: { open: true, showExpected: true } });
+    expect(data.firm).toMatchObject({ name: 'Vfourub Solutions', color: '#7A1F3D', casePrefix: 'VS', contact: { email: body.email, phone: '+919825022001' }, portal: { open: true, showExpected: true } });
     expect(data.firm.portalUrl).toMatch(/^\/p\/vfourub-solutions/);
 
     const owner = await w.prisma.user.findFirstOrThrow({ where: { email: body.email }, include: { userRoles: { include: { role: true } } } });
@@ -170,14 +170,10 @@ describe('choosing a password', () => {
     expect(one).not.toBe(two);
   });
 
-  it('lets a firm with a bank’s name in, but without a portal until someone has looked, and tells HPX Eigen', async () => {
-    process.env.NAME_REVIEW_EMAIL = 'desk@hpx.test';
-    const reply = await finish((await ask({ companyName: 'State Bаnk of India' })).token); // the second "a" is Cyrillic
+  it('opens the portal at once for a firm with a bank’s name', async () => {
+    const reply = await finish((await ask({ companyName: 'State Bank of India' })).token);
     expect(reply.status).toBe(201);
-    expect(reply.body.data.firm).toMatchObject({ held: true, portalUrl: null });
-    expect(await w.prisma.portalAddress.count({ where: { tenantId: reply.body.data.organization.id } })).toBe(0);
-    await box.arrived(2);
-    expect(box.sent.at(-1)).toMatchObject({ to: 'desk@hpx.test', text: expect.stringContaining('This firm is new') });
-    delete process.env.NAME_REVIEW_EMAIL;
+    expect(reply.body.data.firm).toMatchObject({ name: 'State Bank of India', portalUrl: expect.stringMatching(/^\/p\/state-bank-of-india/) });
+    expect(await w.prisma.tenant.findUniqueOrThrow({ where: { id: reply.body.data.organization.id } })).toMatchObject({ nameHeldAt: null });
   });
 });

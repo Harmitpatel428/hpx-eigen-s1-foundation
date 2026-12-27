@@ -12,7 +12,7 @@ import crypto from 'crypto';
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
 import { emailService } from './email.service';
-import { assertNameApproved, Firm, FirmService, publicFirm } from './firm.service';
+import { Firm, FirmService, publicFirm } from './firm.service';
 import { storageService } from './storage.service';
 import { virusScanService } from './virus-scan.service';
 import { logger } from '../utils/logger';
@@ -86,7 +86,6 @@ export class MandateService {
     input: { mandateType: string; description?: string; sendEmail?: boolean },
   ) {
     const firm = await this.firms.get(ctx.tenantId);
-    assertNameApproved(firm);
     const rawToken = generateUploadToken();
     const uploadTokenHash = hashUploadToken(rawToken);
     const expiresAt = tokenExpiry();
@@ -754,7 +753,6 @@ export class MandateService {
 
   async regenerateLink(ctx: TenantContext, mandateRequestId: string) {
     const firm = await this.firms.get(ctx.tenantId);
-    assertNameApproved(firm);
     const rawToken = generateUploadToken();
     const uploadTokenHash = hashUploadToken(rawToken);
     const expiresAt = tokenExpiry();

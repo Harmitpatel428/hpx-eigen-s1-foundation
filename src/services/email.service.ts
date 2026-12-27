@@ -84,10 +84,10 @@ function sendingIsOff(devLog: string): boolean {
 
 /** Rejects when the letter did not go out. The library itself never throws: it hands back the error. */
 async function deliver(letter: Letter): Promise<void> {
-  if (letter.forClient && (!letter.firm || letter.firm.held)) throw new Error('A firm can write to its clients once its name is approved.');
+  if (letter.forClient && !letter.firm) throw new Error('A letter to a client needs the firm it comes from.');
   if (sendingIsOff(`[DEV MODE] ${letter.log}: ${letter.code ?? letter.button?.url}`)) return;
 
-  const look = letter.firm?.held ? undefined : letter.firm;
+  const look = letter.firm;
   const name = look?.name ?? 'HPX Eigen';
   const foot = letter.forClient ? contactLines(look!) : [look ? `${name} uses HPX Eigen.` : 'HPX Eigen'];
   let timer: NodeJS.Timeout | undefined;
@@ -129,17 +129,6 @@ export class EmailService {
       lines: ['Someone, probably you, used this address to sign up. It already has an account, so nothing was changed.'],
       button: { label: 'Sign in', url: `${site()}/login` },
       small: ['Forgot the password? Choose “Forgot password?” on that page.', 'If this was not you, ignore this email.'],
-    });
-  }
-
-  /** To HPX Eigen, whose address is a setting. Without it nothing is sent, and the list in scripts/review-firm-names.ts still holds the name. */
-  async sendNameWaitsEmail({ firmId, asked, now }: { firmId: string; asked: string; now: string | null }): Promise<void> {
-    const to = process.env.NAME_REVIEW_EMAIL;
-    if (!to) return;
-    await deliver({
-      to, subject: 'A company name waits for your answer', title: 'A company name waits for your answer', log: `Waiting name of ${firmId}`,
-      lines: [`Asked for: ${asked}`, now ? `The firm is called ${now} until you answer.` : 'This firm is new. Its client portal stays closed until you answer.', `Firm id: ${firmId}`],
-      small: ['In the server’s Shell on Render, this lists all waiting names and shows how to approve or refuse one: npx tsx scripts/review-firm-names.ts'],
     });
   }
 

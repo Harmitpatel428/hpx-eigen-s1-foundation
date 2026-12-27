@@ -1,4 +1,4 @@
-import { check, isHeldName, parse, prefixFrom, slugsFrom, splitName } from '../../src/domain/identity';
+import { check, parse, prefixFrom, slugsFrom, splitName } from '../../src/domain/identity';
 import cases from './identity.cases.json';
 
 type Field = keyof typeof parse;
@@ -38,19 +38,15 @@ describe('check', () => {
   });
 });
 
-describe('names that wait for a review', () => {
-  it.each([
-    'State Bank of India', 'STATE  BANK of india', 'S.B.I. Loans', 'S B I', 'SBI Services', 'HDFCBank Support', 'H D F C Loans',
-    'Ѕtаtе Ваnk оf Іndіа', // Cyrillic letters that look Latin
-    'Śtáte Bánk', '5tate B4nk', 'Reserve Bank', 'Government of Gujarat', 'Govt. Subsidy Cell', 'Ministry of MSME',
-    'Income Tax Department', 'Delhi Police', 'HPX Eigen', 'hpx support', 'H.P.X.', 'HPXEIGEN CRM', 'НРХ Eigen', 'Eigen CRM',
-    'भारत सरकार', 'भारतीय स्टेट बैंक',
-  ])('%s is held', (name) => expect(isHeldName(name)).toBe(true));
+describe('a firm may take any name', () => {
+  it.each(['State Bank of India', 'Government of Gujarat', 'HPX Eigen Technologies', 'HDFC Bank Helpdesk', 'भारत सरकार'])('%s is taken as typed', (name) => {
+    expect(parse.companyName(name)).toBe(name);
+  });
 
-  it.each([
-    'V4UB Solutions', 'Saral Filings', 'Sharma Income Tax Consultants', 'GST Suvidha Associates', 'Sarkar & Co', 'Bankura Textiles',
-    'Riverbank Advisory', 'Burbank & Co', 'Axis Engineering', 'Union Filing Services', 'Eigenvalue Analytics', 'श्री गणेश एंटरप्राइजेज', 'बाकी सेवा',
-  ])('%s is not', (name) => expect(isHeldName(name)).toBe(false));
+  it('gets a portal address made from that name', () => {
+    expect(slugsFrom('HPX Eigen Technologies')[0]).toBe('hpx-eigen-technologies');
+    expect(parse.slug('state-bank-of-india')).toBe('state-bank-of-india');
+  });
 });
 
 describe('what a name suggests', () => {
@@ -77,7 +73,7 @@ describe('what a name suggests', () => {
 });
 
 describe('a portal address', () => {
-  it.each([['V4UB', 'v4ub'], ['v4ub-solutions', 'v4ub-solutions'], ['ab', null], ['-ab', null], ['a--b', null], ['login', null], ['state-bank', null], ['hpx-eigen', null], ['v4ub/../admin', null], ['v4ub.com', null]])('%s becomes %s', (typed, kept) => {
+  it.each([['V4UB', 'v4ub'], ['v4ub-solutions', 'v4ub-solutions'], ['ab', null], ['-ab', null], ['a--b', null], ['login', null], ['state-bank', 'state-bank'], ['hpx-eigen', 'hpx-eigen'], ['v4ub/../admin', null], ['v4ub.com', null]])('%s becomes %s', (typed, kept) => {
     expect(parse.slug(typed)).toBe(kept);
   });
 });

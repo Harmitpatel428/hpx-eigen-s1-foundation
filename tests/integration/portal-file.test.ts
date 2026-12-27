@@ -279,7 +279,6 @@ describe('an opened file', () => {
   it.each<[string, Prisma.TenantUpdateInput, Prisma.TenantUpdateInput]>([
     ['suspended by HPX Eigen', { status: 'SUSPENDED' }, { status: 'ACTIVE' }],
     ['with its portal switched off', { settings: { upsert: { create: { portalOpen: false }, update: { portalOpen: false } } } }, { settings: { update: { portalOpen: true } } }],
-    ['whose name waits for a review', { nameHeldAt: new Date() }, { nameHeldAt: null }],
   ])('is not readable at a firm %s, on any page', async (_, close, reopen) => {
     const f = await file(saral);
     const { token } = (await open(f.caseNumber, PHONE, { at: page.saral })).body;
