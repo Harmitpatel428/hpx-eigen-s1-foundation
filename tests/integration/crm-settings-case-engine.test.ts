@@ -275,3 +275,12 @@ describe('Tenant isolation', () => {
     expect(rowB?.caseOperationsEngineEnabled ?? false).toBe(false);
   });
 });
+
+describe('component deadlines', () => {
+  it('says whether this firm has them switched on; nothing here can switch them', async () => {
+    const on = async (admin: { token: string }) => (await req('GET', '/api/v1/settings/crm', { token: admin.token })).body.deadlinesOn;
+    expect([await on(adminC), await on(adminB)]).toEqual([false, false]);
+    await prisma.tenantSettings.update({ where: { tenantId: tenantC }, data: { deadlinesSince: new Date('2027-01-04T00:00:00Z') } });
+    expect([await on(adminC), await on(adminB)]).toEqual([true, false]);
+  });
+});

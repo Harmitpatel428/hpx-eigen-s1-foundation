@@ -141,6 +141,25 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
+  /** PATCH /api/v1/process/components/:selectionId/deadline — move the Proposed Date, or both dates, with a reason. */
+  router.patch('/components/:selectionId/deadline', authMiddleware, permissionMiddleware('process:assign'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        const selectionId = uuid(req.params.selectionId, 'Invalid component id.');
+        res.json({ success: true, data: await components.changeDates({ tenantId, userId }, selectionId, req.body ?? {}) });
+      } catch (err) { next(err); }
+    });
+
+  /** GET /api/v1/process/components/:selectionId/history — managers only, also for a person's own component. */
+  router.get('/components/:selectionId/history', authMiddleware, permissionMiddleware('process:view'), permissionMiddleware('process:case:view-all'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await components.history({ tenantId, userId }, uuid(req.params.selectionId, 'Invalid component id.')) });
+      } catch (err) { next(err); }
+    });
+
   /** POST /api/v1/process/cases/:caseId/components/bulk-assign — many components of one case, one user, all or nothing. */
   router.post('/cases/:caseId/components/bulk-assign', authMiddleware, permissionMiddleware('process:assign'),
     async (req: Request, res: Response, next: NextFunction) => {

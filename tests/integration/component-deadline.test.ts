@@ -3,6 +3,7 @@ import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
 import { suggestProposed } from '../../src/domain/deadline';
 import { today as indiaToday } from '../../src/domain/billing';
 import { addCalendarDays, toKey } from '../../src/services/case-planning.dates';
+import { DocumentationService } from '../../src/services/documentation.service';
 import { assignUrl, EXEC_PERMS, get, mkUser, patch, post, prisma, sel, seedWorld, startServer, stopServer } from '../helpers/process-world';
 
 beforeAll(startServer, 30_000);
@@ -216,5 +217,194 @@ describe('assign several, firm switched on', () => {
     expect([r.status, r.body.details]).toEqual([422, { items: [{ selectionId: other.selA, reason: 'NOT_ON_CASE' }] }]);
     expect(await rows(w)).toEqual([]);
     expect(await rows(other)).toEqual([]);
+  });
+});
+
+describe('change a date', () => {
+  const change = (w: W, body: object, token = w.manager.token, id = w.selA) => patch(`/components/${id}/deadline`, token, body);
+  const given = async () => { const w = await on(); expect((await give(w)).status).toBe(200); return w; };
+
+  it('moves the Proposed Date with a reason and keeps the old one in the history', async () => {
+    const w = await given();
+    const [was, next] = [dates().proposedDate, dates(59).proposedDate];
+    const to = was === next ? dates(56).proposedDate : next;
+    const r = await change(w, { version: 1, reason: ' One paper is late ', proposedDate: to });
+    expect([r.status, r.body.data]).toEqual([200, { actualDate: inDays(60), proposedDate: to, noRoomReason: null, source: 'Letter EC/104, page 2', version: 2 }]);
+    expect((await lines(w))[1]).toMatchObject({
+      kind: 'PROPOSED_CHANGED', actorUserId: w.manager.user.id,
+      payload: { actualDate: inDays(60), proposedDate: to, before: { actualDate: inDays(60), proposedDate: was }, reason: 'One paper is late' },
+    });
+    expect(await audits(w, 'COMPONENT_DEADLINE_CHANGED')).toHaveLength(1);
+  });
+
+  it('a new Actual Date is saved with our date in one go, and the reason becomes its source', async () => {
+    const w = await given();
+    const d = dates(90);
+    const r = await change(w, { version: 1, reason: 'Letter EC/120', actualDate: d.actualDate, proposedDate: d.proposedDate });
+    expect([r.status, r.body.data]).toEqual([200, { actualDate: d.actualDate, proposedDate: d.proposedDate, noRoomReason: null, source: 'Letter EC/120', version: 2 }]);
+    expect((await lines(w))[1].kind).toBe('ACTUAL_CHANGED');
+    expect(await rows(w)).toHaveLength(1);
+  });
+
+  it('a nearer Actual Date needs a Proposed Date that still fits', async () => {
+    const w = await given();
+    const r = await change(w, { version: 1, reason: 'x', actualDate: dates().proposedDate, proposedDate: dates().proposedDate });
+    expect([r.status, Object.keys(r.body.details.fields)]).toEqual([400, ['proposedDate']]);
+    expect((await rows(w))[0].version).toBe(1);
+  });
+
+  it('an Actual Date without room, or one that has passed, is saved without a Proposed Date', async () => {
+    const w = await given();
+    const near = await change(w, { version: 1, reason: 'Moved to tomorrow', actualDate: inDays(1), proposedDate: null });
+    expect([near.status, near.body.data.proposedDate, near.body.data.noRoomReason]).toEqual([200, null, 'Moved to tomorrow']);
+    const passed = await change(w, { version: 2, reason: 'It was last week', actualDate: inDays(-7), proposedDate: null });
+    expect([passed.status, passed.body.data.actualDate, passed.body.data.noRoomReason]).toEqual([200, inDays(-7), null]);
+  });
+
+  it.each([
+    ['no reason', { reason: ' ' }, 400], ['the same Proposed Date', { proposedDate: dates().proposedDate }, 400],
+    ['the same Actual Date', { actualDate: inDays(60) }, 400], ['no Proposed Date', { proposedDate: null }, 400],
+    ['an old version', { version: 0 }, 409], ['a version in words', { version: '1' }, 400], ['the year 9999', { actualDate: '9999-01-01' }, 400],
+  ])('refuses %s and changes nothing', async (_what, over, status) => {
+    const w = await given();
+    expect((await change(w, { version: 1, reason: 'x', proposedDate: dates(50).proposedDate, ...over })).status).toBe(status);
+    expect((await rows(w))[0]).toMatchObject({ version: 1 });
+    expect(await lines(w)).toHaveLength(1);
+  });
+
+  it('two managers change it at once: one is saved, the other is told to refresh', async () => {
+    const w = await given();
+    const both = await Promise.all([50, 40].map(n => change(w, { version: 1, reason: 'x', proposedDate: dates(n).proposedDate })));
+    expect(both.map(r => r.status).sort()).toEqual([200, 409]);
+    expect(await lines(w)).toHaveLength(2);
+  });
+
+  it('only while Process works on the case, only a dated component, only a firm switched on', async () => {
+    const w = await given();
+    const body = { version: 1, reason: 'x', proposedDate: dates(50).proposedDate };
+    expect((await change(w, body, w.manager.token, w.selB)).status).toBe(422);
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { processHandoffState: 'COMPLETED' } });
+    expect((await change(w, body)).status).toBe(422);
+    expect((await change(await seedWorld(), body, w.manager.token)).status).toBe(404);
+    const off = await seedWorld();
+    expect((await change(off, body)).status).toBe(422);
+  });
+
+  it('refuses staff and another firm', async () => {
+    const [w, other] = [await given(), await on()];
+    const body = { version: 1, reason: 'x', proposedDate: dates(50).proposedDate };
+    expect((await change(w, body, w.execA.token)).status).toBe(403);
+    expect((await change(w, body, other.manager.token)).status).toBe(404);
+    expect((await change(w, body, 'nobody')).status).toBe(401);
+    expect((await rows(w))[0].version).toBe(1);
+  });
+});
+
+describe('the history', () => {
+  const history = (w: W, token = w.manager.token, id = w.selA) => get(`/components/${id}/history`, token);
+
+  it('tells managers everything, newest first, with names', async () => {
+    const w = await on();
+    await prisma.user.update({ where: { id: w.execA.user.id }, data: { firstName: 'Ravi', lastName: 'Kumar' } });
+    await prisma.user.update({ where: { id: w.manager.user.id }, data: { firstName: 'Meera', lastName: 'Shah' } });
+    await give(w);
+    await patch(`/components/${w.selA}/deadline`, w.manager.token, { version: 1, reason: 'late', proposedDate: dates(50).proposedDate });
+    const r = await history(w);
+    expect(r.status).toBe(200);
+    expect(r.body.data).toEqual([
+      { id: expect.any(String), at: expect.any(String), kind: 'PROPOSED_CHANGED', who: 'Meera Shah', toName: null, fromName: null, reason: 'late',
+        actualDate: inDays(60), proposedDate: dates(50).proposedDate, before: { actualDate: inDays(60), proposedDate: dates().proposedDate } },
+      { id: expect.any(String), at: expect.any(String), kind: 'GIVEN', who: 'Meera Shah', toName: 'Ravi Kumar', fromName: null, ...dates() },
+    ]);
+  });
+
+  it('refuses staff, also for their own component, and another firm', async () => {
+    const [w, other] = [await on(), await on()];
+    await give(w);
+    expect((await history(w, w.execA.token)).status).toBe(403);
+    expect((await history(w, w.execB.token)).status).toBe(403);
+    expect((await history(w, other.manager.token)).status).toBe(404);
+    expect((await get(`/components/${w.selA}`, w.execA.token)).body.data).not.toHaveProperty('history');
+  });
+
+  it('refuses a person who sees every case but not Process', async () => {
+    const w = await on();
+    const odd = await mkUser(w.tenantId, ['process:case:view-all']);
+    expect((await history(w, odd.token)).status).toBe(403);
+  });
+
+  it('is not there before Documentation hands the case over', async () => {
+    const w = await on();
+    await give(w);
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { status: 'ACTIVE', processHandoffState: 'NONE' } });
+    expect((await history(w)).status).toBe(404);
+  });
+});
+
+describe('the case as Process sees it', () => {
+  it('brings the dates, today and the calendar with holiday names', async () => {
+    const w = await on();
+    await give(w);
+    const calendar = await prisma.workingCalendar.create({ data: { tenantId: w.tenantId, workingWeekdays: [1, 2, 3, 4, 5, 6] } });
+    await prisma.calendarHoliday.create({ data: { tenantId: w.tenantId, calendarId: calendar.id, date: new Date('2030-01-26T00:00:00Z'), label: 'Republic Day' } });
+    const { deadlines } = (await get(`/cases/${w.caseId}`, w.manager.token)).body.data;
+    expect(deadlines).toEqual({
+      today: toKey(today), workingWeekdays: [1, 2, 3, 4, 5, 6], holidays: [{ date: '2030-01-26', name: 'Republic Day' }],
+      bySelection: { [w.selA]: { ...dates(), noRoomReason: null, version: 1 } },
+    });
+  });
+
+  it('a firm that is off gets null and everything else as before', async () => {
+    const w = await seedWorld();
+    const { deadlines, ...rest } = (await get(`/cases/${w.caseId}`, w.manager.token)).body.data;
+    expect(deadlines).toBeNull();
+    expect(rest.policyAssignments[0].components).toHaveLength(2);
+  });
+
+  it('counts with the calendar of the firm: a holiday refuses a Proposed Date', async () => {
+    const w = await on();
+    const calendar = await prisma.workingCalendar.create({ data: { tenantId: w.tenantId } });
+    const d = dates();
+    await prisma.calendarHoliday.create({ data: { tenantId: w.tenantId, calendarId: calendar.id, date: new Date(`${d.proposedDate}T00:00:00Z`), label: 'Closed' } });
+    const r = await give(w, { dates: d });
+    expect([r.status, r.body.message]).toEqual([400, `The office is closed on ${d.proposedDate!.split('-').reverse().join('/')}. Choose a working day.`]);
+  });
+});
+
+describe('the old dates on the policy form', () => {
+  const doc = new DocumentationService(prisma);
+  const save = (w: W, over: object = {}, componentIds = [w.compA.id, w.compB.id]) =>
+    doc.assignPolicies({ tenantId: w.tenantId, userId: w.manager.user.id }, w.caseId, { policies: [{ caseTypeId: w.caseType.id, componentIds, ...over }] });
+  const inDocumentation = async (w: W) => {
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { status: 'ACTIVE', processHandoffState: 'NONE' } });
+    await prisma.docCasePolicyAssignment.update({ where: { id: w.assignment.id }, data: { proposalDate: new Date('2026-11-20T00:00:00Z') } });
+    return w;
+  };
+  const stored = async (w: W) => { const p = await prisma.docCasePolicyAssignment.findUniqueOrThrow({ where: { id: w.assignment.id } }); return [p.proposalDate, p.actualDate].map(d => d && toKey(d)); };
+
+  it('cannot be changed, typed or emptied once the firm is on; sending the stored ones back is fine', async () => {
+    const w = await inDocumentation(await on());
+    for (const over of [{ proposalDate: '2026-11-21' }, { proposalDate: null }, { actualDate: '2026-12-15' }]) {
+      await expect(save(w, over)).rejects.toMatchObject({ httpStatus: 422, message: 'The dates are now set on each component, in Process.' });
+    }
+    await save(w, { proposalDate: '2026-11-20', actualDate: null });
+    await save(w);
+    expect(await stored(w)).toEqual(['2026-11-20', null]);
+  });
+
+  it('work as before while the firm is off', async () => {
+    const w = await inDocumentation(await seedWorld());
+    await save(w, { proposalDate: null, actualDate: '2026-12-15' });
+    expect(await stored(w)).toEqual([null, '2026-12-15']);
+  });
+
+  it('a component taken off the case and put back keeps its dates and history', async () => {
+    const w = await on();
+    await give(w);
+    await inDocumentation(w);
+    await save(w, {}, [w.compB.id]);
+    await save(w);
+    expect((await rows(w))[0]).toMatchObject({ version: 1, closedAt: null });
+    expect(await lines(w)).toHaveLength(1);
   });
 });

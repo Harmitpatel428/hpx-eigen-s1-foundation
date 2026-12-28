@@ -27,6 +27,7 @@ import { processCaseVisibilityWhere, handedToProcessWhere, PROCESS_QUEUE_STATUSE
 import { COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments } from '../utils/policy-assignment-shape';
 import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import type { TenantContext } from './documentation.service';
+import { caseDeadlines, deadlinesOn } from './component-deadline.service';
 
 /**
  * Process queue filter vocabulary shared with the frontend pills. These map 1:1 to the
@@ -329,7 +330,7 @@ export class ProcessHandoffService {
    * Returns the case + events + requirements (DocCaseDocument) + uploaded documents + notes.
    */
   async getCaseForProcess(ctx: TenantContext, caseId: string, opts: { restrictToUserId?: string } = {}) {
-    const docCase = await this.prisma.docCase.findFirst({
+    const [docCase, withDeadlines] = await Promise.all([this.prisma.docCase.findFirst({
       where: {
         id: caseId, tenantId: ctx.tenantId, deletedAt: null,
         ...processCaseVisibilityWhere(opts.restrictToUserId),
@@ -358,7 +359,7 @@ export class ProcessHandoffService {
         caseNotes: { where: { deletedAt: null }, orderBy: { createdAt: 'desc' } },
         _count: { select: { documents: true } },
       },
-    });
+    }), deadlinesOn(this.prisma, ctx.tenantId)]);
     if (!docCase) throw new ResourceNotFoundError();
     const people = await this.prisma.user.findMany({
       where: { id: { in: [docCase.processAssignedTo, docCase.processHandoffBy].filter((x): x is string => !!x) }, tenantId: ctx.tenantId },
@@ -384,6 +385,7 @@ export class ProcessHandoffService {
       assignedUser: assigneeShape(assignee),
       processHandoffByName: handoffBy ? nameOf(handoffBy) : null,
       ownerEligible,
+      deadlines: withDeadlines ? await caseDeadlines(this.prisma, ctx.tenantId, policyAssignments.flatMap(pa => pa.components.map(c => c.id))) : null,
     };
   }
 

@@ -22,6 +22,7 @@ import { PortalService } from './portal.service';
 import { logger } from '../utils/logger';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
+import { deadlinesOn } from './component-deadline.service';
 import {
   COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments,
 } from '../utils/policy-assignment-shape';
@@ -890,6 +891,11 @@ export class DocumentationService {
         include: { components: { where: { deletedAt: null }, select: { componentId: true } } },
       });
       const currentByType = new Map(current.map(a => [a.caseTypeId, a]));
+
+      // Once a firm has component deadlines on, the policy's own dates are read only. The form sends the stored ones back.
+      const moved = (sent: string | null | undefined, stored: Date | null | undefined) => sent !== undefined && parseDateInput(sent)?.getTime() !== stored?.getTime();
+      const datesMoved = policies.some(p => moved(p.proposalDate, currentByType.get(p.caseTypeId)?.proposalDate) || moved(p.actualDate, currentByType.get(p.caseTypeId)?.actualDate));
+      if (datesMoved && await deadlinesOn(tx, ctx.tenantId)) throw new BusinessRuleViolationError('The dates are now set on each component, in Process.');
 
       const types = await tx.caseType.findMany({ where: { tenantId: ctx.tenantId, id: { in: policies.map(p => p.caseTypeId) } } });
       const typeById = new Map(types.map(t => [t.id, t]));

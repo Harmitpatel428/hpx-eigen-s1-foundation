@@ -27,6 +27,7 @@ export function createCrmSettingsRouter(prisma: PrismaClient): Router {
         leadHeaderPreference: row?.leadHeaderPreference ?? 'name',
         allowImpersonation: row?.allowImpersonation ?? false,
         caseOperationsEngineEnabled: row?.caseOperationsEngineEnabled ?? false,
+        deadlinesOn: !!row?.deadlinesSince,
         pendingReminderTemplate: row?.pendingReminderTemplate ?? null,
         pendingReminderOrgName: signature && signature !== OLD_SIGNATURE ? signature : firm.name,
       });

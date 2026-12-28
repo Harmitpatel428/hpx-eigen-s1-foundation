@@ -9,7 +9,7 @@ import { componentAssigneeWhere } from '../utils/process-eligibility.helper';
 import { nextComponentStatus, ComponentAction } from '../domain/component-status';
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
-import { datesForAssign, saveAssignment } from './component-deadline.service';
+import { changeDates, datesForAssign, deadlineHistory, saveAssignment, type DeadlineView } from './component-deadline.service';
 import { ComponentAssignee, loadComponentAssignees, assigneeDisplayName } from '../utils/policy-assignment-shape';
 import { handedToProcessWhere } from '../utils/process-case-visibility.helper';
 
@@ -247,6 +247,28 @@ export class ProcessComponentService {
       throw new BusinessRuleViolationError('Components can only be changed while the case is being processed.');
     }
     return docCase;
+  }
+
+  /** Move a component's Proposed Date, or both dates when the government moved its own. Window only. */
+  async changeDates(ctx: TenantContext, selectionId: string, body: Record<string, unknown>): Promise<DeadlineView> {
+    return this.prisma.$transaction(async (tx) => {
+      const sel = await this.findSelection(tx, ctx, selectionId);
+      const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
+      return changeDates(tx, this.audit, ctx, selectionId, body, docCase);
+    });
+  }
+
+  /** What happened to a component's dates. The route lets managers in only (view-all); every miss is the same 404. */
+  async history(ctx: TenantContext, selectionId: string) {
+    const sel = await this.prisma.docCasePolicyComponent.findFirst({
+      where: {
+        id: selectionId, tenantId: ctx.tenantId, deletedAt: null,
+        policyAssignment: { deletedAt: null, case: { deletedAt: null, AND: [handedToProcessWhere] } },
+      },
+      select: { id: true },
+    });
+    if (!sel) throw new ResourceNotFoundError();
+    return deadlineHistory(this.prisma, ctx.tenantId, selectionId);
   }
 
   /** Start / complete / reopen a component. Assignee (E-component) or view-all only; Window only. */
