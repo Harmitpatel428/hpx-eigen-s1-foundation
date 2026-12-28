@@ -5,12 +5,16 @@
  */
 import { addWorkingDays, isWorkingDay, PlanningCalendar, subtractWorkingDays, toKey } from '../services/case-planning.dates';
 
-/** Office days kept between the Proposed Date and the last office day before the Actual Date. */
-export const MIN_SAFETY = 3;
-export const SUGGESTED = 5;
+/** Office days kept between the Proposed Date and the last office day before the Actual Date. A firm can raise them. */
+export type Safety = { suggested: number; minimum: number };
+export const DEFAULT_SAFETY: Safety = { suggested: 5, minimum: 3 };
+/** Office days before the Proposed Date from which a component is Due soon. */
+const SOON = 3;
+
+export type DeadlineState = 'UNDATED' | 'NOT_DUE' | 'DUE_SOON' | 'PAST_PROPOSED' | 'PAST_ACTUAL';
 
 const YEARS = 10;
-const dmy = (d: Date) => toKey(d).split('-').reverse().join('/');
+export const dmy = (d: Date) => toKey(d).split('-').reverse().join('/');
 
 /** Ask this before anything that counts days: a year like 9999 would be counted day by day. */
 export function actualError(actual: Date, today: Date): string | null {
@@ -23,20 +27,30 @@ export function lastOfficeDay(actual: Date, cal: PlanningCalendar): Date {
   return isWorkingDay(actual, cal) ? actual : subtractWorkingDays(actual, 1, cal);
 }
 
-const latestProposed = (actual: Date, cal: PlanningCalendar) => subtractWorkingDays(lastOfficeDay(actual, cal), MIN_SAFETY, cal);
+export const latestProposed = (actual: Date, cal: PlanningCalendar, safety = DEFAULT_SAFETY) => subtractWorkingDays(lastOfficeDay(actual, cal), safety.minimum, cal);
 
-/** SUGGESTED safety days, fewer when time is short, null when not even MIN_SAFETY fit. */
-export function suggestProposed(actual: Date, today: Date, cal: PlanningCalendar): Date | null {
-  const wished = subtractWorkingDays(lastOfficeDay(actual, cal), SUGGESTED, cal);
+export const dueSoonFrom = (proposed: Date, cal: PlanningCalendar) => subtractWorkingDays(proposed, SOON, cal);
+
+export function deadlineState(actual: Date | null, proposed: Date | null, day: Date, cal: PlanningCalendar): DeadlineState {
+  if (!actual) return 'UNDATED';
+  if (day > actual) return 'PAST_ACTUAL';
+  if (!proposed) return 'DUE_SOON';
+  if (day > proposed) return 'PAST_PROPOSED';
+  return day >= dueSoonFrom(proposed, cal) ? 'DUE_SOON' : 'NOT_DUE';
+}
+
+/** The safety days the firm suggests, fewer when time is short, null when not even the minimum fits. */
+export function suggestProposed(actual: Date, today: Date, cal: PlanningCalendar, safety = DEFAULT_SAFETY): Date | null {
+  const wished = subtractWorkingDays(lastOfficeDay(actual, cal), safety.suggested, cal);
   if (wished >= today) return wished;
-  if (latestProposed(actual, cal) < today) return null;
+  if (latestProposed(actual, cal, safety) < today) return null;
   return isWorkingDay(today, cal) ? today : addWorkingDays(today, 1, cal);
 }
 
-export function proposedError(proposed: Date, actual: Date, today: Date, cal: PlanningCalendar): string | null {
+export function proposedError(proposed: Date, actual: Date, today: Date, cal: PlanningCalendar, safety = DEFAULT_SAFETY): string | null {
   if (proposed < today) return 'The Proposed Date is in the past.';
   if (proposed >= actual) return 'The Proposed Date must be before the Actual Date.';
   if (!isWorkingDay(proposed, cal)) return `The office is closed on ${dmy(proposed)}. Choose a working day.`;
-  const latest = latestProposed(actual, cal);
-  return proposed > latest ? `Keep at least ${MIN_SAFETY} safety days. The latest day you can choose is ${dmy(latest)}.` : null;
+  const latest = latestProposed(actual, cal, safety);
+  return proposed > latest ? `Keep at least ${safety.minimum} safety days. The latest day you can choose is ${dmy(latest)}.` : null;
 }
