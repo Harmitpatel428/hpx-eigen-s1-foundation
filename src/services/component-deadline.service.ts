@@ -14,7 +14,8 @@ import { BusinessRuleViolationError, ConflictError, ValidationError } from '../t
  */
 type Tx = Prisma.TransactionClient;
 type Dates = { actualDate: Date; proposedDate: Date | null; source: string; noRoomReason: string | null };
-export type DeadlineView = { actualDate: string; proposedDate: string | null; noRoomReason: string | null; source: string; version: number };
+/** No source and no reason: staff can get this answer, and a manager's own words are for the history. */
+export type DeadlineView = { actualDate: string; proposedDate: string | null; version: number };
 export type HistoryLine = { selectionId: string; round: number; kind: 'GIVEN' | 'DATED' | 'PROPOSED_CHANGED' | 'ACTUAL_CHANGED'; payload: Prisma.InputJsonObject };
 
 const MAX_TEXT = 300;
@@ -132,8 +133,8 @@ export async function saveAssignment(
   ]);
 }
 
-const viewOf = (d: { actualDate: Date; proposedDate: Date | null; noRoomReason: string | null; source: string; version: number }): DeadlineView =>
-  ({ actualDate: toKey(d.actualDate), proposedDate: dayIn(d.proposedDate), noRoomReason: d.noRoomReason, source: d.source, version: d.version });
+const viewOf = (d: { actualDate: Date; proposedDate: Date | null; version: number }): DeadlineView =>
+  ({ actualDate: toKey(d.actualDate), proposedDate: dayIn(d.proposedDate), version: d.version });
 
 /** Moves our date, or the government's together with ours. Always with a reason, never onto an old copy. */
 export async function changeDates(

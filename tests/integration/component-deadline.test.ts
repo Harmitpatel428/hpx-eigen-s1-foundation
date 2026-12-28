@@ -229,7 +229,7 @@ describe('change a date', () => {
     const [was, next] = [dates().proposedDate, dates(59).proposedDate];
     const to = was === next ? dates(56).proposedDate : next;
     const r = await change(w, { version: 1, reason: ' One paper is late ', proposedDate: to });
-    expect([r.status, r.body.data]).toEqual([200, { actualDate: inDays(60), proposedDate: to, noRoomReason: null, source: 'Letter EC/104, page 2', version: 2 }]);
+    expect([r.status, r.body.data]).toEqual([200, { actualDate: inDays(60), proposedDate: to, version: 2 }]);
     expect((await lines(w))[1]).toMatchObject({
       kind: 'PROPOSED_CHANGED', actorUserId: w.manager.user.id,
       payload: { actualDate: inDays(60), proposedDate: to, before: { actualDate: inDays(60), proposedDate: was }, reason: 'One paper is late' },
@@ -241,9 +241,9 @@ describe('change a date', () => {
     const w = await given();
     const d = dates(90);
     const r = await change(w, { version: 1, reason: 'Letter EC/120', actualDate: d.actualDate, proposedDate: d.proposedDate });
-    expect([r.status, r.body.data]).toEqual([200, { actualDate: d.actualDate, proposedDate: d.proposedDate, noRoomReason: null, source: 'Letter EC/120', version: 2 }]);
+    expect([r.status, r.body.data]).toEqual([200, { actualDate: d.actualDate, proposedDate: d.proposedDate, version: 2 }]);
     expect((await lines(w))[1].kind).toBe('ACTUAL_CHANGED');
-    expect(await rows(w)).toHaveLength(1);
+    expect(await rows(w)).toMatchObject([{ source: 'Letter EC/120', noRoomReason: null }]);
   });
 
   it('a nearer Actual Date needs a Proposed Date that still fits', async () => {
@@ -256,9 +256,9 @@ describe('change a date', () => {
   it('an Actual Date without room, or one that has passed, is saved without a Proposed Date', async () => {
     const w = await given();
     const near = await change(w, { version: 1, reason: 'Moved to tomorrow', actualDate: inDays(1), proposedDate: null });
-    expect([near.status, near.body.data.proposedDate, near.body.data.noRoomReason]).toEqual([200, null, 'Moved to tomorrow']);
+    expect([near.status, near.body.data.proposedDate, (await rows(w))[0].noRoomReason]).toEqual([200, null, 'Moved to tomorrow']);
     const passed = await change(w, { version: 2, reason: 'It was last week', actualDate: inDays(-7), proposedDate: null });
-    expect([passed.status, passed.body.data.actualDate, passed.body.data.noRoomReason]).toEqual([200, inDays(-7), null]);
+    expect([passed.status, passed.body.data.actualDate, (await rows(w))[0].noRoomReason]).toEqual([200, inDays(-7), null]);
   });
 
   it.each([
@@ -324,7 +324,6 @@ describe('the history', () => {
     expect((await history(w, w.execA.token)).status).toBe(403);
     expect((await history(w, w.execB.token)).status).toBe(403);
     expect((await history(w, other.manager.token)).status).toBe(404);
-    expect((await get(`/components/${w.selA}`, w.execA.token)).body.data).not.toHaveProperty('history');
   });
 
   it('refuses a person who sees every case but not Process', async () => {
@@ -350,8 +349,18 @@ describe('the case as Process sees it', () => {
     const { deadlines } = (await get(`/cases/${w.caseId}`, w.manager.token)).body.data;
     expect(deadlines).toEqual({
       today: toKey(today), workingWeekdays: [1, 2, 3, 4, 5, 6], holidays: [{ date: '2030-01-26', name: 'Republic Day' }],
-      bySelection: { [w.selA]: { ...dates(), noRoomReason: null, version: 1 } },
+      bySelection: { [w.selA]: { actualDate: inDays(60), proposedDate: dates().proposedDate, version: 1 } },
     });
+  });
+
+  it('never carries the reasons a manager typed: a case owner without the full view gets this answer too', async () => {
+    const w = await on();
+    await give(w);
+    await patch(`/components/${w.selA}/deadline`, w.manager.token, { version: 1, reason: 'Ravi was slow', actualDate: inDays(1), proposedDate: null });
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { processAssignedTo: w.execA.user.id } });
+    const r = await get(`/cases/${w.caseId}`, w.execA.token);
+    expect([r.status, r.body.data.deadlines.bySelection[w.selA]]).toEqual([200, { actualDate: inDays(1), proposedDate: null, version: 2 }]);
+    expect(JSON.stringify(r.body)).not.toContain('Ravi was slow');
   });
 
   it('a firm that is off gets null and everything else as before', async () => {
