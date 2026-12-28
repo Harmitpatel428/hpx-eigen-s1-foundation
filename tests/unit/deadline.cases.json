@@ -1,0 +1,27 @@
+{
+  "_": "One table for both repositories. Keep the copy in hpx-eigen-frontend/src/domain identical.",
+  "calendar": { "workingWeekdays": [1, 2, 3, 4, 5], "holidays": ["2027-01-14", "2027-01-26"] },
+  "suggest": [
+    ["2027-01-29", "2027-01-04", "2027-01-21"], ["2027-01-31", "2027-01-18", "2027-01-21"],
+    ["2027-01-26", "2027-01-18", "2027-01-18"], ["2027-01-21", "2027-01-18", "2027-01-18"],
+    ["2027-01-22", "2027-01-16", "2027-01-18"], ["2027-01-18", "2027-01-18", null]
+  ],
+  "proposedError": [
+    ["2027-01-15", "The Proposed Date is in the past."],
+    ["2027-01-29", "The Proposed Date must be before the Actual Date."],
+    ["2027-01-23", "The office is closed on 23/01/2027. Choose a working day."],
+    ["2027-01-26", "The office is closed on 26/01/2027. Choose a working day."],
+    ["2027-01-27", "Keep at least 3 safety days. The latest day you can choose is 25/01/2027."],
+    ["2027-01-25", null], ["2027-01-18", null]
+  ],
+  "actualError": [
+    ["0202-01-29", "Check the year of the Actual Date."], ["9999-01-29", "Check the year of the Actual Date."],
+    ["2017-01-17", "Check the year of the Actual Date."], ["2037-01-19", "Check the year of the Actual Date."],
+    ["2027-01-15", null], ["2027-01-29", null]
+  ],
+  "state": [
+    [null, null, "UNDATED"], ["2027-02-12", "2027-02-05", "NOT_DUE"], ["2027-01-29", "2027-01-21", "DUE_SOON"],
+    ["2027-01-22", null, "DUE_SOON"], ["2027-01-21", "2027-01-15", "PAST_PROPOSED"],
+    ["2027-01-18", "2027-01-11", "PAST_PROPOSED"], ["2027-01-15", "2027-01-08", "PAST_ACTUAL"]
+  ]
+}
