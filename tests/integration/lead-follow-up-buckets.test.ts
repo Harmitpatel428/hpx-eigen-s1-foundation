@@ -41,22 +41,17 @@ async function scheduledOn(day: string) {
 }
 
 describe('lead-based buckets', () => {
-  it('1 (reported) past date + task completed, no new date → Overdue, task-less row', async () => {
+  it('1 task completed, no new date → done: no list, and no date left on the lead (what the Lead Info modal reads)', async () => {
     const { lead, task } = await scheduledOn(addDays(today, -1));
     expect((await complete(task.id, { note: 'called, no answer' })).status).toBe(200);
-    expect(await followUpBucketsOf(lead.id)).toEqual(['OVERDUE']);
-    const [row] = await fuRow('OVERDUE', lead.id);
-    expect(row.openTask).toBe(false);
-    expect(row.overdue).toBe(true);
-    expect(row.id).toBe(`followup:${lead.id}`);
+    expect(await followUpBucketsOf(lead.id)).toEqual([]);
+    expect(await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).toMatchObject({ followUpDate: null, stage: lead.stage });
   });
 
-  it('2 past date + pending task → Overdue with the task attached; Quick complete keeps the lead in Overdue', async () => {
+  it('2 past date + pending task → Overdue with the task attached', async () => {
     const { lead, task } = await scheduledOn(addDays(today, -2));
     const [row] = await fuRow('OVERDUE', lead.id);
     expect(row).toMatchObject({ id: task.id, openTask: true, leadId: lead.id });
-    expect((await complete(row.id)).status).toBe(200);
-    expect(await followUpBucketsOf(lead.id)).toEqual(['OVERDUE']);
   });
 
   it('3 future date → Upcoming only', async () => {
@@ -94,10 +89,10 @@ describe('lead-based buckets', () => {
     expect(istDay(rows[0].scheduledAt)).toBe(addDays(today, -3));
   });
 
-  it('8 completed today → stays in Due Today', async () => {
+  it('8 completed today → leaves Due Today', async () => {
     const { lead, task } = await scheduledOn(today);
     expect((await complete(task.id)).status).toBe(200);
-    expect(await followUpBucketsOf(lead.id)).toEqual(['DUE_TODAY']);
+    expect(await followUpBucketsOf(lead.id)).toEqual([]);
   });
 
   it('9 a date set at create and at import → Upcoming', async () => {
@@ -207,9 +202,8 @@ describe('merge contract: order, pagination, totals', () => {
     expect(after.data.every(r => r.openTask === false)).toBe(true);
   });
 
-  it('16 a task-less row id is never sent to Prisma: complete → 404, bulk → count 0', async () => {
+  it('16 a task-less row id is never sent to Prisma: bulk → count 0', async () => {
     const lead = await seedLead(T.tenantId, { followUpDate: canonical(addDays(today, -1)) });
-    expect((await complete(`followup:${lead.id}`)).status).toBe(404);
     const bulk = await call('POST', '/lead-activities/bulk-complete', T.org.token, { ids: [`followup:${lead.id}`] });
     expect(bulk.status).toBe(200);
     expect(bulk.body.count).toBe(0);

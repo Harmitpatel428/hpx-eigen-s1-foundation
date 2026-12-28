@@ -257,3 +257,60 @@ describe('reschedule from Activities (markComplete next / createActivity)', () =
     }
   });
 });
+
+describe('done without a next date', () => {
+  const complete = (id: string, body: unknown = {}, who = T.org) => call('PATCH', `/lead-activities/${id}/complete`, who.token, body);
+  const datedLead = (ownerId?: string) => seedLead(T.tenantId, { followUpDate: canonical(D), ownerId });
+
+  it('a follow-up with no open task is done by its own row id: date cleared, stage kept, who and when in the history, audited', async () => {
+    const lead = await datedLead();
+    const r = await complete(`followup:${lead.id}`, { note: 'spoke to them' });
+    expect(r.status).toBe(200);
+    expect(await leadRow(lead.id)).toMatchObject({ followUpDate: null, stage: lead.stage });
+    const history = await prisma.leadActivity.findMany({ where: { leadId: lead.id } });
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ id: r.body.data.id, state: 'COMPLETED', actorUserId: T.org.id, scheduledAt: canonical(D), completedAt: expect.any(Date) });
+    expect((await prisma.leadNote.findMany({ where: { leadId: lead.id } })).map(n => n.content)).toEqual(['spoke to them']);
+    expect(await prisma.auditLog.count({ where: { tenantId: T.tenantId, entityId: lead.id, eventType: 'LEAD_UPDATED' } })).toBe(1);
+  });
+
+  it('with a next date, the same row id plans it', async () => {
+    const lead = await datedLead();
+    expect((await complete(`followup:${lead.id}`, { nextFollowUp: '2030-02-01' })).status).toBe(200);
+    expect((await leadRow(lead.id)).followUpDate).toEqual(canonical('2030-02-01'));
+    expect(await openFollowUps(lead.id)).toHaveLength(1);
+  });
+
+  it('pressed twice at once it is done once', async () => {
+    const lead = await datedLead();
+    const rs = await Promise.all([complete(`followup:${lead.id}`), complete(`followup:${lead.id}`)]);
+    expect(rs.map(r => r.status).sort()).toEqual([200, 404]);
+    expect(await prisma.leadActivity.count({ where: { leadId: lead.id } })).toBe(1);
+  });
+
+  it('never wipes a newer plan: an old row, or a task already done, leaves the date alone', async () => {
+    const { lead, task } = await scheduled();
+    expect((await complete(`followup:${lead.id}`)).status).toBe(404); // planned again since the list was read
+    expect((await complete(task.id, { nextFollowUp: '2030-02-01' })).status).toBe(200);
+    await complete(task.id);
+    expect((await leadRow(lead.id)).followUpDate).toEqual(canonical('2030-02-01'));
+    expect(await openFollowUps(lead.id)).toHaveLength(1);
+  });
+
+  it('finishing a meeting leaves the follow-up date alone', async () => {
+    const { lead } = await scheduled();
+    const meeting = await seedTask(T.tenantId, lead.id, canonical(D), { type: 'MEETING_SCHEDULED' as any });
+    expect((await complete(meeting.id)).status).toBe(200);
+    expect((await leadRow(lead.id)).followUpDate).toEqual(canonical(D));
+  });
+
+  it("is refused on a colleague's lead, another firm's lead and an unknown one", async () => {
+    const theirs = await datedLead(T.org.id), other = await mkTenant();
+    expect((await complete(`followup:${theirs.id}`, {}, T.own)).status).toBe(404);
+    expect((await complete(`followup:${theirs.id}`, {}, other.org)).status).toBe(404);
+    expect((await complete(`followup:${uid()}`)).status).toBe(404);
+    expect((await complete('followup:nonsense')).status).toBe(404);
+    expect((await leadRow(theirs.id)).followUpDate).toEqual(canonical(D));
+    expect((await complete(`followup:${(await datedLead(T.own.id)).id}`, {}, T.own)).status).toBe(200);
+  });
+});

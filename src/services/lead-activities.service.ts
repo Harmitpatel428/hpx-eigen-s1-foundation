@@ -167,7 +167,7 @@ export class LeadActivitiesService {
    * DUE_TODAY / UPCOMING / OVERDUE: two streams under ONE shared lead filter (scope + search +
    * assignee, combined with AND), merged by (date asc, id asc):
    *  - FOLLOW_UP rows: one per lead whose followUpDate is in the bucket (follow-up stages only),
-   *    carrying its open follow-up task if any. Completing a task never removes the lead.
+   *    carrying its open follow-up task if any. It leaves when its follow-up is done (markComplete).
    *  - TASK rows: PENDING activities in the bucket, minus follow-up tasks of leads that have a
    *    follow-up date (exactly the leads the first stream covers — mirrored predicate).
    * ponytail: each stream fetches skip+take rows, so deep pages cost O(page × pageSize); the UI reads page 1.
@@ -311,6 +311,20 @@ export class LeadActivitiesService {
     });
   }
 
+  /**
+   * The task behind a task-less follow-up row, made so that it can be completed like any other. 404 when the row is
+   * out of date: the follow-up was finished, or planned again, since the list was read.
+   */
+  async openFollowUpTask(ctx: TenantContext, leadId: string) {
+    return this.prisma.$transaction(async tx => {
+      const { stage, followUpDate } = await lockLeadFollowUp(tx, ctx.tenantId, leadId);
+      const open = { tenantId: ctx.tenantId, leadId, state: 'PENDING' as const };
+      if (!followUpDate || !FOLLOW_UP_REQUIRED_STAGES.has(stage)
+        || await tx.leadActivity.count({ where: { ...open, type: { in: FOLLOW_UP_ACTIVITY_TYPES }, deletedAt: null } })) throw new ResourceNotFoundError();
+      return tx.leadActivity.create({ data: { ...open, ...followUpActivityFor(stage), actorUserId: ctx.userId, scheduledAt: followUpDate, metadata: {} } });
+    });
+  }
+
   async markComplete(ctx: TenantContext, activityId: string, opts?: { note?: string; nextFollowUp?: string }) {
     const activity = await (this.prisma as any).leadActivity.findFirst({
       where: { id: activityId, tenantId: ctx.tenantId, deletedAt: null },
@@ -323,14 +337,16 @@ export class LeadActivitiesService {
     const updated = await this.prisma.$transaction(async (tx: any) => {
       // Lock order Lead -> activities (same as every follow-up writer), so a concurrent PUT or
       // schedule on this lead serializes here instead of deadlocking or leaving two open tasks.
-      await lockLeadFollowUp(tx, ctx.tenantId, activity.leadId);
+      const lead = await lockLeadFollowUp(tx, ctx.tenantId, activity.leadId);
+      const { state } = await tx.leadActivity.findUniqueOrThrow({ where: { id: activityId }, select: { state: true } });
       const result = await tx.leadActivity.update({
         where: { id: activityId },
         data: { state: 'COMPLETED', completedAt: new Date(), metadata },
       });
 
-      // Completion alone never touches the lead's follow-up date. A next date is a reschedule:
-      // it becomes the lead's date (follow-up-stage leads) and the only open follow-up task.
+      // A next date is a reschedule: it becomes the lead's date (follow-up-stage leads) and the only open
+      // follow-up task. Without one, finishing the open follow-up clears the date, so the lead waits in no list
+      // (owner, 2026-12-28: not every lead needs another follow-up). Its stage stays.
       if (opts?.nextFollowUp) {
         const fu = await setLeadFollowUp(tx, ctx.tenantId, activity.leadId, { date: opts.nextFollowUp, reschedule: true });
         await auditFollowUpMove(tx, ctx, activity.leadId, fu);
@@ -346,6 +362,8 @@ export class LeadActivitiesService {
             metadata: {},
           },
         });
+      } else if (state === 'PENDING' && FOLLOW_UP_ACTIVITY_TYPES.includes(activity.type) && FOLLOW_UP_REQUIRED_STAGES.has(lead.stage)) {
+        await auditFollowUpMove(tx, ctx, activity.leadId, await setLeadFollowUp(tx, ctx.tenantId, activity.leadId, { date: null }));
       }
 
       return result;

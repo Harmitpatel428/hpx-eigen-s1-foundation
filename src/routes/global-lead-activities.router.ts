@@ -106,6 +106,15 @@ export function createGlobalLeadActivitiesRouter(prisma: PrismaClient): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { userId, tenantId, scope, teamId, departmentId } = (req as AuthenticatedRequest).user;
+        const { note, nextFollowUp } = req.body as { note?: string; nextFollowUp?: string };
+        // A follow-up date with no open task: the row carries the lead's id, so the lead is what must be in scope.
+        const leadId = req.params.id.startsWith('followup:') ? req.params.id.slice('followup:'.length) : '';
+        if (UUID_RE.test(leadId)) {
+          await assertLeadInScope((req as AuthenticatedRequest).user, prisma, leadId);
+          const task = await service.openFollowUpTask({ tenantId, userId }, leadId);
+          res.json({ data: await service.markComplete({ tenantId, userId }, task.id, { note, nextFollowUp }) });
+          return;
+        }
         if (!UUID_RE.test(req.params.id)) { res.status(404).json({ error: { message: 'Activity not found.' } }); return; }
         // Verify the user's scope grants access to this activity's lead
         const ownerFilter = await buildOwnerFilter(
@@ -122,7 +131,6 @@ export function createGlobalLeadActivitiesRouter(prisma: PrismaClient): Router {
           });
           if (!lead) { res.status(404).json({ error: { message: 'Activity not found.' } }); return; }
         }
-        const { note, nextFollowUp } = req.body as { note?: string; nextFollowUp?: string };
         const completed = await service.markComplete({ tenantId, userId }, req.params.id, { note, nextFollowUp });
         res.json({ data: completed });
       } catch (err) {
