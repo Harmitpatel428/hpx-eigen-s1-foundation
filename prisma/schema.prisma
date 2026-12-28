@@ -322,8 +322,11 @@ model User {
   notifications       Notification[]
   invitedUsers        UserInvitation[]     @relation("InvitedBy")
   acceptedInvitations UserInvitation[]     @relation("AcceptedBy")
+  deadlinesSet        ComponentDeadline[]
+  deadlineEvents      ComponentDeadlineEvent[]
 
   @@unique([tenantId, email])
+  @@unique([tenantId, id]) // so that another table can point at a person of its own firm only
   @@index([tenantId])
   @@index([email])
   @@index([status])
@@ -1686,10 +1689,53 @@ model DocCasePolicyComponent {
   component          CaseTypeComponent       @relation(fields: [componentId], references: [id], onDelete: Restrict)
   generatedDocuments DocCaseDocument[]
   documentSources    DocCaseDocumentComponentSource[]
+  deadlines          ComponentDeadline[]
+  deadlineEvents     ComponentDeadlineEvent[]
 
   @@unique([tenantId, policyAssignmentId, componentId])
+  @@unique([tenantId, id])
   @@index([tenantId, caseId])
   @@index([tenantId, assignedTo])
+}
+
+// ─── ComponentDeadline — the government's Actual Date and our Proposed Date ─
+// One open round per component ("ComponentDeadline_one_open", partial, migration only). The checks
+// on the dates, the source and the "no room" reason are in the migration too.
+model ComponentDeadline {
+  id           String    @id @default(uuid()) @db.Uuid
+  tenantId     String    @db.Uuid
+  selectionId  String    @db.Uuid
+  round        Int       @default(1)
+  actualDate   DateTime  @db.Date
+  proposedDate DateTime? @db.Date
+  noRoomReason String?
+  source       String
+  setBy        String    @db.Uuid
+  setAt        DateTime  @default(now())
+  version      Int       @default(1)
+  closedAt     DateTime?
+
+  selection DocCasePolicyComponent @relation(fields: [tenantId, selectionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  setter    User                   @relation(fields: [tenantId, setBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([tenantId, selectionId, round])
+}
+
+// ─── ComponentDeadlineEvent — its history. The database refuses to change, delete or empty it ─
+model ComponentDeadlineEvent {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String   @db.Uuid
+  selectionId String   @db.Uuid
+  round       Int
+  kind        String
+  actorUserId String?  @db.Uuid
+  payload     Json
+  createdAt   DateTime @default(now())
+
+  selection DocCasePolicyComponent @relation(fields: [tenantId, selectionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  actor     User?                  @relation(fields: [tenantId, actorUserId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([tenantId, selectionId, createdAt])
 }
 
 enum ComponentProcessStatus {
@@ -1908,6 +1954,8 @@ model TenantSettings {
   portalShowUpdates     Boolean  @default(true)
   portalWelcome         String?
   portalLanguage        String   @default("en") // 'en' | 'hi'
+  // The day this firm switched component deadlines on; NULL = off, and nothing changes for the firm.
+  deadlinesSince        DateTime? @db.Date
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 }

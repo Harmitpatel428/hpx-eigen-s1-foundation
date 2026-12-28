@@ -45,7 +45,7 @@ server.on('listening', () => {
   strayDatabaseRules(prisma)
     .then((found) => {
       if (!found.length) return;
-      const message = `[HPX Eigen S1] the database has triggers or rules that no migration made: ${found.join(', ')}`;
+      const message = `[HPX Eigen S1] the database has triggers or rules that no migration made, or a guard is missing: ${found.join(', ')}`;
       logger.error({ found }, message);
       Sentry.captureMessage(message, 'error');
     })

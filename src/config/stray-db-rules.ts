@@ -1,9 +1,13 @@
 import { PrismaClient } from '@prisma/client';
 
+/** The only triggers a migration makes (20261229000000): they refuse to change, delete or empty the deadline history. */
+const GUARDS = ['deadline_history_no_change', 'deadline_history_no_truncate']
+  .map((name) => ({ name, found: `trigger ${name} on "ComponentDeadlineEvent"` }));
+
 /**
- * Every trigger that is on, and every rule, in words. No migration creates any, so a healthy database
- * answers []; one made by hand can break a write the code knows nothing about (lead delete, 42601).
- * A switched-off trigger runs nothing, so it is not reported.
+ * Every other trigger that is on, every rule, and every guard that is missing or off, in words. A healthy
+ * database answers []; a trigger made by hand can break a write the code knows nothing about (lead delete, 42601).
+ * A switched-off trigger runs nothing, so it is not reported as stray.
  */
 export async function strayDatabaseRules(prisma: PrismaClient): Promise<string[]> {
   const rows = await prisma.$queryRaw<{ found: string }[]>`
@@ -13,5 +17,9 @@ export async function strayDatabaseRules(prisma: PrismaClient): Promise<string[]
     SELECT format('rule %I on %I.%I', rulename, schemaname, tablename)
     FROM pg_rules WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
   `;
-  return rows.map((r) => r.found);
+  const on = rows.map((r) => r.found);
+  return [
+    ...on.filter((found) => !GUARDS.some((g) => g.found === found)),
+    ...GUARDS.filter((g) => !on.includes(g.found)).map((g) => `missing trigger ${g.name}`),
+  ];
 }
