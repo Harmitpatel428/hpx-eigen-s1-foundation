@@ -9,6 +9,7 @@ import { componentAssigneeWhere } from '../utils/process-eligibility.helper';
 import { nextComponentStatus, ComponentAction } from '../domain/component-status';
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
+import { datesForAssign, saveAssignment } from './component-deadline.service';
 import { ComponentAssignee, loadComponentAssignees, assigneeDisplayName } from '../utils/policy-assignment-shape';
 import { handedToProcessWhere } from '../utils/process-case-visibility.helper';
 
@@ -77,16 +78,22 @@ export class ProcessComponentService {
     this.notifications = new NotificationService(prisma);
   }
 
-  /** Assign or reassign a component selection to an E-component user. */
-  async assign(ctx: TenantContext, selectionId: string, assigneeUserId: string): Promise<ComponentWriteResult> {
+  /**
+   * Assign or reassign a component selection to an E-component user. Where the firm has deadlines on, a
+   * component without dates gets them here (`dates`, as sent), also when its person stays the same.
+   */
+  async assign(ctx: TenantContext, selectionId: string, assigneeUserId: string, dates?: unknown): Promise<ComponentWriteResult> {
     const out = await this.prisma.$transaction(async (tx) => {
       const sel = await this.findSelection(tx, ctx, selectionId);
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
 
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
 
+      const deadline = await datesForAssign(tx, ctx, [selectionId], new Map(dates == null ? [] : [[selectionId, dates]]));
+
       const previous = sel.assignedTo;
       if (previous === assigneeUserId) {
+        if (deadline.on) await saveAssignment(tx, this.audit, ctx, assigneeUserId, deadline.fresh, [], docCase);
         return { result: { selectionId, assignedTo: previous, processStatus: sel.processStatus }, notify: null };
       }
 
@@ -109,6 +116,7 @@ export class ProcessComponentService {
         operation: 'UPDATE',
         payload: { caseId: docCase.id, caseNumber: docCase.caseNumber, selectionId, assignedTo: assigneeUserId, previous },
       });
+      if (deadline.on) await saveAssignment(tx, this.audit, ctx, assigneeUserId, deadline.fresh, [{ id: selectionId, assignedTo: previous }], docCase);
 
       return {
         result: { selectionId, assignedTo: assigneeUserId, processStatus: sel.processStatus },
@@ -141,7 +149,7 @@ export class ProcessComponentService {
    * Concurrent writers queue on the case lock, so the last one wins with a correct `previous`;
    * the single assign keeps its own optimistic guard.
    */
-  async bulkAssign(ctx: TenantContext, caseId: string, selectionIds: string[], assigneeUserId: string): Promise<BulkAssignResult> {
+  async bulkAssign(ctx: TenantContext, caseId: string, selectionIds: string[], assigneeUserId: string, dates: Map<string, unknown> = new Map()): Promise<BulkAssignResult> {
     const out = await this.prisma.$transaction(async (tx) => {
       const docCase = await this.lockCase(tx, ctx, caseId);
       const ids = Prisma.join(selectionIds.map(id => Prisma.sql`${id}::uuid`));
@@ -154,6 +162,7 @@ export class ProcessComponentService {
       const plan = planBulkAssign(selectionIds, rows, caseAssignBlock(docCase.status, docCase.processHandoffState), assigneeUserId);
       if (plan.rejected.length) throw new BulkAssignRejectedError(plan.rejected);
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
+      const deadline = await datesForAssign(tx, ctx, selectionIds, dates, true);
 
       const changed = plan.changed.length;
       if (changed > 0) {
@@ -177,6 +186,7 @@ export class ProcessComponentService {
           },
         });
       }
+      if (deadline.on) await saveAssignment(tx, this.audit, ctx, assigneeUserId, deadline.fresh, plan.changed, docCase);
       return { caseNumber: docCase.caseNumber, changed, unchanged: plan.unchanged.length };
     });
 

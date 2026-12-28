@@ -26,6 +26,14 @@ function text(v: unknown, field: string): string | undefined {
   if (typeof v !== 'string') throw new ValidationError(`${field} must be text.`);
   return v;
 }
+/** New dates of several components: one entry each, only for components of this request. */
+function datesById(v: unknown, ids: string[]): Map<string, unknown> {
+  if (v === undefined || v === null) return new Map();
+  if (!Array.isArray(v)) throw new ValidationError('dates must be a list.');
+  const byId = new Map(v.map(d => [uuid(d?.selectionId, 'Invalid component id.'), d as unknown]));
+  if (byId.size !== v.length || [...byId.keys()].some(id => !ids.includes(id))) throw new ValidationError('Send dates once for each selected component.');
+  return byId;
+}
 /** app.ts refuses unusable values; these only default and cap. */
 const pageOf = (v: unknown) => Math.max(1, Math.trunc(Number(v)) || 1);
 const pageSizeOf = (v: unknown) => Math.min(100, Math.max(1, Math.trunc(Number(v)) || 50));
@@ -129,7 +137,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const selectionId = uuid(req.params.selectionId, 'Invalid component id.');
         const assignee = uuid(req.body.assigneeUserId, 'assigneeUserId must be a valid uuid.');
-        res.json({ success: true, data: await components.assign({ tenantId, userId }, selectionId, assignee) });
+        res.json({ success: true, data: await components.assign({ tenantId, userId }, selectionId, assignee, req.body.dates) });
       } catch (err) { next(err); }
     });
 
@@ -139,12 +147,12 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const caseId = uuid(req.params.caseId, 'Invalid case id.');
-        const { selectionIds, assigneeUserId } = req.body as { selectionIds?: unknown; assigneeUserId?: unknown };
+        const { selectionIds, assigneeUserId, dates } = req.body as { selectionIds?: unknown; assigneeUserId?: unknown; dates?: unknown };
         if (!Array.isArray(selectionIds) || selectionIds.length === 0) throw new ValidationError('Select at least one component.');
         if (selectionIds.length > MAX_BULK_COMPONENTS) throw new ValidationError(`Select at most ${MAX_BULK_COMPONENTS} components.`);
         const ids = selectionIds.map(id => uuid(id, 'Invalid component id.'));
         const assignee = uuid(assigneeUserId, 'assigneeUserId must be a valid uuid.');
-        res.json({ success: true, data: await components.bulkAssign({ tenantId, userId }, caseId, ids, assignee) });
+        res.json({ success: true, data: await components.bulkAssign({ tenantId, userId }, caseId, ids, assignee, datesById(dates, ids)) });
       } catch (err) { next(err); }
     });
 
