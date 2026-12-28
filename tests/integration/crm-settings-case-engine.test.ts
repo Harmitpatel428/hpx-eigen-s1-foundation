@@ -280,7 +280,11 @@ describe('component deadlines', () => {
   it('says whether this firm has them switched on; nothing here can switch them', async () => {
     const on = async (admin: { token: string }) => (await req('GET', '/api/v1/settings/crm', { token: admin.token })).body.deadlinesOn;
     expect([await on(adminC), await on(adminB)]).toEqual([false, false]);
-    await prisma.tenantSettings.update({ where: { tenantId: tenantC }, data: { deadlinesSince: new Date('2027-01-04T00:00:00Z') } });
+    const [keeper, deputy, administrator] = [await makeUser(tenantC), await makeUser(tenantC), await makeUser(tenantC)];
+    await prisma.tenantSettings.update({
+      where: { tenantId: tenantC },
+      data: { deadlinesSince: new Date('2027-01-04T00:00:00Z'), keeperId: keeper.id, deputyId: deputy.id, administratorId: administrator.id },
+    });
     expect([await on(adminC), await on(adminB)]).toEqual([true, false]);
   });
 });

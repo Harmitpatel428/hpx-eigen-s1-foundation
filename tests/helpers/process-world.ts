@@ -106,18 +106,33 @@ export async function stopServer() {
 export const MANAGER_PERMS = ['process:view', 'process:case:view-all', 'process:assign', 'process:assignable', 'process:requirement:annotate'];
 export const EXEC_PERMS = ['process:view', 'process:assignable', 'process:requirement:annotate'];
 
+export const STAND_IN_PERMS = ['process:view', 'process:case:view-all', 'process:assign', 'doc:view', 'doc:case:view-all'];
+
+/** Deadlines on, with the three people behind them and the holidays of every year near today confirmed. */
+export async function switchOn(tenantId: string, since: Date) {
+  const [keeper, deputy, administrator] = [await mkUser(tenantId, STAND_IN_PERMS), await mkUser(tenantId, STAND_IN_PERMS), await mkUser(tenantId, [...STAND_IN_PERMS, 'role:manage'])];
+  await prisma.tenantSettings.create({
+    data: { tenantId, deadlinesSince: since, keeperId: keeper.user.id, deputyId: deputy.user.id, administratorId: administrator.user.id },
+  });
+  await prisma.holidayYear.createMany({
+    data: Array.from({ length: 16 }, (_, i) => ({ tenantId, year: 2020 + i, confirmedBy: administrator.user.id })),
+  });
+  return { keeper, deputy, administrator };
+}
+
 /** One Window case (TRANSFERRED_TO_PROCESS + ACCEPTED) with components A/B, selections selA/selB and requirements. */
 export async function seedWorld(opts: { deadlinesSince?: Date } = {}) {
   const tenantId = uid();
   trackedTenants.push(tenantId);
   await prisma.tenant.create({ data: { id: tenantId, name: `comp-${tenantId.slice(0, 8)}` } });
-  if (opts.deadlinesSince) await prisma.tenantSettings.create({ data: { tenantId, deadlinesSince: opts.deadlinesSince } });
 
   const manager = await mkUser(tenantId, MANAGER_PERMS);
   const execA = await mkUser(tenantId, EXEC_PERMS);
   const execB = await mkUser(tenantId, EXEC_PERMS);
   const assignableNoView = await mkUser(tenantId, ['process:assignable']);
   const orgAdmin = await mkUser(tenantId, [...MANAGER_PERMS], true);
+
+  const trio = opts.deadlinesSince ? await switchOn(tenantId, opts.deadlinesSince) : null;
 
   const lead = await prisma.lead.create({ data: { tenantId, firstName: 'L', lastName: uid().slice(0, 6) } });
   const docCase = await prisma.docCase.create({
@@ -163,6 +178,7 @@ export async function seedWorld(opts: { deadlinesSince?: Date } = {}) {
   return {
     tenantId, caseId, caseType, compA, compB, assignment,
     manager, execA, execB, assignableNoView, orgAdmin,
+    keeper: trio?.keeper ?? manager, deputy: trio?.deputy ?? manager, administrator: trio?.administrator ?? manager,
     selA: selA.id, selB: selB.id,
     reqShared: reqShared.id, reqAOnly: reqAOnly.id, reqManual: reqManual.id,
   };

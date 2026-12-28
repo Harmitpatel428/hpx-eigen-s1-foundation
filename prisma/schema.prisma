@@ -324,6 +324,18 @@ model User {
   acceptedInvitations UserInvitation[]     @relation("AcceptedBy")
   deadlinesSet        ComponentDeadline[]
   deadlineEvents      ComponentDeadlineEvent[]
+  keeperOf            TenantSettings[]     @relation("Keeper")
+  deputyOf            TenantSettings[]     @relation("Deputy")
+  administratorOf     TenantSettings[]     @relation("DeadlineAdministrator")
+  componentsAssigned  DocCasePolicyComponent[]
+  casesProcessed      DocCase[]
+  componentsHeld      ComponentHold[]      @relation("Holder")
+  moreDaysAsked       ComponentHold[]      @relation("MoreDays")
+  passedOver          ComponentPassedOver[]
+  away                UserAway[]           @relation("Away")
+  awaySet             UserAway[]           @relation("AwaySetBy")
+  yearsConfirmed      HolidayYear[]
+  dayChecks           DeadlineDayCheck[]
 
   @@unique([tenantId, email])
   @@unique([tenantId, id]) // so that another table can point at a person of its own firm only
@@ -1386,6 +1398,7 @@ model DocCase {
   lastInternalChangeAt       DateTime?
 
   tenant    Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  processAssignee User?          @relation(fields: [tenantId, processAssignedTo], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
   lead      Lead                 @relation(fields: [leadId], references: [id], onDelete: Restrict)
   preset    DocPreset?           @relation(fields: [presetId], references: [id], onDelete: SetNull)
   documents DocCaseDocument[]
@@ -1674,7 +1687,7 @@ model DocCasePolicyComponent {
   // Non-null means later preset edits are NOT applied retroactively; a revived
   // selection resets it to null so current presets materialize again.
   documentsMaterializedAt DateTime?
-  // Process component assignment. assignedTo is a bare uuid (no relation), like processAssignedTo.
+  // Process component assignment. assignedTo can only be a person of the same firm, like processAssignedTo.
   assignedTo         String?   @db.Uuid
   assignedAt         DateTime?
   assignedBy         String?   @db.Uuid
@@ -1689,8 +1702,11 @@ model DocCasePolicyComponent {
   component          CaseTypeComponent       @relation(fields: [componentId], references: [id], onDelete: Restrict)
   generatedDocuments DocCaseDocument[]
   documentSources    DocCaseDocumentComponentSource[]
+  assignee           User?                   @relation(fields: [tenantId, assignedTo], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
   deadlines          ComponentDeadline[]
   deadlineEvents     ComponentDeadlineEvent[]
+  hold               ComponentHold?
+  passedOver         ComponentPassedOver[]
 
   @@unique([tenantId, policyAssignmentId, componentId])
   @@unique([tenantId, id])
@@ -1736,6 +1752,89 @@ model ComponentDeadlineEvent {
   actor     User?                  @relation(fields: [tenantId, actorUserId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([tenantId, selectionId, createdAt])
+}
+
+/// Who holds a component and what they were asked, as last saved: `settledTo` says until when it is worked out
+/// (src/domain/holder.ts). No row: nothing has happened yet. Every change also stands in the history.
+model ComponentHold {
+  tenantId    String    @db.Uuid
+  selectionId String    @db.Uuid
+  holderId    String?   @db.Uuid
+  since       DateTime
+  answerBy    DateTime?
+  answeredOn  DateTime? @db.Date
+  idle        Int       @default(0) // next steps in a row without a new paper
+  papers      Int       @default(0) // papers received when the last next step was given
+  settledTo   DateTime
+  acceptedAt  DateTime? // "I have it", by the present assignee
+  stepText    String?
+  stepDay     DateTime? @db.Date
+  stepOn      DateTime? @db.Date
+  // "Ask for more days", open while askNo is null
+  askDay      DateTime? @db.Date
+  askReason   String?
+  askBy       String?   @db.Uuid
+  askAt       DateTime?
+  askNo       String?
+
+  selection DocCasePolicyComponent @relation(fields: [tenantId, selectionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  holder    User?                  @relation("Holder", fields: [tenantId, holderId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  asker     User?                  @relation("MoreDays", fields: [tenantId, askBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([tenantId, selectionId])
+}
+
+/// Let an ask run out on this component; the row goes once they act on it.
+model ComponentPassedOver {
+  tenantId    String @db.Uuid
+  selectionId String @db.Uuid
+  userId      String @db.Uuid
+
+  selection DocCasePolicyComponent @relation(fields: [tenantId, selectionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  user      User                   @relation(fields: [tenantId, userId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([tenantId, selectionId, userId])
+}
+
+/// Leave. Both days included.
+model UserAway {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  userId    String   @db.Uuid
+  from      DateTime @db.Date
+  to        DateTime @db.Date
+  setBy     String   @db.Uuid
+  createdAt DateTime @default(now())
+
+  user   User @relation("Away", fields: [tenantId, userId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  setter User @relation("AwaySetBy", fields: [tenantId, setBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([tenantId, to])
+}
+
+/// A year whose holiday list somebody confirmed as complete.
+model HolidayYear {
+  tenantId    String   @db.Uuid
+  year        Int
+  confirmedBy String   @db.Uuid
+  confirmedAt DateTime @default(now())
+
+  confirmer User @relation(fields: [tenantId, confirmedBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([tenantId, year])
+}
+
+/// Who closed the daily list of which day, the last time that day. Each closing stands in the activity log.
+model DeadlineDayCheck {
+  tenantId String   @db.Uuid
+  day      DateTime @db.Date
+  closedBy String   @db.Uuid
+  closedAt DateTime @default(now())
+  lines    Int
+
+  closer User @relation(fields: [tenantId, closedBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([tenantId, day])
 }
 
 enum ComponentProcessStatus {
@@ -1956,8 +2055,17 @@ model TenantSettings {
   portalLanguage        String   @default("en") // 'en' | 'hi'
   // The day this firm switched component deadlines on; NULL = off, and nothing changes for the firm.
   deadlinesSince        DateTime? @db.Date
+  // Three different people who see every case in both departments (checks in migration 20261230000000).
+  keeperId              String?  @db.Uuid
+  deputyId              String?  @db.Uuid
+  administratorId       String?  @db.Uuid
+  suggestedSafetyDays   Int      @default(5)
+  minimumSafetyDays     Int      @default(3)
 
-  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant        Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  keeper        User?  @relation("Keeper", fields: [tenantId, keeperId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  deputy        User?  @relation("Deputy", fields: [tenantId, deputyId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  administrator User?  @relation("DeadlineAdministrator", fields: [tenantId, administratorId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
 }
 
 // Where a firm's portal lives: "v4ub" is /p/v4ub, "track.v4ub.com" is a domain of its own.

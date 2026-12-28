@@ -4,7 +4,7 @@ import { suggestProposed } from '../../src/domain/deadline';
 import { today as indiaToday } from '../../src/domain/billing';
 import { addCalendarDays, toKey } from '../../src/services/case-planning.dates';
 import { DocumentationService } from '../../src/services/documentation.service';
-import { assignUrl, EXEC_PERMS, get, mkUser, patch, post, prisma, sel, seedWorld, startServer, stopServer } from '../helpers/process-world';
+import { assignUrl, EXEC_PERMS, get, mkUser, patch, post, prisma, sel, seedWorld, switchOn, startServer, stopServer } from '../helpers/process-world';
 
 beforeAll(startServer, 30_000);
 afterAll(stopServer, 60_000);
@@ -71,7 +71,7 @@ describe('assign one component, firm switched on', () => {
     const w = await seedWorld();
     await post(assignUrl(w.selA), w.manager.token, { assigneeUserId: w.execA.user.id });
     const { assignedAt } = await sel(w.selA);
-    await prisma.tenantSettings.create({ data: { tenantId: w.tenantId, deadlinesSince: today } });
+    await switchOn(w.tenantId, today);
     expect((await give(w)).status).toBe(200);
     expect((await sel(w.selA)).assignedAt).toEqual(assignedAt);
     expect(await lines(w)).toMatchObject([{ kind: 'DATED' }]);
@@ -179,7 +179,7 @@ describe('assign several, firm switched on', () => {
   it('dates one whose person stays the same', async () => {
     const w = await seedWorld();
     await post(assignUrl(w.selA), w.manager.token, { assigneeUserId: w.execA.user.id });
-    await prisma.tenantSettings.create({ data: { tenantId: w.tenantId, deadlinesSince: today } });
+    await switchOn(w.tenantId, today);
     const r = await several(w, [{ selectionId: w.selA, ...dates() }], [w.selA]);
     expect([r.status, r.body.data.changed]).toEqual([200, 0]);
     expect(await lines(w)).toMatchObject([{ kind: 'DATED' }]);
