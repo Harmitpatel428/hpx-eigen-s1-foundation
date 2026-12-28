@@ -378,14 +378,18 @@ export class ProcessHandoffService {
         }))
       : null;
     const { documents, policyAssignments, ...rest } = docCase;
+    const [shapedPolicies, deadlines] = await Promise.all([
+      loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId),
+      withDeadlines ? caseDeadlines(this.prisma, ctx.tenantId, policyAssignments.flatMap(pa => pa.components.map(c => c.id))) : null,
+    ]);
     return {
       ...rest,
       documents: shapeDocuments(documents),
-      policyAssignments: await loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId),
+      policyAssignments: shapedPolicies,
       assignedUser: assigneeShape(assignee),
       processHandoffByName: handoffBy ? nameOf(handoffBy) : null,
       ownerEligible,
-      deadlines: withDeadlines ? await caseDeadlines(this.prisma, ctx.tenantId, policyAssignments.flatMap(pa => pa.components.map(c => c.id))) : null,
+      deadlines,
     };
   }
 
