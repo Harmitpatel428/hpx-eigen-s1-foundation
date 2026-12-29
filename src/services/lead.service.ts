@@ -2,6 +2,7 @@ import { PrismaClient, Prisma, LeadStatus, LeadSource, LeadStage, LeadPriority, 
 import { AuditService } from './audit.service';
 import { NotificationService } from './notification.service';
 import { PhoneService } from './phone.service';
+import { keepHolders } from './component-holder.service';
 import { PURGEABLE_LEAD } from './recycle-bin-cleanup.service';
 import { phoneSearchCondition } from '../utils/phone-search.util';
 import { ValidationError, BusinessRuleViolationError, AppException, RetryTag, ResourceNotFoundError } from '../types/exceptions';
@@ -482,7 +483,7 @@ export class LeadService {
     const ownerChanged = input.ownerId !== undefined && input.ownerId !== (beforeLead as any).ownerId;
     const stageChanged = input.stage !== undefined && input.stage !== (beforeLead as any).stage;
 
-    const lead = await this.prisma.$transaction(async (tx) => {
+    const lead = await this.prisma.$transaction((tx) => keepHolders(tx, ctx, { leadIds: ownerChanged ? [leadId] : [] }, async () => {
       // Follow-up date first: the single writer locks the Lead row and decides "changed" by calendar
       // day against the LOCKED row (so a re-sent same date never cancels the open task). It takes the
       // NEW stage so the stage invariant is decided against what this update writes.
@@ -636,7 +637,7 @@ export class LeadService {
       }
 
       return updated;
-    });
+    }));
 
     return this.getLeadWithTags(ctx, lead.id);
   }
@@ -1094,7 +1095,7 @@ export class LeadService {
       // Adding a lock here would risk deadlock and violates the intent of manual override.
       // Evaluated alternatives: SELECT FOR UPDATE (adds lock contention), optimistic versioning
       // (requires schema change), advisory lock (wrong scope — MANUAL has no department). No change warranted.
-      await this.prisma.$transaction(async (tx) => {
+      await this.prisma.$transaction((tx) => keepHolders(tx, ctx, { leadIds: uniqueLeadIds }, async () => {
         // Validate target employee within the transaction (eliminates TOCTOU on user status)
         const target = await (tx as any).user.findFirst({
           where: { id: input.userId, tenantId: ctx.tenantId, deletedAt: null, status: UserStatus.ACTIVE },
@@ -1131,7 +1132,7 @@ export class LeadService {
           operation: 'UPDATE',
           payload: { mode: 'MANUAL', targetUserId: input.userId, count },
         });
-      }, { timeout: 30000 });
+      }), { timeout: 30000 });
 
       // Notifications are fire-and-forget and must NOT be inside the transaction
       if (input.userId !== ctx.userId) {
@@ -1155,7 +1156,7 @@ export class LeadService {
     // without an extra DB round-trip
     let capturedAssignments: Array<{ leadId: string; assigneeId: string }> = [];
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction((tx) => keepHolders(tx, ctx, { leadIds: uniqueLeadIds }, async () => {
       // Advisory lock per tenant+department — serializes concurrent auto-assigns for the
       // same scope without blocking unrelated tenants or departments.
       // ponytail: FNV-1a 32-bit hash; collision would only cause unnecessary serialization, never data corruption
@@ -1197,7 +1198,7 @@ export class LeadService {
         operation: 'UPDATE',
         payload: { mode: 'AUTO', departmentId: input.departmentId, count },
       });
-    }, { timeout: 30000 });
+    }), { timeout: 30000 });
 
     // Notifications after commit — built from captured assignments, no extra DB query
     const countsPerAssignee: Record<string, number> = {};

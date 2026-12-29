@@ -202,6 +202,7 @@ export function act(f: HoldFacts, h: Hold, a: HoldAct, cal: PlanningCalendar): S
     }
   }
   repickInto(f, p, hold, a.at.getTime(), a.kind === 'GIVE' ? 'GIVEN' : why, changes);
+  if (a.kind === 'STEP' && hold.holderId === a.by && h.holderId !== a.by && !p.early(day)) hold.idle = 1; // the step that brought them in is their first
   if (a.kind === 'GIVE' && a.by !== a.to && hold.holderId === a.to) {
     if (p.place(day) === 0) hold.answeredOn = null;
     askAssignee(f, p, hold, a.at.getTime());

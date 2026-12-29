@@ -23,7 +23,7 @@ type W = Awaited<ReturnType<typeof seedWorld>>;
 
 const rows = (w: W, selectionId = w.selA) => prisma.componentDeadline.findMany({ where: { tenantId: w.tenantId, selectionId } });
 const lines = (w: W, selectionId = w.selA) =>
-  prisma.componentDeadlineEvent.findMany({ where: { tenantId: w.tenantId, selectionId }, orderBy: { createdAt: 'asc' } });
+  prisma.componentDeadlineEvent.findMany({ where: { tenantId: w.tenantId, selectionId, kind: { not: 'HOLDER_CHANGED' } }, orderBy: { createdAt: 'asc' } });
 const audits = (w: W, eventType: string) => prisma.auditLog.findMany({ where: { tenantId: w.tenantId, eventType } });
 const give = (w: W, over: object = {}, token = w.manager.token) =>
   post(assignUrl(w.selA), token, { assigneeUserId: w.execA.user.id, dates: dates(), ...over });
@@ -311,7 +311,8 @@ describe('the history', () => {
     await patch(`/components/${w.selA}/deadline`, w.manager.token, { version: 1, reason: 'late', proposedDate: dates(50).proposedDate });
     const r = await history(w);
     expect(r.status).toBe(200);
-    expect(r.body.data).toEqual([
+    expect(r.body.data.filter((l: { kind: string }) => l.kind === 'HOLDER_CHANGED')[0]).toMatchObject({ toName: 'Ravi Kumar', fromName: 'Meera Shah', who: 'Meera Shah', why: 'GIVEN' });
+    expect(r.body.data.filter((l: { kind: string }) => l.kind !== 'HOLDER_CHANGED')).toEqual([
       { id: expect.any(String), at: expect.any(String), kind: 'PROPOSED_CHANGED', who: 'Meera Shah', toName: null, fromName: null, reason: 'late',
         actualDate: inDays(60), proposedDate: dates(50).proposedDate, before: { actualDate: inDays(60), proposedDate: dates().proposedDate } },
       { id: expect.any(String), at: expect.any(String), kind: 'GIVEN', who: 'Meera Shah', toName: 'Ravi Kumar', fromName: null, ...dates() },
@@ -350,6 +351,7 @@ describe('the case as Process sees it', () => {
     expect(deadlines).toEqual({
       safety: { suggested: 5, minimum: 3 }, today: toKey(today), workingWeekdays: [1, 2, 3, 4, 5, 6], holidays: [{ date: '2030-01-26', name: 'Republic Day' }],
       bySelection: { [w.selA]: { actualDate: inDays(60), proposedDate: dates().proposedDate, version: 1 } },
+      holders: { [w.selA]: expect.objectContaining({ holding: false, accepted: false }), [w.selB]: expect.objectContaining({ holding: true }) },
     });
   });
 

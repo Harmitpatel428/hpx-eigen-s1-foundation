@@ -9,7 +9,12 @@ import { componentAssigneeWhere } from '../utils/process-eligibility.helper';
 import { nextComponentStatus, ComponentAction } from '../domain/component-status';
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
-import { changeDates, datesForAssign, deadlineHistory, saveAssignment, type DeadlineView } from './component-deadline.service';
+import { addHistory, calendarFor, changeDates, datesForAssign, deadlineHistory, NOT_ON, readDay, readText, saveAssignment, wrong } from './component-deadline.service';
+import { Before, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, NO_REQUEST, Recorded, recordActs, settleBefore } from './component-holder.service';
+import { dmy, proposedError } from '../domain/deadline';
+import { stepError } from '../domain/holder';
+import { today as indiaToday } from '../domain/billing';
+import { toKey } from './case-planning.dates';
 import { ComponentAssignee, loadComponentAssignees, assigneeDisplayName } from '../utils/policy-assignment-shape';
 import { handedToProcessWhere } from '../utils/process-case-visibility.helper';
 
@@ -29,6 +34,9 @@ export type MyComponentRow = {
   processStatus: ComponentProcessStatus;
   case: { id: string; caseNumber: string | null; company: string | null; frozen: boolean };
   requirementStatuses: (ProcessRequirementStatus | null)[];
+  /** Only while the firm has deadlines on. */
+  deadline?: DeadlineView | null;
+  holder?: HoldView | null;
 };
 
 export type ComponentDetail = {
@@ -49,6 +57,10 @@ export type ComponentDetail = {
     sharedWith: { componentName: string; assigneeName: string | null }[];
     file: { id: string; uploadedAt: Date } | null;
   }[];
+  /** Only while the firm has deadlines on. */
+  deadline?: DeadlineView | null;
+  holder?: HoldView | null;
+  calendar?: Awaited<ReturnType<typeof calendarFor>>;
 };
 
 const CASE_SELECT = {
@@ -86,20 +98,21 @@ export class ProcessComponentService {
     const out = await this.prisma.$transaction(async (tx) => {
       const sel = await this.findSelection(tx, ctx, selectionId);
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
+      const before = await settleBefore(tx, ctx, [selectionId]);
 
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
 
-      const deadline = await datesForAssign(tx, ctx, [selectionId], new Map(dates == null ? [] : [[selectionId, dates]]));
+      const fresh = await datesForAssign(tx, ctx, before, [selectionId], new Map(dates == null ? [] : [[selectionId, dates]]));
 
       const previous = sel.assignedTo;
       if (previous === assigneeUserId) {
-        if (deadline.on) await saveAssignment(tx, this.audit, ctx, assigneeUserId, deadline.fresh, [], docCase);
+        await this.saveGiven(tx, ctx, before, assigneeUserId, fresh, [], docCase);
         return { result: { selectionId, assignedTo: previous, processStatus: sel.processStatus }, notify: null };
       }
 
       const upd = await tx.docCasePolicyComponent.updateMany({
         where: { id: selectionId, tenantId: ctx.tenantId, deletedAt: null, assignedTo: previous },
-        data: { assignedTo: assigneeUserId, assignedAt: new Date(), assignedBy: ctx.userId },
+        data: { assignedTo: assigneeUserId, assignedAt: before?.now ?? new Date(), assignedBy: ctx.userId },
       });
       if (upd.count === 0) throw new ConflictError();
 
@@ -116,7 +129,7 @@ export class ProcessComponentService {
         operation: 'UPDATE',
         payload: { caseId: docCase.id, caseNumber: docCase.caseNumber, selectionId, assignedTo: assigneeUserId, previous },
       });
-      if (deadline.on) await saveAssignment(tx, this.audit, ctx, assigneeUserId, deadline.fresh, [{ id: selectionId, assignedTo: previous }], docCase);
+      await this.saveGiven(tx, ctx, before, assigneeUserId, fresh, [{ id: selectionId, assignedTo: previous }], docCase);
 
       return {
         result: { selectionId, assignedTo: assigneeUserId, processStatus: sel.processStatus },
@@ -152,6 +165,7 @@ export class ProcessComponentService {
   async bulkAssign(ctx: TenantContext, caseId: string, selectionIds: string[], assigneeUserId: string, dates: Map<string, unknown> = new Map()): Promise<BulkAssignResult> {
     const out = await this.prisma.$transaction(async (tx) => {
       const docCase = await this.lockCase(tx, ctx, caseId);
+      const before = await settleBefore(tx, ctx, selectionIds);
       const ids = Prisma.join(selectionIds.map(id => Prisma.sql`${id}::uuid`));
       const rows = await tx.$queryRaw<Array<{ id: string; assignedTo: string | null }>>`
         SELECT pc.id, pc."assignedTo" FROM "DocCasePolicyComponent" pc
@@ -162,13 +176,13 @@ export class ProcessComponentService {
       const plan = planBulkAssign(selectionIds, rows, caseAssignBlock(docCase.status, docCase.processHandoffState), assigneeUserId);
       if (plan.rejected.length) throw new BulkAssignRejectedError(plan.rejected);
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
-      const deadline = await datesForAssign(tx, ctx, selectionIds, dates, true);
+      const fresh = await datesForAssign(tx, ctx, before, selectionIds, dates, true);
 
       const changed = plan.changed.length;
       if (changed > 0) {
         await tx.docCasePolicyComponent.updateMany({
           where: { id: { in: plan.changed.map(r => r.id) }, tenantId: ctx.tenantId },
-          data: { assignedTo: assigneeUserId, assignedAt: new Date(), assignedBy: ctx.userId },
+          data: { assignedTo: assigneeUserId, assignedAt: before?.now ?? new Date(), assignedBy: ctx.userId },
         });
         await tx.docCaseEvent.createMany({
           data: plan.changed.map(r => ({
@@ -186,7 +200,7 @@ export class ProcessComponentService {
           },
         });
       }
-      if (deadline.on) await saveAssignment(tx, this.audit, ctx, assigneeUserId, deadline.fresh, plan.changed, docCase);
+      await this.saveGiven(tx, ctx, before, assigneeUserId, fresh, plan.changed, docCase);
       return { caseNumber: docCase.caseNumber, changed, unchanged: plan.unchanged.length };
     });
 
@@ -204,6 +218,20 @@ export class ProcessComponentService {
       } catch { /* notifications are best-effort */ }
     }
     return { caseId, assignedTo: assigneeUserId, changed: out.changed, unchanged: out.unchanged };
+  }
+
+  /** Dates, history and Holder of an assignment. Nothing to do while the firm has deadlines off. */
+  private async saveGiven(
+    tx: Prisma.TransactionClient, ctx: TenantContext, before: Before | null, to: string,
+    fresh: Awaited<ReturnType<typeof datesForAssign>>, changed: { id: string; assignedTo: string | null }[], docCase: { id: string; caseNumber: string | null },
+  ) {
+    if (!before) return;
+    await saveAssignment(tx, this.audit, ctx, to, fresh, changed, docCase, before.now);
+    const by = { by: ctx.userId, at: before.now };
+    await recordActs(tx, ctx, before, new Map<string, Recorded>([
+      ...[...fresh.keys()].map((id): [string, Recorded] => [id, { act: { kind: 'ANSWER', ...by }, patch: NO_REQUEST }]),
+      ...changed.map((c): [string, Recorded] => [c.id, { act: { kind: 'GIVE', to, ...by }, patch: { ...NO_REQUEST, stepText: null, stepOn: null, acceptedAt: to === ctx.userId ? before.now : null } }]),
+    ]));
   }
 
   /** Same rule as the picker (GET /process/assignees?pool=component). */
@@ -249,21 +277,138 @@ export class ProcessComponentService {
     return docCase;
   }
 
-  /** Move a component's Proposed Date, or both dates when the government moved its own. Window only. */
-  async changeDates(ctx: TenantContext, selectionId: string, body: Record<string, unknown>): Promise<DeadlineView> {
+  /**
+   * For the dates and the answers: the component still has to be filed, its case is locked and what happened until now
+   * is worked out. A case that is not in Process now is open only to who sees every Documentation case.
+   */
+  private async openComponent(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, documentation: boolean): Promise<{ docCase: { id: string; caseNumber: string | null }; before: Before; row: HoldRow }> {
+    const sel = await this.findSelection(tx, ctx, selectionId);
+    const docCase = await this.lockCase(tx, ctx, sel.caseId);
+    const before = await settleBefore(tx, ctx, [selectionId]);
+    const block = caseAssignBlock(docCase.status, docCase.processHandoffState);
+    if (block && !documentation) {
+      const handed = await tx.docCase.count({ where: { id: docCase.id, tenantId: ctx.tenantId, AND: [handedToProcessWhere] } });
+      if (!handed) throw new ResourceNotFoundError();
+      throw new BusinessRuleViolationError('Components can only be changed while the case is being processed.');
+    }
+    if (!before) throw new BusinessRuleViolationError(NOT_ON);
+    const row = before.settled.get(selectionId)!;
+    if (!row.open) throw new BusinessRuleViolationError(row.processStatus === 'COMPLETED' ? 'This component is finished.' : 'This case is finished.');
+    return { docCase, before, row };
+  }
+
+  /** Move a component's Proposed Date, or both dates when the government moved its own. It answers a request for more days. */
+  async changeDates(ctx: TenantContext, selectionId: string, body: Record<string, unknown>, documentation: boolean): Promise<DeadlineView> {
     return this.prisma.$transaction(async (tx) => {
-      const sel = await this.findSelection(tx, ctx, selectionId);
-      const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
-      return changeDates(tx, this.audit, ctx, selectionId, body, docCase);
+      const { docCase, before } = await this.openComponent(tx, ctx, selectionId, documentation);
+      const view = await changeDates(tx, this.audit, ctx, before, selectionId, body, docCase);
+      await recordActs(tx, ctx, before, new Map([[selectionId, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now }, patch: NO_REQUEST }]]));
+      return view;
     });
   }
 
+  /** The first dates of a component that is given to nobody yet, also while the case is in Documentation. */
+  async firstDates(ctx: TenantContext, selectionId: string, body: Record<string, unknown>, documentation: boolean): Promise<HoldView & { deadline: DeadlineView }> {
+    return this.prisma.$transaction(async (tx) => {
+      const { docCase, before, row } = await this.openComponent(tx, ctx, selectionId, documentation);
+      const fresh = await datesForAssign(tx, ctx, before, [selectionId], new Map([[selectionId, body]]));
+      await this.saveGiven(tx, ctx, before, row.assignedTo ?? ctx.userId, fresh, [], docCase);
+      const board = (await loadBoard(tx, ctx.tenantId, [selectionId], { userId: ctx.userId, viewAll: true }, before.now))!;
+      return { ...board.holders[selectionId]!, deadline: board.dates[selectionId]! };
+    });
+  }
+
+  /** One answer: its line in the history, the Holder it leads to, and what the reader sees after it. */
+  private async answer(
+    tx: Prisma.TransactionClient, ctx: TenantContext, before: Before, selectionId: string, viewAll: boolean,
+    line: Pick<Parameters<typeof addHistory>[2][number], 'kind' | 'payload'>, done: Recorded,
+  ): Promise<HoldView> {
+    await addHistory(tx, ctx, [{ selectionId, round: before.settled.get(selectionId)!.round ?? 1, ...line }], before.now);
+    await recordActs(tx, ctx, before, new Map([[selectionId, done]]));
+    return this.viewNow(tx, ctx, before, selectionId, viewAll);
+  }
+
+  private async viewNow(tx: Prisma.TransactionClient, ctx: TenantContext, before: Before, selectionId: string, viewAll: boolean): Promise<HoldView> {
+    return (await holdViews(tx, ctx.tenantId, [selectionId], { userId: ctx.userId, viewAll }, before.now))[selectionId]!;
+  }
+
+  /** Read under the lock: a page that is still open may belong to who had it before. */
+  private async requireMine(tx: Prisma.TransactionClient, ctx: TenantContext, row: HoldRow) {
+    if (row.assignedTo !== ctx.userId || !(await tx.user.count({ where: { id: ctx.userId, ...componentAssigneeWhere(ctx.tenantId) } }))) throw new ResourceNotFoundError();
+  }
+
+  /** "I have it." Pressed again it changes nothing; pressed late it brings the person back. */
+  async accept(ctx: TenantContext, selectionId: string): Promise<HoldView> {
+    return this.prisma.$transaction(async (tx) => {
+      await this.requireAssignee(tx, ctx, selectionId);
+      const { before, row } = await this.openComponent(tx, ctx, selectionId, false);
+      await this.requireMine(tx, ctx, row);
+      if (row.acceptedAt && row.hold?.holderId === ctx.userId) return this.viewNow(tx, ctx, before, selectionId, false);
+      return this.answer(tx, ctx, before, selectionId, false, { kind: 'ACCEPTED', payload: {} }, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now }, patch: { acceptedAt: before.now } });
+    });
+  }
+
+  /** What happens next, and when. Staff only for their own component, while they are the one who has to act. */
+  async nextStep(ctx: TenantContext, selectionId: string, body: Record<string, unknown>, may: { viewAll: boolean; documentation: boolean }): Promise<HoldView> {
+    return this.prisma.$transaction(async (tx) => {
+      if (!may.viewAll) await this.requireAssignee(tx, ctx, selectionId);
+      const { before, row } = await this.openComponent(tx, ctx, selectionId, may.viewAll && may.documentation);
+      if (!may.viewAll) {
+        await this.requireMine(tx, ctx, row);
+        if (row.hold?.holderId !== ctx.userId) throw new ResourceNotFoundError();
+      }
+      if (row.askDay && !row.askNo) throw new BusinessRuleViolationError('Answer the request for more days first.');
+      const text = readText(body.text, 'text', 'Say what happens next.', 200), day = readDay(body.day, 'day', 'Choose a day.'), today = indiaToday(before.now);
+      const error = stepError(day, { actual: row.actualDate, proposed: row.proposedDate }, today, before.standIns.cal);
+      if (error) throw wrong('day', error);
+      return this.answer(tx, ctx, before, selectionId, may.viewAll, { kind: 'NEXT_STEP', payload: { text, day: toKey(day) } }, {
+        act: { kind: 'STEP', day, newPaper: row.received > (row.papers ?? 0), by: ctx.userId, at: before.now },
+        patch: { stepText: text, stepOn: today, papers: row.received },
+      });
+    });
+  }
+
+  /** The assignee asks for a later Proposed Date. Only a day a manager could save. */
+  async askMoreDays(ctx: TenantContext, selectionId: string, body: Record<string, unknown>): Promise<HoldView> {
+    return this.prisma.$transaction(async (tx) => {
+      await this.requireAssignee(tx, ctx, selectionId);
+      const { before, row } = await this.openComponent(tx, ctx, selectionId, false);
+      await this.requireMine(tx, ctx, row);
+      if (!row.actualDate || !row.proposedDate) throw new BusinessRuleViolationError('This component has no Proposed Date to move.');
+      if (row.askDay && !row.askNo) throw new ConflictError();
+      const { cal, safety } = before.standIns, day = readDay(body.day, 'day', 'Choose a day.');
+      const error = day <= row.proposedDate ? `Choose a day after ${dmy(row.proposedDate)}, the present Proposed Date.` : proposedError(day, row.actualDate, indiaToday(before.now), cal, safety);
+      if (error) throw wrong('day', error);
+      const reason = readText(body.reason, 'reason', 'Give the reason.');
+      return this.answer(tx, ctx, before, selectionId, false, { kind: 'DAYS_ASKED', payload: { day: toKey(day), reason } }, {
+        act: { kind: 'ANSWER', by: ctx.userId, at: before.now }, patch: { askDay: day, askReason: reason, askBy: ctx.userId, askAt: before.now, askNo: null },
+      });
+    });
+  }
+
+  /** No, with its reason; the dates stay. Yes is a new date (changeDates). */
+  async refuseMoreDays(ctx: TenantContext, selectionId: string, body: Record<string, unknown>, may: { viewAll: boolean; documentation: boolean }): Promise<HoldView> {
+    return this.prisma.$transaction(async (tx) => {
+      if (!may.viewAll) throw new ResourceNotFoundError();
+      const { before, row } = await this.openComponent(tx, ctx, selectionId, may.documentation);
+      if (!row.askDay || row.askNo) throw new ConflictError();
+      const reason = readText(body.reason, 'reason', 'Give the reason.');
+      return this.answer(tx, ctx, before, selectionId, true, { kind: 'DAYS_REFUSED', payload: { day: toKey(row.askDay), reason } }, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now }, patch: { askNo: reason } });
+    });
+  }
+
+  /** Before any lock: a component that is not theirs is a plain 404, whatever state it is in. */
+  private async requireAssignee(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string) {
+    const sel = await this.findSelection(tx, ctx, selectionId);
+    if (sel.assignedTo !== ctx.userId) throw new ResourceNotFoundError();
+  }
+
   /** What happened to a component's dates. The route lets managers in only (view-all); every miss is the same 404. */
-  async history(ctx: TenantContext, selectionId: string) {
+  async history(ctx: TenantContext, selectionId: string, documentation: boolean) {
     const sel = await this.prisma.docCasePolicyComponent.findFirst({
       where: {
         id: selectionId, tenantId: ctx.tenantId, deletedAt: null,
-        policyAssignment: { deletedAt: null, case: { deletedAt: null, AND: [handedToProcessWhere] } },
+        policyAssignment: { deletedAt: null, case: { deletedAt: null, ...(documentation ? {} : { AND: [handedToProcessWhere] }) } },
       },
       select: { id: true },
     });
@@ -281,6 +426,7 @@ export class ProcessComponentService {
         if (!mine) throw new ResourceNotFoundError();
       }
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
+      const before = await settleBefore(tx, ctx, [selectionId]);
 
       // Re-read under the lock so we never act on a stale status.
       const cur = await tx.docCasePolicyComponent.findFirst({
@@ -296,7 +442,7 @@ export class ProcessComponentService {
 
       const upd = await tx.docCasePolicyComponent.updateMany({
         where: { id: selectionId, tenantId: ctx.tenantId, deletedAt: null, processStatus: from },
-        data: { processStatus: to, statusChangedAt: new Date() },
+        data: { processStatus: to, statusChangedAt: before?.now ?? new Date() },
       });
       if (upd.count === 0) throw new ConflictError();
 
@@ -313,6 +459,7 @@ export class ProcessComponentService {
         operation: 'UPDATE',
         payload: { caseId: docCase.id, selectionId, from, to },
       });
+      if (before) await recordActs(tx, ctx, before, new Map([[selectionId, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now } }]]));
       return { selectionId, assignedTo: cur.assignedTo, processStatus: to };
     });
   }
@@ -344,6 +491,7 @@ export class ProcessComponentService {
     ]);
     const policyOf = new Map(policies.map(p => [p.id, p]));
     const statusesOf = new Map(required.map(r => [r.id, r.statuses]));
+    const board = await loadBoard(this.prisma, ctx.tenantId, rows.map(r => r.id), { userId: ctx.userId, viewAll: false });
     return rows.flatMap(r => {
       const policy = policyOf.get(r.policyAssignmentId);
       if (!policy) return []; // the case moved on between the questions
@@ -356,6 +504,7 @@ export class ProcessComponentService {
         processStatus: r.processStatus,
         case: { id: c.id, caseNumber: c.caseNumber, company: c.lead.company, frozen: c.processHandoffState === ProcessHandoffState.COMPLETED },
         requirementStatuses: statusesOf.get(r.id) ?? [],
+        ...(board && { deadline: board.dates[r.id] ?? null, holder: board.holders[r.id] ?? null }),
       }];
     });
   }
@@ -398,7 +547,11 @@ export class ProcessComponentService {
     const docs = uniqueDocs(sel.documentSources);
     const userIds = [sel.assignedTo, ...docs.flatMap(d => d.componentSources.map(s => s.policyComponent.assignedTo))]
       .filter((x): x is string => !!x);
-    const assignees = await loadComponentAssignees(this.prisma, ctx.tenantId, userIds);
+    const [assignees, board] = await Promise.all([
+      loadComponentAssignees(this.prisma, ctx.tenantId, userIds),
+      loadBoard(this.prisma, ctx.tenantId, [selectionId], { userId: ctx.userId, viewAll: canViewAll }),
+    ]);
+    const calendar = board && await calendarFor(this.prisma, ctx.tenantId, board.safety);
     const nameOf = (id: string | null) => {
       const a = id ? assignees.get(id) : undefined;
       return a ? assigneeDisplayName(a) : null;
@@ -424,6 +577,7 @@ export class ProcessComponentService {
           .map(pc => ({ componentName: pc.component.name, assigneeName: nameOf(pc.assignedTo) })),
         file: d.uploadedFiles[0] ? { id: d.uploadedFiles[0].id, uploadedAt: d.uploadedFiles[0].createdAt } : null,
       })),
+      ...(board && { deadline: board.dates[selectionId] ?? null, holder: board.holders[selectionId] ?? null, calendar: calendar! }),
     };
   }
 

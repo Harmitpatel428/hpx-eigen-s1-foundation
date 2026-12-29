@@ -24,16 +24,18 @@ type Trio = [keeper: string, deputy: string, administrator: string];
 export type StandIns = { since: Date; trio: Trio; safety: Safety; cal: PlanningCalendar; years: Set<number>; leave: { userId: string; from: Date; to: Date }[]; rights: DeadlineRights; docPeople: Map<string, string> };
 
 type Row = {
-  id: string; caseId: string; open: boolean; inProcess: boolean; processStatus: string;
+  id: string; caseId: string; open: boolean; inProcess: boolean; /** Process has seen the case, now or earlier. */ handed: boolean; processStatus: string;
   assignedTo: string | null; assignedAt: Date | null; createdAt: Date; statusChangedAt: Date | null;
   caseOwner: string | null; docAssignedTo: string | null; caseCreatedAt: Date; leadOwner: string | null;
-  actualDate: Date | null; proposedDate: Date | null; setAt: Date | null; round: number | null;
+  actualDate: Date | null; proposedDate: Date | null; setAt: Date | null; round: number | null; version: number | null;
   received: number; total: number; passedOver: string[];
   settledTo: Date | null; holderId: string | null; since: Date | null; answerBy: Date | null; answeredOn: Date | null; idle: number | null; papers: number | null;
   acceptedAt: Date | null; stepText: string | null; stepDay: Date | null; stepOn: Date | null;
   askDay: Date | null; askReason: string | null; askBy: string | null; askAt: Date | null; askNo: string | null;
 };
 export type HoldRow = Row & { facts: HoldFacts; hold: Hold | null; changes: HoldChange[] };
+/** No source and no reason: staff can get this answer, and a manager's own words are for the history. */
+export type DeadlineView = { actualDate: string; proposedDate: string | null; version: number };
 export type HoldView = {
   holderName: string | null; holding: boolean; answerBy: string | null; accepted: boolean;
   ask: { day: string; reason: string; byName: string | null; answererName: string | null } | null;
@@ -42,7 +44,8 @@ export type HoldView = {
 };
 /** Columns an act sets besides the Holder itself. */
 type Patch = Partial<Pick<Prisma.ComponentHoldUncheckedUpdateInput, 'acceptedAt' | 'stepText' | 'stepOn' | 'papers' | 'askDay' | 'askReason' | 'askBy' | 'askAt' | 'askNo'>>;
-export type Recorded = { act: HoldAct; patch?: Patch };
+/** An act, and what it sets besides the Holder; null when only the people around the component changed. */
+export type Recorded = { act: HoldAct; patch?: Patch } | null;
 export type Before = { now: Date; standIns: StandIns; settled: Map<string, HoldRow> };
 
 export const NO_REQUEST: Patch = { askDay: null, askReason: null, askBy: null, askAt: null, askNo: null };
@@ -96,6 +99,7 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
   return db.$queryRaw<Row[]>`
     WITH parts AS (
       SELECT pc.id, pc."caseId", (${OPEN}) AS open, (c.status = 'TRANSFERRED_TO_PROCESS' AND c."processHandoffState" = 'ACCEPTED') AS "inProcess",
+        (c.status IN ('PENDING_PROCESS_REVIEW', 'TRANSFERRED_TO_PROCESS', 'RETURNED_TO_DOCUMENTATION') OR c."processHandoffState" <> 'NONE' OR c."transferredAt" IS NOT NULL) AS handed,
         pc."processStatus"::text AS "processStatus", pc."assignedTo", pc."assignedAt", pc."createdAt", pc."statusChangedAt",
         c."processAssignedTo" AS "caseOwner", c."assignedTo" AS "docAssignedTo", c."createdAt" AS "caseCreatedAt", l."ownerId" AS "leadOwner"
       FROM "DocCasePolicyComponent" pc
@@ -111,7 +115,7 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
     ), passed AS (
       SELECT "selectionId" AS id, array_agg("userId"::text) AS who FROM "ComponentPassedOver" WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" IN (SELECT id FROM parts) GROUP BY "selectionId"
     )
-    SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.round, COALESCE(docs.received, 0) AS received, COALESCE(docs.total, 0) AS total,
+    SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.round, dl.version, COALESCE(docs.received, 0) AS received, COALESCE(docs.total, 0) AS total,
       COALESCE(passed.who, '{}') AS "passedOver", h."settledTo", h."holderId", h.since, h."answerBy", h."answeredOn", h.idle, h.papers, h."acceptedAt",
       h."stepText", h."stepDay", h."stepOn", h."askDay", h."askReason", h."askBy", h."askAt", h."askNo"
     FROM parts
@@ -186,11 +190,14 @@ async function save(tx: Tx, tenantId: string, rows: HoldRow[], actor: string | n
   await tx.componentPassedOver.deleteMany({ where: { tenantId, selectionId: { in: ids } } });
   const passed = held.flatMap(r => r.hold.passedOver.map(userId => ({ tenantId, selectionId: r.id, userId })));
   if (passed.length) await tx.componentPassedOver.createMany({ data: passed });
-  const events = rows.flatMap(r => r.changes.map(c => ({
-    tenantId, selectionId: r.id, round: r.round ?? 1, kind: 'HOLDER_CHANGED', createdAt: c.at,
-    actorUserId: c.why === 'NO_ANSWER' || c.why === 'DAY' || c.at < now ? null : actor,
-    payload: { to: c.to, from: c.from, why: c.why, savedAt: now.toISOString() },
-  })));
+  const events = rows.flatMap(r => {
+    let before = 0; // two changes of one moment keep their order
+    return r.changes.map(c => ({
+      tenantId, selectionId: r.id, round: r.round ?? 1, kind: 'HOLDER_CHANGED', createdAt: new Date(before = Math.max(c.at.getTime(), before + 1)),
+      actorUserId: c.why === 'NO_ANSWER' || c.why === 'DAY' || c.at < now ? null : actor,
+      payload: { to: c.to, from: c.from, why: c.why, savedAt: now.toISOString() },
+    }));
+  });
   if (events.length) await tx.componentDeadlineEvent.createMany({ data: events });
 }
 
@@ -214,16 +221,37 @@ export async function recordActs(tx: Tx, ctx: TenantContext, before: Before, act
     }
     // Taken up again after it was finished: it starts anew.
     const start = was?.hold ? { hold: was.hold, changes: past } : begin(facts, now, s.cal);
-    const next = act(facts, start.hold, acts.get(r.id)!.act, s.cal);
+    const done = acts.get(r.id), next = done ? act(facts, start.hold, done.act, s.cal) : repick(facts, start.hold, now, s.cal);
     return { ...r, facts, hold: next.hold, changes: [...start.changes, ...next.changes] };
   });
   await save(tx, ctx.tenantId, rows, ctx.userId, now);
   const closed = rows.filter(r => !r.hold).map(r => r.id);
   if (closed.length) await tx.componentHold.deleteMany({ where: { tenantId: ctx.tenantId, selectionId: { in: closed } } });
   for (const r of rows) {
-    const patch = acts.get(r.id)!.patch;
-    if (r.hold && patch) await tx.componentHold.update({ where: { tenantId_selectionId: { tenantId: ctx.tenantId, selectionId: r.id } }, data: patch });
+    const done = acts.get(r.id);
+    if (!r.hold || !done) continue;
+    // Whoever works on it has it: no need to press "I have it" as well.
+    const patch: Patch = { ...(r.inProcess && done.act.by === r.assignedTo && !r.acceptedAt ? { acceptedAt: now } : {}), ...done.patch };
+    if (Object.keys(patch).length) await tx.componentHold.update({ where: { tenantId_selectionId: { tenantId: ctx.tenantId, selectionId: r.id } }, data: patch });
   }
+}
+
+/**
+ * Around a change of a case that puts other people behind its components: another case owner or lead owner, accepted
+ * or finished by Process. What happened until now is written down first, under the names of that time.
+ */
+export async function keepHolders<T>(tx: Tx, ctx: TenantContext, where: { caseIds: string[] } | { leadIds: string[] }, change: () => Promise<T>, now = new Date()): Promise<T> {
+  const which = 'caseIds' in where ? where.caseIds : where.leadIds;
+  if (!which.length) return change();
+  const settings = await tx.tenantSettings.findUnique({ where: { tenantId: ctx.tenantId }, select: { deadlinesSince: true } });
+  if (!settings?.deadlinesSince) return change();
+  const ids = Prisma.join(which.map(id => Prisma.sql`${id}::uuid`));
+  const cases = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "DocCase" WHERE "tenantId" = ${ctx.tenantId}::uuid AND ${'caseIds' in where ? Prisma.sql`id` : Prisma.sql`"leadId"`} IN (${ids}) ORDER BY id FOR UPDATE`;
+  const parts = await tx.docCasePolicyComponent.findMany({ where: { tenantId: ctx.tenantId, caseId: { in: cases.map(c => c.id) }, deletedAt: null }, select: { id: true } });
+  const before = await settleBefore(tx, ctx, parts.map(p => p.id), now);
+  const result = await change();
+  if (before) await recordActs(tx, ctx, before, new Map(parts.map(p => [p.id, null])));
+  return result;
 }
 
 /**
@@ -275,11 +303,19 @@ export function viewOf(r: HoldRow, s: StandIns, names: Map<string, string>, read
   };
 }
 
-/** The Holder of each of these components, for one reader. Empty while the firm has deadlines off. */
-export async function holdViews(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date()): Promise<Record<string, HoldView>> {
+/** The dates and the Holder of each of these components, for one reader; null while the firm has deadlines off. */
+export async function loadBoard(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date()): Promise<{ safety: Safety; dates: Record<string, DeadlineView>; holders: Record<string, HoldView> } | null> {
   const s = await loadStandIns(db, tenantId);
-  if (!s) return {};
+  if (!s) return null;
   const rows = await loadHolds(db, tenantId, s, selectionIds, now);
   const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now)]));
-  return Object.fromEntries(rows.flatMap(r => { const v = viewOf(r, s, names, reader, now); return v ? [[r.id, v]] : []; }));
+  return {
+    safety: s.safety,
+    dates: Object.fromEntries(rows.flatMap(r => (r.actualDate ? [[r.id, { actualDate: toKey(r.actualDate), proposedDate: r.proposedDate && toKey(r.proposedDate), version: r.version! }]] : []))),
+    holders: Object.fromEntries(rows.flatMap(r => { const v = viewOf(r, s, names, reader, now); return v ? [[r.id, v]] : []; })),
+  };
+}
+
+export async function holdViews(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date()): Promise<Record<string, HoldView>> {
+  return (await loadBoard(db, tenantId, selectionIds, reader, now))?.holders ?? {};
 }

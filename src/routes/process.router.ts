@@ -5,6 +5,7 @@ import { ProcessHandoffService, ProcessBucket } from '../services/process-handof
 import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
 import { ProcessComponentService } from '../services/process-component.service';
 import type { ComponentAction } from '../domain/component-status';
+import { DeadlineCheckService, LISTS, ListName } from '../services/deadline-check.service';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { DocumentService } from '../services/document.service';
 import { mountDocumentContent, mountDownloadAll } from './document-content.handler';
@@ -47,6 +48,9 @@ function restrictTo(req: Request): string | undefined {
   return canViewAll(req) ? undefined : (req as AuthenticatedRequest).user.userId;
 }
 
+/** Cases still in Documentation are open to who sees them all there; Process rights alone stop at what was handed over. */
+const seesDocumentation = (req: Request) => !!(req as AuthenticatedRequest).user.permissions['doc:case:view-all'];
+
 /** Mounted at /api/v1/process — the Process department queue + accept/return. */
 export function createProcessRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -55,6 +59,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   const reports = new ProcessReportsService(prisma);
   const components = new ProcessComponentService(prisma);
   const files = new DocumentService(prisma);
+  const deadlines = new DeadlineCheckService(prisma);
 
   /**
    * GET /api/v1/process/cases — Process case queue (the three Process statuses).
@@ -99,6 +104,26 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   // GET /api/v1/process/cases/:caseId/documents/download-all — those same files as one ZIP
   mountDownloadAll(router, files, 'process:view',
     (ctx, req) => files.listProcessDocumentsForDownload(ctx, req.params.caseId, { restrictToUserId: restrictTo(req) }));
+
+  /** GET /api/v1/process/deadlines?list=decide|soon|undated|closed&page= — the list of the day, 50 lines a page. View-all only. */
+  router.get('/deadlines', authMiddleware, permissionMiddleware('process:view'), permissionMiddleware('process:case:view-all'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        const list = (req.query.list as string | undefined) ?? 'decide';
+        if (!LISTS.includes(list as ListName)) throw new ValidationError('Invalid list.');
+        res.json({ success: true, data: await deadlines.list({ tenantId, userId }, { list: list as ListName, page: pageOf(req.query.page), documentation: seesDocumentation(req) }) });
+      } catch (err) { next(err); }
+    });
+
+  /** POST /api/v1/process/deadlines/close — body { day, total } as the reader saw them. The service knows whose turn it is. */
+  router.post('/deadlines/close', authMiddleware, permissionMiddleware('process:view'), permissionMiddleware('process:case:view-all'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await deadlines.close({ tenantId, userId }, (req.body ?? {}) as Record<string, unknown>) });
+      } catch (err) { next(err); }
+    });
 
   /** POST /api/v1/process/cases/:id/assign — assign a Process case to a Process Executive. */
   router.post('/cases/:id/assign', authMiddleware, permissionMiddleware('process:assign'),
@@ -147,16 +172,39 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const selectionId = uuid(req.params.selectionId, 'Invalid component id.');
-        res.json({ success: true, data: await components.changeDates({ tenantId, userId }, selectionId, req.body ?? {}) });
+        res.json({ success: true, data: await components.changeDates({ tenantId, userId }, selectionId, req.body ?? {}, canViewAll(req) && seesDocumentation(req)) });
       } catch (err) { next(err); }
     });
+
+  /**
+   * POST /api/v1/process/components/:selectionId/… — the answers to "what happens with this one?".
+   * accept and more-days: its assignee. next-step: its assignee while holding it, or view-all.
+   * more-days/refuse and the first dates (deadline): process:assign.
+   */
+  type Body = Record<string, unknown>;
+  const answers: [path: string, permission: string, run: (ctx: { tenantId: string; userId: string }, id: string, body: Body, req: Request) => Promise<unknown>][] = [
+    ['accept', 'process:view', (ctx, id) => components.accept(ctx, id)],
+    ['next-step', 'process:view', (ctx, id, body, req) => components.nextStep(ctx, id, body, { viewAll: canViewAll(req), documentation: seesDocumentation(req) })],
+    ['more-days', 'process:view', (ctx, id, body) => components.askMoreDays(ctx, id, body)],
+    ['more-days/refuse', 'process:assign', (ctx, id, body, req) => components.refuseMoreDays(ctx, id, body, { viewAll: canViewAll(req), documentation: seesDocumentation(req) })],
+    ['deadline', 'process:assign', (ctx, id, body, req) => components.firstDates(ctx, id, body, canViewAll(req) && seesDocumentation(req))],
+  ];
+  for (const [path, permission, run] of answers) {
+    router.post(`/components/:selectionId/${path}`, authMiddleware, permissionMiddleware(permission),
+      async (req: Request, res: Response, next: NextFunction) => {
+        try {
+          const { tenantId, userId } = (req as AuthenticatedRequest).user;
+          res.json({ success: true, data: await run({ tenantId, userId }, uuid(req.params.selectionId, 'Invalid component id.'), (req.body ?? {}) as Body, req) });
+        } catch (err) { next(err); }
+      });
+  }
 
   /** GET /api/v1/process/components/:selectionId/history — managers only, also for a person's own component. */
   router.get('/components/:selectionId/history', authMiddleware, permissionMiddleware('process:view'), permissionMiddleware('process:case:view-all'),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
-        res.json({ success: true, data: await components.history({ tenantId, userId }, uuid(req.params.selectionId, 'Invalid component id.')) });
+        res.json({ success: true, data: await components.history({ tenantId, userId }, uuid(req.params.selectionId, 'Invalid component id.'), seesDocumentation(req)) });
       } catch (err) { next(err); }
     });
 

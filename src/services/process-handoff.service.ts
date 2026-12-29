@@ -28,6 +28,8 @@ import { COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, 
 import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import type { TenantContext } from './documentation.service';
 import { caseDeadlines, deadlinesOn } from './component-deadline.service';
+import { keepHolders, loadStandIns, recordActs, settleBefore } from './component-holder.service';
+import { nearestDates } from './deadline-check.service';
 
 /**
  * Process queue filter vocabulary shared with the frontend pills. These map 1:1 to the
@@ -75,7 +77,7 @@ export class ProcessHandoffService {
 
   /** Process accepts a pending case → Process-owned (TRANSFERRED_TO_PROCESS). */
   async accept(ctx: TenantContext, caseId: string) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepHolders(tx, ctx, { caseIds: [caseId] }, async () => {
       const docCase = await this.load(tx, ctx, caseId);
 
       const check = canTransition('ACCEPT', docCase.status, docCase.processHandoffState);
@@ -106,7 +108,7 @@ export class ProcessHandoffService {
         operation: 'UPDATE', payload: { caseNumber: docCase.caseNumber, processAssignedTo: docCase.processAssignedTo ?? ctx.userId },
       });
       return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
-    });
+    }));
   }
 
   /**
@@ -117,7 +119,7 @@ export class ProcessHandoffService {
    * case. Add a REOPEN action (COMPLETED → ACCEPTED, clear timestamps) if that corner is hit.
    */
   async complete(ctx: TenantContext, caseId: string) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepHolders(tx, ctx, { caseIds: [caseId] }, async () => {
       const docCase = await this.load(tx, ctx, caseId);
 
       const check = canTransition('COMPLETE', docCase.status, docCase.processHandoffState);
@@ -144,7 +146,7 @@ export class ProcessHandoffService {
         operation: 'UPDATE', payload: { caseNumber: docCase.caseNumber },
       });
       return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
-    });
+    }));
   }
 
   /**
@@ -265,7 +267,7 @@ export class ProcessHandoffService {
       AND: [...conjuncts, statusSet],
     };
 
-    const [cases, grouped, overdueCount, completedCount] = await Promise.all([
+    const [cases, grouped, overdueCount, completedCount, standIns] = await Promise.all([
       this.prisma.docCase.findMany({
         where,
         include: {
@@ -286,7 +288,9 @@ export class ProcessHandoffService {
       // Completed cases keep status=TRANSFERRED_TO_PROCESS, so the status groupBy can't split
       // them out — one extra scoped count, subtracted from processing below.
       this.prisma.docCase.count({ where: { ...countsWhere, status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.COMPLETED } }),
+      loadStandIns(this.prisma, ctx.tenantId),
     ]);
+    const nearest = standIns && await nearestDates(this.prisma, ctx.tenantId, cases.map(c => c.id), standIns);
 
     // DocCase has no user relation for processHandoffBy / processAssignedTo — resolve both from
     // ONE tenant-scoped lookup (cf. the Lead ownerMap pattern). processHandoffByName is a display
@@ -310,6 +314,7 @@ export class ProcessHandoffService {
           ...c,
           processHandoffByName: hb ? nameOf(hb) : null,
           assignedUser: assigneeShape(c.processAssignedTo ? userById.get(c.processAssignedTo) : undefined),
+          ...(nearest && { nearest: nearest.get(c.id) ?? null }),
         };
       }),
       counts: {
@@ -321,6 +326,7 @@ export class ProcessHandoffService {
       },
       page,
       pageSize,
+      ...(nearest && { deadlines: true }), // only while the firm has them on
     };
   }
 
@@ -380,7 +386,7 @@ export class ProcessHandoffService {
     const { documents, policyAssignments, ...rest } = docCase;
     const [shapedPolicies, deadlines] = await Promise.all([
       loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId),
-      withDeadlines ? caseDeadlines(this.prisma, ctx.tenantId, policyAssignments.flatMap(pa => pa.components.map(c => c.id))) : null,
+      withDeadlines ? caseDeadlines(this.prisma, ctx.tenantId, policyAssignments.flatMap(pa => pa.components.map(c => c.id)), { userId: ctx.userId, viewAll: !opts.restrictToUserId }) : null,
     ]);
     return {
       ...rest,
@@ -407,7 +413,7 @@ export class ProcessHandoffService {
     });
     if (!assignee) throw new ValidationError('Assignee is not in the Process case-owner pool of this tenant.');
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepHolders(tx, ctx, { caseIds: [caseId] }, async () => {
       const docCase = await this.load(tx, ctx, caseId, handedToProcessWhere);
       const previous = docCase.processAssignedTo;
 
@@ -426,7 +432,7 @@ export class ProcessHandoffService {
         payload: { caseNumber: docCase.caseNumber, processAssignedTo: assigneeUserId, previous },
       });
       return tx.docCase.findFirst({ where: { id: caseId }, include: { lead: true, preset: true } });
-    });
+    }));
   }
 
   /**
@@ -507,12 +513,16 @@ export class ProcessHandoffService {
         throw new BusinessRuleViolationError('Process complete — requirements are read-only.');
       }
       if (req.processRequirementStatus === status) return tx.docCaseDocument.findUniqueOrThrow({ where: { id: reqId } });
+      const links = await tx.docCaseDocumentComponentSource.findMany({ where: { tenantId: ctx.tenantId, documentId: reqId, deletedAt: null }, select: { policyComponentId: true } });
+      const parts = [...new Set(links.map(l => l.policyComponentId))], before = await settleBefore(tx, ctx, parts);
       const updated = await tx.docCaseDocument.update({ where: { id: reqId }, data: { processRequirementStatus: status } });
       await this.audit.appendInTx(tx, {
         tenantId: ctx.tenantId, actorUserId: ctx.userId,
         eventType: 'PROCESS_REQUIREMENT_ANNOTATED', entityType: 'DocCaseDocument', entityId: reqId,
         operation: 'UPDATE', payload: { caseId, processRequirementStatus: status, from: req.processRequirementStatus, to: status },
       });
+      // A paper that moved is an answer for every component that needs it.
+      if (before) await recordActs(tx, ctx, before, new Map(parts.map(id => [id, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now } }])));
       return updated;
     });
   }
