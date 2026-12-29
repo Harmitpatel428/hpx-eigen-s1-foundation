@@ -502,12 +502,13 @@ export class ProcessComponentService {
     // thousands of requirements took half a second to assemble; so each table is asked once, side by side.
     const mine = { tenantId: ctx.tenantId, deletedAt: null, assignedTo: ctx.userId };
     const handedOver = { tenantId: ctx.tenantId, deletedAt: null, case: { deletedAt: null, status: DocCaseStatus.TRANSFERRED_TO_PROCESS } };
-    const [rows, policies, required, standIns] = await Promise.all([
-      this.prisma.docCasePolicyComponent.findMany({
-        where: { ...mine, policyAssignment: handedOver },
-        orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
-        select: { id: true, processStatus: true, policyAssignmentId: true, component: { select: { name: true, isMandatory: true } } },
-      }),
+    const found = this.prisma.docCasePolicyComponent.findMany({
+      where: { ...mine, policyAssignment: handedOver },
+      orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
+      select: { id: true, processStatus: true, policyAssignmentId: true, component: { select: { name: true, isMandatory: true } } },
+    }).then(rows => rows); // one real promise: a Prisma query asks again each time it is awaited
+    const [rows, policies, required, board] = await Promise.all([
+      found,
       this.prisma.docCasePolicyAssignment.findMany({
         where: { ...handedOver, components: { some: mine } },
         select: { id: true, caseType: { select: { name: true } }, case: { select: CASE_SELECT } },
@@ -519,11 +520,12 @@ export class ProcessComponentService {
               WHERE pc."tenantId" = ${ctx.tenantId}::uuid AND pc."assignedTo" = ${ctx.userId}::uuid AND pc."deletedAt" IS NULL) s
         JOIN "DocCaseDocument" d ON d.id = s."documentId" AND d."deletedAt" IS NULL
         GROUP BY s.id`,
-      loadStandIns(this.prisma, ctx.tenantId),
+      // Deadlines need only the ids, so they do not wait for the other two questions.
+      Promise.all([found, loadStandIns(this.prisma, ctx.tenantId)]).then(([rows, standIns]) =>
+        loadBoard(this.prisma, ctx.tenantId, rows.map(r => r.id), { userId: ctx.userId, viewAll: false }, new Date(), standIns)),
     ]);
     const policyOf = new Map(policies.map(p => [p.id, p]));
     const statusesOf = new Map(required.map(r => [r.id, r.statuses]));
-    const board = await loadBoard(this.prisma, ctx.tenantId, rows.map(r => r.id), { userId: ctx.userId, viewAll: false }, new Date(), standIns);
     return rows.flatMap(r => {
       const policy = policyOf.get(r.policyAssignmentId);
       if (!policy) return []; // the case moved on between the questions
