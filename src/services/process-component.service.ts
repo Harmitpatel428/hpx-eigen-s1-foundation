@@ -10,7 +10,7 @@ import { nextComponentStatus, ComponentAction } from '../domain/component-status
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
 import { addHistory, calendarFor, changeDates, datesForAssign, deadlineHistory, NOT_ON, readDay, readText, saveAssignment, wrong } from './component-deadline.service';
-import { Before, type ClosingView, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, NO_REQUEST, Recorded, recordActs, settleBefore, waitsForCheck } from './component-holder.service';
+import { Before, type ClosingView, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, NO_REQUEST, Recorded, recordActs, settleBefore, stopAnswererOf, waitsForCheck } from './component-holder.service';
 import { dmy, proposedError } from '../domain/deadline';
 import { stepError } from '../domain/holder';
 import { today as indiaToday } from '../domain/billing';
@@ -72,6 +72,11 @@ export function requireNotFiled(row: HoldRow | undefined) {
 
 /** Why nothing can be done on it any more, in words. */
 const over = (row: HoldRow) => new BusinessRuleViolationError(row.stoppedAt ? 'This component is stopped.' : row.processStatus === 'COMPLETED' ? 'This component is finished.' : 'This case is finished.');
+/** Finished work is not given to anybody: a new government date starts it again. */
+function requireAssignable(row: HoldRow) {
+  if (!row.open) throw over(row);
+  requireNotFiled(row);
+}
 
 const CASE_SELECT = {
   id: true, caseNumber: true, status: true, processHandoffState: true, lead: { select: { company: true } },
@@ -109,7 +114,7 @@ export class ProcessComponentService {
       const sel = await this.findSelection(tx, ctx, selectionId);
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
       const before = await settleBefore(tx, ctx, [selectionId]);
-      requireNotFiled(before?.settled.get(selectionId));
+      before?.settled.forEach(requireAssignable);
 
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
 
@@ -186,7 +191,7 @@ export class ProcessComponentService {
 
       const plan = planBulkAssign(selectionIds, rows, caseAssignBlock(docCase.status, docCase.processHandoffState), assigneeUserId);
       if (plan.rejected.length) throw new BulkAssignRejectedError(plan.rejected);
-      before?.settled.forEach(requireNotFiled);
+      before?.settled.forEach(requireAssignable);
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
       const fresh = await datesForAssign(tx, ctx, before, selectionIds, dates, true);
 
@@ -238,7 +243,7 @@ export class ProcessComponentService {
     fresh: Awaited<ReturnType<typeof datesForAssign>>, changed: { id: string; assignedTo: string | null }[], docCase: { id: string; caseNumber: string | null },
   ) {
     if (!before) return;
-    await saveAssignment(tx, this.audit, ctx, to, fresh, changed, docCase, before.now);
+    await saveAssignment(tx, this.audit, ctx, to, fresh, changed, docCase, before);
     const by = { by: ctx.userId, at: before.now };
     await recordActs(tx, ctx, before, new Map<string, Recorded>([
       ...[...fresh.keys()].map((id): [string, Recorded] => [id, { act: { kind: 'ANSWER', ...by }, patch: NO_REQUEST }]),
@@ -300,12 +305,12 @@ export class ProcessComponentService {
   }
 
   /** The same for a component that may be finished already. */
-  async reach(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, documentation: boolean): Promise<{ docCase: { id: string; caseNumber: string | null }; before: Before; row: HoldRow }> {
+  async reach(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, documentation: boolean, completedToo = false): Promise<{ docCase: { id: string; caseNumber: string | null; status: DocCaseStatus; processHandoffState: ProcessHandoffState }; before: Before; row: HoldRow }> {
     const sel = await this.findSelection(tx, ctx, selectionId);
     const docCase = await this.lockCase(tx, ctx, sel.caseId);
     const before = await settleBefore(tx, ctx, [selectionId]);
     const block = caseAssignBlock(docCase.status, docCase.processHandoffState);
-    if (block && !documentation) {
+    if (block && !documentation && !(completedToo && block === 'CASE_FROZEN')) {
       const handed = await tx.docCase.count({ where: { id: docCase.id, tenantId: ctx.tenantId, AND: [handedToProcessWhere] } });
       if (!handed) throw new ResourceNotFoundError();
       throw new BusinessRuleViolationError('Components can only be changed while the case is being processed.');
@@ -377,6 +382,7 @@ export class ProcessComponentService {
         if (row.hold?.holderId !== ctx.userId) throw new ResourceNotFoundError();
       }
       if (row.askDay && !row.askNo) throw new BusinessRuleViolationError('Answer the request for more days first.');
+      if (stopAnswererOf(row, before.standIns, before.now) === ctx.userId) throw new BusinessRuleViolationError('Answer the request to stop first.');
       const text = readText(body.text, 'text', 'Say what happens next.', 200), day = readDay(body.day, 'day', 'Choose a day.'), today = indiaToday(before.now);
       const error = stepError(day, { actual: row.actualDate, proposed: row.proposedDate }, today, before.standIns.cal);
       if (error) throw wrong('day', error);

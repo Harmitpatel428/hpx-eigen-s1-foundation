@@ -47,7 +47,7 @@ describe('in January', () => {
     clock('2027-01-05 12:00');
     await answer('anand', stopId, true);
     expect((await sel(w.selA)).stoppedAt).toEqual(new Date());
-    expect(await shown()).toEqual({ holder: null, closing: { stopped: { reason: 'The client withdrew', agreedByName: names[w.who.anand], late: false } } });
+    expect(await shown()).toEqual({ holder: null, closing: { stopped: { reason: 'The client withdrew', agreedByName: names[w.who.anand], late: false }, round: 1 } });
     expect((await savedHolders(w)).at(-1)).toBe('2027-01-05 12:00 null');
     expect((await lines(w)).map(l => [l.kind, w.nameOf(l.actorUserId)]).slice(1)).toEqual([['STOP_ASKED', 'meera'], ['STOP_AGREED', 'anand']]);
     expect((await prisma.auditLog.findMany({ where: { tenantId: w.tenantId, eventType: { startsWith: 'COMPONENT_STOP' } }, orderBy: { createdAt: 'asc' } })).map(a => a.eventType)).toEqual(['COMPONENT_STOP_ASKED', 'COMPONENT_STOP_AGREED']);

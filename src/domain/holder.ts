@@ -211,7 +211,7 @@ export function act(f: HoldFacts, h: Hold, a: HoldAct, cal: PlanningCalendar): S
   const back = [a.by, ...(a.kind === 'GIVE' ? [a.to] : [])];
   const hold: Hold = { ...h, passedOver: h.passedOver.filter(x => !back.includes(x)), answerBy: null, answeredOn: new Date(day), settledTo: a.at };
   let why: HoldChange['why'] = 'ACT';
-  if (a.kind === 'GIVE') Object.assign(hold, { idle: 0, stepDay: null });
+  if (a.kind === 'GIVE' || a.kind === 'FILE') Object.assign(hold, { idle: 0, stepDay: null });
   if (a.kind === 'STEP') {
     hold.stepDay = a.day;
     if (!p.early(day)) hold.idle = a.newPaper ? 1 : hold.idle + 1;

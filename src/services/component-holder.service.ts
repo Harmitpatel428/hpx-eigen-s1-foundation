@@ -33,7 +33,7 @@ type Row = {
   acceptedAt: Date | null; stepText: string | null; stepDay: Date | null; stepOn: Date | null;
   askDay: Date | null; askReason: string | null; askBy: string | null; askAt: Date | null; askNo: string | null;
   /** The filing of this round that stands, or the last one that was sent back (`wrong`). */
-  filingId: string | null; number: string | null; filedOn: Date | null; filedBy: string | null; checkedBy: string | null; wrong: string | null; proofName: string | null;
+  filingId: string | null; number: string | null; filedOn: Date | null; filedAt: Date | null; filedBy: string | null; checkedBy: string | null; wrong: string | null; proofName: string | null;
   /** The last request of this round to stop it. */
   stoppedAt: Date | null; stopId: string | null; stopReason: string | null; stopBy: string | null; stopAskedAt: Date | null; stopAnsweredBy: string | null; stopEnded: Date | null;
 };
@@ -50,6 +50,7 @@ export type HoldView = {
 export type ClosingView = {
   filed?: { on: string; number: string; byName: string | null; mine: boolean; late: boolean };
   checkedByName?: string | null; /** Until which day it has to be checked. */ due?: string | null;
+  /** Only on what is over: the round a new government date would end. */ round?: number;
   sentBack?: string; /** Finished before the firm had deadlines. */ beforeChecks?: true;
   stopped?: { reason: string; agreedByName: string | null; late: boolean };
   /** `reason` only for who sees every case: a manager's own words are not for staff. */
@@ -136,7 +137,7 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
       WHERE s."tenantId" = ${tenantId}::uuid AND s."deletedAt" IS NULL AND s."policyComponentId" = parts.id
     ) docs
     LEFT JOIN LATERAL (
-      SELECT id AS "filingId", number, "filedOn", "filedBy", "checkedBy", wrong, "originalFilename" AS "proofName" FROM "ComponentFiling"
+      SELECT id AS "filingId", number, "filedOn", "filedAt", "filedBy", "checkedBy", wrong, "originalFilename" AS "proofName" FROM "ComponentFiling"
       WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id AND round = parts.round ORDER BY wrong IS NULL DESC, "filedAt" DESC LIMIT 1
     ) f ON true
     LEFT JOIN LATERAL (
@@ -370,7 +371,11 @@ export const asksToStop = (r: Row) => r.open && !!r.stopId && !r.stopEnded;
 /** Whose answer a request to stop waits for. Anybody else who may agree can answer as well. */
 export const stopAnswererOf = (r: HoldRow, s: StandIns, now: Date) => (asksToStop(r) ? stopAnswerer(r.facts, r.stopBy!, r.stopAskedAt!, now, s.cal) : null);
 
-function closingOf(r: HoldRow, s: StandIns, names: Map<string, string>, reader: { userId: string; viewAll: boolean }, now: Date): ClosingView | null {
+export function closingOf(r: HoldRow, s: StandIns, names: Map<string, string>, reader: { userId: string; viewAll: boolean }, now: Date): ClosingView | null {
+  const v = whatClosed(r, s, names, reader, now);
+  return v && (r.stoppedAt || r.processStatus === 'COMPLETED') ? { ...v, round: r.round } : v;
+}
+function whatClosed(r: HoldRow, s: StandIns, names: Map<string, string>, reader: { userId: string; viewAll: boolean }, now: Date): ClosingView | null {
   const name = (id: string | null) => (id && names.get(id)) || null;
   if (r.stoppedAt) return { stopped: { reason: r.stopReason ?? '', agreedByName: name(r.stopAnsweredBy), late: !!r.actualDate && indiaDay(r.stoppedAt) > r.actualDate } };
   const who = stopAnswererOf(r, s, now);
@@ -386,12 +391,15 @@ function closingOf(r: HoldRow, s: StandIns, names: Map<string, string>, reader: 
   return asked || (r.processStatus === 'COMPLETED' ? { beforeChecks: true } : null);
 }
 
+/** Everybody named in one of these lines. */
+export const peopleIn = (r: HoldRow, s: StandIns, now: Date) => [r.hold?.holderId, r.askBy, answererOf(r, s, now), r.filedBy, r.checkedBy, r.stopBy, r.stopAnsweredBy, stopAnswererOf(r, s, now)];
+
 /** The dates and the Holder of each of these components, for one reader; null while the firm has deadlines off. */
 export async function loadBoard(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date(), loaded?: StandIns | null): Promise<{ safety: Safety; dates: Record<string, DeadlineView>; holders: Record<string, HoldView>; closing: Record<string, ClosingView> } | null> {
   const s = loaded === undefined ? await loadStandIns(db, tenantId) : loaded;
   if (!s) return null;
   const rows = await loadHolds(db, tenantId, s, selectionIds, now);
-  const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now), r.filedBy, r.checkedBy, r.stopBy, r.stopAnsweredBy, stopAnswererOf(r, s, now)]));
+  const names = await loadNames(db, tenantId, rows.flatMap(r => peopleIn(r, s, now)));
   return {
     safety: s.safety,
     dates: Object.fromEntries(rows.flatMap(r => (r.actualDate ? [[r.id, { actualDate: toKey(r.actualDate), proposedDate: r.proposedDate && toKey(r.proposedDate), version: r.version! }]] : []))),

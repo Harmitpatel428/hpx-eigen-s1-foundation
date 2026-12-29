@@ -2,8 +2,8 @@ import { DocEventType, Prisma, PrismaClient } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { DocumentService } from './document.service';
 import type { TenantContext } from './documentation.service';
-import { addHistory, HistoryLine, NOT_ON, readDay, readText, wrong } from './component-deadline.service';
-import { asksToStop, Before, clientOf, HoldRow, holdViews, loadHolds, loadNames, loadStandIns, NO_REQUEST, Recorded, recordActs, stopAnswererOf, waitsForCheck } from './component-holder.service';
+import { addHistory, asJson, HistoryLine, NOT_ON, readDay, readNew, readText, wrong } from './component-deadline.service';
+import { asksToStop, Before, clientOf, HoldRow, holdViews, keepHolders, loadHolds, loadNames, loadStandIns, NO_REQUEST, Recorded, recordActs, stopAnswererOf, waitsForCheck } from './component-holder.service';
 import { ProcessComponentService, requireNotFiled } from './process-component.service';
 import { toKey } from './case-planning.dates';
 import { actualError, filedLate } from '../domain/deadline';
@@ -141,7 +141,8 @@ export class ComponentFilingService {
       const reason = readText(body.reason, 'reason', 'Say why it will not be filed.');
       const { id: stopId } = await tx.componentStop.create({ data: { tenantId: ctx.tenantId, selectionId, round: row.round, reason, askedBy: ctx.userId, askedAt: before.now }, select: { id: true } });
       await this.record(tx, ctx, before, row, docCase, 'COMPONENT_STOP_ASKED', { kind: 'STOP_ASKED', payload: { reason } }, null);
-      if (row.askDay) await tx.componentHold.updateMany({ where: { tenantId: ctx.tenantId, selectionId }, data: NO_REQUEST }); // it answers a request for more days
+      // It answers a request for more days, and a next step chosen before it does not decide it on the daily list.
+      await tx.componentHold.updateMany({ where: { tenantId: ctx.tenantId, selectionId }, data: { ...NO_REQUEST, stepOn: null } });
       const who = stopAnswerer(row.facts, ctx.userId, before.now, before.now, before.standIns.cal);
       return { stopId, answererName: (who && (await loadNames(tx, ctx.tenantId, [who])).get(who)) || null };
     });
@@ -164,6 +165,51 @@ export class ComponentFilingService {
       const act: Recorded = { act: { kind: 'ANSWER', by: ctx.userId, at: before.now } };
       await this.record(tx, ctx, before, row, docCase, refusal === null ? 'COMPONENT_STOP_AGREED' : 'COMPONENT_STOP_REFUSED', refusal === null ? { kind: 'STOP_AGREED', payload: { reason: stop.reason } } : { kind: 'STOP_REFUSED', payload: { reason: refusal } }, act);
       return { stopped: refusal === null };
+    });
+  }
+
+  /**
+   * A new government date on something finished: the next round, for the same person, asked anew. The round before keeps
+   * its dates, filing and history. A case that Process had completed is being processed again.
+   */
+  async newRound(ctx: TenantContext, selectionId: string, body: Body, may: May): Promise<{ round: number; holderName: string | null }> {
+    return this.prisma.$transaction(async tx => {
+      const { docCase, before, row } = await this.components.reach(tx, ctx, selectionId, may.viewAll && may.documentation, true), { now, standIns: s } = before, { tenantId, userId } = ctx;
+      if (!Number.isInteger(body.round)) throw new ValidationError('round must be a whole number.');
+      if (body.round !== row.round) throw new ConflictError(); // somebody else started it
+      if (row.open) throw new BusinessRuleViolationError('This component is still open. Change its dates instead.');
+      if (['CLOSED', 'CANCELLED', 'CLOSED_NO_DOCS'].includes(docCase.status) || !(row.stoppedAt || row.processStatus === 'COMPLETED')) throw new BusinessRuleViolationError('Open the case again first.');
+      const dates = readNew(body, indiaToday(now), s.cal, s.safety), round = row.round + 1;
+
+      // Around it, because the case may come back to life and other components with it.
+      await keepHolders(tx, ctx, { caseIds: [docCase.id] }, async () => {
+        if (docCase.processHandoffState === 'COMPLETED') await this.reopenCase(tx, ctx, docCase, selectionId);
+        await tx.componentDeadline.updateMany({ where: { tenantId, selectionId, closedAt: null }, data: { closedAt: now } });
+        await tx.componentDeadline.create({ data: { tenantId, selectionId, round, setBy: userId, setAt: now, ...dates } });
+        await tx.docCasePolicyComponent.update({
+          where: { id: selectionId }, data: { round, processStatus: 'NOT_STARTED', statusChangedAt: now, stoppedAt: null, ...(row.assignedTo ? { assignedAt: now, assignedBy: userId } : {}) },
+        });
+      }, now);
+      if (row.assignedTo === userId) await tx.componentHold.updateMany({ where: { tenantId, selectionId, holderId: userId }, data: { acceptedAt: now, answerBy: null } });
+
+      const payload = asJson(dates);
+      await addHistory(tx, ctx, [{ selectionId, round, kind: 'NEW_ROUND', payload }], now);
+      await this.audit.appendInTx(tx, {
+        tenantId, actorUserId: userId, eventType: 'COMPONENT_NEW_ROUND', operation: 'UPDATE', entityType: 'DocCase', entityId: docCase.id,
+        payload: { caseId: docCase.id, caseNumber: docCase.caseNumber, selectionId, round, ...payload },
+      });
+      return { round, holderName: (await holdViews(tx, tenantId, [selectionId], { userId, viewAll: true }, now))[selectionId]?.holderName ?? null };
+    });
+  }
+
+  /** The day it was completed leaves the case, so it leaves the completed numbers; the case history keeps it. */
+  private async reopenCase(tx: Tx, ctx: TenantContext, docCase: { id: string; caseNumber: string | null }, selectionId: string) {
+    const { processCompletedAt } = await tx.docCase.findFirstOrThrow({ where: { id: docCase.id, tenantId: ctx.tenantId }, select: { processCompletedAt: true } });
+    const payload = { selectionId, completedAt: processCompletedAt && processCompletedAt.toISOString() };
+    await tx.docCase.update({ where: { id: docCase.id }, data: { processHandoffState: 'ACCEPTED', processCompletedAt: null, processCompletedBy: null } });
+    await tx.docCaseEvent.create({ data: { tenantId: ctx.tenantId, caseId: docCase.id, eventType: DocEventType.PROCESS_CASE_REOPENED, actorUserId: ctx.userId, payload } });
+    await this.audit.appendInTx(tx, {
+      tenantId: ctx.tenantId, actorUserId: ctx.userId, eventType: 'PROCESS_CASE_REOPENED', operation: 'UPDATE', entityType: 'DocCase', entityId: docCase.id, payload: { caseNumber: docCase.caseNumber, ...payload },
     });
   }
 

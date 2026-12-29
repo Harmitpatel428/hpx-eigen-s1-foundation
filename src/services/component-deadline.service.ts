@@ -15,7 +15,7 @@ import { BusinessRuleViolationError, ConflictError, ValidationError } from '../t
  */
 type Tx = Prisma.TransactionClient;
 type Dates = { actualDate: Date; proposedDate: Date | null; source: string; noRoomReason: string | null };
-export type HistoryLine = { selectionId: string; round: number; kind: 'GIVEN' | 'DATED' | 'PROPOSED_CHANGED' | 'ACTUAL_CHANGED' | 'ACCEPTED' | 'NEXT_STEP' | 'DAYS_ASKED' | 'DAYS_REFUSED' | 'FILED' | 'CHECKED' | 'SENT_BACK' | 'STOP_ASKED' | 'STOP_AGREED' | 'STOP_REFUSED'; payload: Prisma.InputJsonObject };
+export type HistoryLine = { selectionId: string; round: number; kind: 'GIVEN' | 'DATED' | 'PROPOSED_CHANGED' | 'ACTUAL_CHANGED' | 'ACCEPTED' | 'NEXT_STEP' | 'DAYS_ASKED' | 'DAYS_REFUSED' | 'FILED' | 'CHECKED' | 'SENT_BACK' | 'STOP_ASKED' | 'STOP_AGREED' | 'STOP_REFUSED' | 'NEW_ROUND'; payload: Prisma.InputJsonObject };
 
 const MAX_TEXT = 300;
 const MAX_LINES = 500;
@@ -25,7 +25,7 @@ const ALONE = 'No room for a Proposed Date. Assign this one by itself.';
 
 export const wrong = (field: string, message: string) => new ValidationError(message, { [field]: message });
 const dayIn = (v: Date | null) => (v ? toKey(v) : null);
-const asJson = (d: Dates) => ({
+export const asJson = (d: Dates) => ({
   actualDate: toKey(d.actualDate), proposedDate: dayIn(d.proposedDate), source: d.source, ...(d.noRoomReason ? { noRoomReason: d.noRoomReason } : {}),
 });
 
@@ -64,7 +64,7 @@ function readProposed(v: unknown, actual: Date, today: Date, cal: PlanningCalend
   return { proposedDate, noRoomReason: null };
 }
 
-function readNew(input: unknown, today: Date, cal: PlanningCalendar, safety: Safety): Dates {
+export function readNew(input: unknown, today: Date, cal: PlanningCalendar, safety: Safety): Dates {
   const v = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const actualDate = readActual(v.actualDate, today);
   const ours = readProposed(v.proposedDate, actualDate, today, cal, safety, () => readText(v.noRoomReason, 'noRoomReason', 'Say why there is no room for a Proposed Date.'));
@@ -111,10 +111,11 @@ export async function addHistory(tx: Tx, ctx: TenantContext, lines: HistoryLine[
 /** After an assignment, firm switched on: the new dates, and one history line for each component that changed. */
 export async function saveAssignment(
   tx: Tx, audit: AuditService, ctx: TenantContext, to: string, fresh: Map<string, Dates>,
-  changed: { id: string; assignedTo: string | null }[], docCase: { id: string; caseNumber: string | null }, now: Date,
+  changed: { id: string; assignedTo: string | null }[], docCase: { id: string; caseNumber: string | null }, before: Before,
 ): Promise<void> {
+  const { now } = before, roundOf = (id: string) => before.settled.get(id)!.round;
   if (fresh.size) {
-    await tx.componentDeadline.createMany({ data: [...fresh].map(([selectionId, d]) => ({ tenantId: ctx.tenantId, selectionId, setBy: ctx.userId, setAt: now, ...d })) });
+    await tx.componentDeadline.createMany({ data: [...fresh].map(([selectionId, d]) => ({ tenantId: ctx.tenantId, selectionId, round: roundOf(selectionId), setBy: ctx.userId, setAt: now, ...d })) });
     const components = [...fresh].map(([selectionId, d]) => ({ selectionId, ...asJson(d) }));
     await audit.appendInTx(tx, {
       tenantId: ctx.tenantId, actorUserId: ctx.userId, eventType: 'COMPONENT_DEADLINE_SET', operation: 'CREATE',
@@ -125,9 +126,9 @@ export async function saveAssignment(
   await addHistory(tx, ctx, [
     ...changed.map((c): HistoryLine => {
       const d = fresh.get(c.id);
-      return { selectionId: c.id, round: 1, kind: 'GIVEN', payload: { to, from: c.assignedTo, ...(d ? asJson(d) : {}) } };
+      return { selectionId: c.id, round: roundOf(c.id), kind: 'GIVEN', payload: { to, from: c.assignedTo, ...(d ? asJson(d) : {}) } };
     }),
-    ...[...fresh].filter(([id]) => !given.has(id)).map(([selectionId, d]): HistoryLine => ({ selectionId, round: 1, kind: 'DATED', payload: asJson(d) })),
+    ...[...fresh].filter(([id]) => !given.has(id)).map(([selectionId, d]): HistoryLine => ({ selectionId, round: roundOf(selectionId), kind: 'DATED', payload: asJson(d) })),
   ], now);
 }
 
@@ -168,6 +169,14 @@ export async function changeDates(
   return viewOf(next);
 }
 
+/** A component taken off and chosen again: whatever it had before belongs to a round that is over. */
+export async function startOver(tx: Tx, tenantId: string, selectionId: string, now = new Date()): Promise<Pick<Prisma.DocCasePolicyComponentUncheckedUpdateInput, 'round' | 'stoppedAt'>> {
+  const mine = { tenantId, selectionId };
+  const dated = await tx.componentDeadline.updateMany({ where: { ...mine, closedAt: null }, data: { closedAt: now } });
+  const used = dated.count || (await tx.componentFiling.count({ where: mine })) || (await tx.componentStop.count({ where: mine }));
+  return { stoppedAt: null, ...(used ? { round: { increment: 1 } } : {}) };
+}
+
 /** What a page needs to count days and to check a date while somebody types it. */
 export async function calendarFor(prisma: PrismaClient, tenantId: string, safety: Safety, now = new Date()) {
   const calendar = await prisma.workingCalendar.findUnique({ where: { tenantId }, include: { holidays: { where: { tenantId }, orderBy: { date: 'asc' } } } });
@@ -200,14 +209,14 @@ export async function deadlineHistory(prisma: PrismaClient, tenantId: string, se
     prisma.componentDeadlineEvent.findMany({ where: { tenantId, selectionId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: MAX_LINES }),
     loadStandIns(prisma, tenantId),
   ]);
-  const unsaved = standIns ? (await loadHolds(prisma, tenantId, standIns, [selectionId], now)).flatMap(r => r.changes) : [];
+  const unsaved = standIns ? (await loadHolds(prisma, tenantId, standIns, [selectionId], now)).flatMap(r => r.changes.map(c => ({ ...c, round: r.round }))) : [];
   const isHolder = (kind: string) => (kind === 'HOLDER_CHANGED' ? 1 : 0);
   const lines = [
-    ...unsaved.map(({ at, why, from, to }, i) => ({ id: `unsaved-${i}`, createdAt: at, kind: 'HOLDER_CHANGED', actorUserId: null, payload: { why, from, to } as Record<string, unknown> })).reverse(),
-    ...rows.map(({ id, createdAt, kind, actorUserId, payload }) => ({ id, createdAt, kind, actorUserId, payload: payload as Record<string, unknown> })),
+    ...unsaved.map(({ at, why, from, to, round }, i) => ({ id: `unsaved-${i}`, round, createdAt: at, kind: 'HOLDER_CHANGED', actorUserId: null, payload: { why, from, to } as Record<string, unknown> })).reverse(),
+    ...rows.map(({ id, round, createdAt, kind, actorUserId, payload }) => ({ id, round, createdAt, kind, actorUserId, payload: payload as Record<string, unknown> })),
   ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || isHolder(b.kind) - isHolder(a.kind)); // what an act led to stands above it
   const people = await loadComponentAssignees(prisma, tenantId, lines.flatMap(l => [l.actorUserId, l.payload.to, l.payload.from]).filter((x): x is string => typeof x === 'string'));
   const nameOf = (id: unknown) => { const p = typeof id === 'string' ? people.get(id) : undefined; return p ? assigneeDisplayName(p) : null; };
-  return lines.map(({ id, createdAt, kind, actorUserId, payload: { to, from, ...facts } }) =>
-    ({ id, at: createdAt, kind, who: nameOf(actorUserId), toName: nameOf(to), fromName: nameOf(from), ...facts }));
+  return lines.map(({ id, round, createdAt, kind, actorUserId, payload: { to, from, ...facts } }) =>
+    ({ id, round, at: createdAt, kind, who: nameOf(actorUserId), toName: nameOf(to), fromName: nameOf(from), ...facts }));
 }

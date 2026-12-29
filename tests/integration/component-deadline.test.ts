@@ -313,9 +313,9 @@ describe('the history', () => {
     expect(r.status).toBe(200);
     expect(r.body.data.filter((l: { kind: string }) => l.kind === 'HOLDER_CHANGED')[0]).toMatchObject({ toName: 'Ravi Kumar', fromName: 'Meera Shah', who: 'Meera Shah', why: 'GIVEN' });
     expect(r.body.data.filter((l: { kind: string }) => l.kind !== 'HOLDER_CHANGED')).toEqual([
-      { id: expect.any(String), at: expect.any(String), kind: 'PROPOSED_CHANGED', who: 'Meera Shah', toName: null, fromName: null, reason: 'late',
+      { id: expect.any(String), round: 1, at: expect.any(String), kind: 'PROPOSED_CHANGED', who: 'Meera Shah', toName: null, fromName: null, reason: 'late',
         actualDate: inDays(60), proposedDate: dates(50).proposedDate, before: { actualDate: inDays(60), proposedDate: dates().proposedDate } },
-      { id: expect.any(String), at: expect.any(String), kind: 'GIVEN', who: 'Meera Shah', toName: 'Ravi Kumar', fromName: null, ...dates() },
+      { id: expect.any(String), round: 1, at: expect.any(String), kind: 'GIVEN', who: 'Meera Shah', toName: 'Ravi Kumar', fromName: null, ...dates() },
     ]);
   });
 

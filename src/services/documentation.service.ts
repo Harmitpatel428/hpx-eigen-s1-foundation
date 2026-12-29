@@ -22,7 +22,7 @@ import { PortalService } from './portal.service';
 import { logger } from '../utils/logger';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
-import { deadlinesOn } from './component-deadline.service';
+import { deadlinesOn, startOver } from './component-deadline.service';
 import { keepHolders, requireNoneOpen } from './component-holder.service';
 import {
   COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments,
@@ -986,7 +986,7 @@ export class DocumentationService {
             if (row) {
               // Reviving a selection also clears documentsMaterializedAt so the
               // component's CURRENT active presets materialize again.
-              if (row.deletedAt) await tx.docCasePolicyComponent.update({ where: { id: row.id }, data: { deletedAt: null, documentsMaterializedAt: null, ...CLEAR_COMPONENT_ASSIGNMENT } });
+              if (row.deletedAt) await tx.docCasePolicyComponent.update({ where: { id: row.id }, data: { deletedAt: null, documentsMaterializedAt: null, ...CLEAR_COMPONENT_ASSIGNMENT, ...(await startOver(tx, ctx.tenantId, row.id)) } });
             } else {
               await tx.docCasePolicyComponent.create({ data: { tenantId: ctx.tenantId, caseId, policyAssignmentId: assignment.id, componentId: cid, displayOrder: compOrder.get(cid) ?? 0, createdBy: ctx.userId } });
             }
