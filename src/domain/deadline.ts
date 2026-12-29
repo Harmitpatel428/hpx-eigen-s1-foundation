@@ -12,6 +12,8 @@ export const DEFAULT_SAFETY: Safety = { suggested: 5, minimum: 3 };
 const SOON = 3;
 
 export type DeadlineState = 'UNDATED' | 'NOT_DUE' | 'DUE_SOON' | 'PAST_PROPOSED' | 'PAST_ACTUAL';
+/** What a page says about a component: what its dates say, until it is filed, completed or stopped. */
+export type ComponentState = DeadlineState | 'FILED' | 'COMPLETED' | 'STOPPED';
 
 const YEARS = 10;
 export const dmy = (d: Date) => toKey(d).split('-').reverse().join('/');

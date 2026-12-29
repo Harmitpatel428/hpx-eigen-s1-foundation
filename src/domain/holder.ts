@@ -14,6 +14,9 @@ export type HoldFacts = {
   givenOn: Date | null; notStarted: boolean; papersMissing: boolean; yearConfirmed: boolean;
   /** Active, with the right role for that place, and not on leave that day. */
   able: (userId: string, place: Place, day: Date) => boolean;
+  /** A filing waits for its check: the Holder is then the checker, never who filed it. */
+  filing: { by: string } | null;
+  mayCheck: (userId: string) => boolean;
 };
 export type Hold = {
   holderId: string | null; answerBy: Date | null; answeredOn: Date | null; stepDay: Date | null;
@@ -24,7 +27,7 @@ export type Hold = {
   settledTo: Date;
 };
 export type HoldChange = { at: Date; from: string | null; to: string | null; why: 'GIVEN' | 'NO_ANSWER' | 'DAY' | 'THIRD_ANSWER' | 'ACT' };
-export type HoldAct = { by: string; at: Date } & ({ kind: 'GIVE'; to: string } | { kind: 'STEP'; day: Date; newPaper: boolean } | { kind: 'ANSWER' });
+export type HoldAct = { by: string; at: Date } & ({ kind: 'GIVE'; to: string } | { kind: 'STEP'; day: Date; newPaper: boolean } | { kind: 'ANSWER' } | { kind: 'FILE' });
 type Settled = { hold: Hold; changes: HoldChange[] };
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -86,6 +89,7 @@ function plan(f: HoldFacts, cal: PlanningCalendar) {
   /** From the last office day to the Actual Date, closed days too. */
   const lastDays = (day: number) => last !== null && day >= last && !missed(day);
   const place = (day: number): Place => {
+    if (f.filing) return 1;
     if (actual === null) return 0;
     if (missed(day)) return 4;
     if (proposed === null || day >= keeperFrom! || !f.yearConfirmed) return 2;
@@ -99,7 +103,7 @@ function plan(f: HoldFacts, cal: PlanningCalendar) {
     asked: (day: number, hour: number, stepDay: number | null): number | null => {
       if (lastDays(day)) return clock(day, hour === MORNING ? KEEPER_UNTIL : hour === KEEPER_UNTIL ? DEPUTY_UNTIL : DAY);
       if (missed(day)) return clock(day, DAY);
-      const daily = actual === null || proposed === null || day > proposed || day >= keeperFrom!;
+      const daily = !!f.filing || actual === null || proposed === null || day > proposed || day >= keeperFrom!;
       return (daily || day === soon || day === half || day === stepDay) && officeDay(day, cal) ? clock(day, DAY) : null;
     },
   };
@@ -108,13 +112,15 @@ type Plan = ReturnType<typeof plan>;
 
 function pick(f: HoldFacts, p: Plan, passedOver: string[], day: number): string | null {
   const on = new Date(day);
-  const can = (i: number) => { const who = f.chain[i]; return who && f.able(who, i as Place, on) ? who : null; };
+  const there = (i: number) => { const who = f.chain[i]; return who && f.able(who, i as Place, on) ? who : null; };
+  const can = (i: number) => { const who = there(i); return who && f.filing && (who === f.filing.by || !f.mayCheck(who)) ? null : who; };
   for (let i: number = p.place(day); i <= 4; i++) {
     const who = can(i);
     // Before Due soon silence never goes above the Keeper: far-off dates must not flood the Administrator.
     if (who && (!passedOver.includes(who) || (i === 2 && p.early(day)))) return who;
   }
-  return can(4) ?? can(3) ?? can(2);
+  // Only who filed it is left: they hold it, because somebody must, and still cannot check it.
+  return can(4) ?? can(3) ?? can(2) ?? there(4) ?? there(3) ?? there(2);
 }
 
 /** The end of the day for somebody who begins to hold it at `at`; 13:00 or 16:00 on the last days; never less than 2 hours. */
@@ -124,6 +130,20 @@ function newHolderAnswers(p: Plan, at: number): number {
     const end = (p.lastDays(day) ? [KEEPER_UNTIL, DEPUTY_UNTIL, DAY] : [DAY]).map(e => clock(day, e)).find(e => e - at >= LEAST);
     if (end) return end;
   }
+}
+
+/** The end of the next office day, or of the last one before the last days if that comes first; never before today. */
+function checkUntil(f: HoldFacts, p: Plan, at: number, cal: PlanningCalendar): number {
+  const today = dayOf(at), next = walk(today, 1, cal);
+  const due = f.actual ? Math.min(next, walk(lastOfficeDay(f.actual, cal).getTime(), -1, cal)) : next;
+  return due > today ? clock(due, DAY) : newHolderAnswers(p, at);
+}
+export const checkBy = (f: HoldFacts, at: Date, cal: PlanningCalendar) => new Date(checkUntil(f, plan(f, cal), at.getTime(), cal));
+
+/** Who would check it, or agree to a stop, if `by` filed or asked now; null when nobody else can. */
+export function secondPerson(f: HoldFacts, passedOver: string[], by: string, now: Date, cal: PlanningCalendar): string | null {
+  const then = { ...f, filing: { by } }, who = pick(then, plan(then, cal), passedOver.filter(x => x !== by), dayOf(now.getTime()));
+  return who && who !== by && f.mayCheck(who) ? who : null;
 }
 
 function repickInto(f: HoldFacts, p: Plan, h: Hold, at: number, why: HoldChange['why'], changes: HoldChange[]) {
@@ -207,6 +227,7 @@ export function act(f: HoldFacts, h: Hold, a: HoldAct, cal: PlanningCalendar): S
     if (p.place(day) === 0) hold.answeredOn = null;
     askAssignee(f, p, hold, a.at.getTime());
   }
+  if (a.kind === 'FILE') hold.answerBy = new Date(checkUntil(f, p, a.at.getTime(), cal)); // also when the checker held it already
   if (hold.holderId === a.by) hold.answerBy = null; // who just acted is not asked
   return { hold, changes };
 }
@@ -224,13 +245,20 @@ export function stepError(day: Date, f: Pick<HoldFacts, 'actual' | 'proposed'>, 
 
 /** The case owner until the end of the next office day, then one person higher each office day. Never who asked. */
 export function requestAnswerer(f: HoldFacts, askedBy: string, askedAt: Date, now: Date, cal: PlanningCalendar): string {
+  return answerer(f, askedBy, askedAt, now, cal) ?? f.chain[4];
+}
+/** The same for a request to stop: only people who may check; null when nobody else is left. */
+export function stopAnswerer(f: HoldFacts, askedBy: string, askedAt: Date, now: Date, cal: PlanningCalendar): string | null {
+  return answerer({ ...f, able: (who, place, day) => f.mayCheck(who) && f.able(who, place, day) }, askedBy, askedAt, now, cal);
+}
+function answerer(f: HoldFacts, askedBy: string, askedAt: Date, now: Date, cal: PlanningCalendar): string | null {
   const today = dayOf(now.getTime()), able = ([1, 2, 3, 4] as Place[]).filter(i => { const who = f.chain[i]; return who && who !== askedBy && f.able(who, i, new Date(today)); });
   const early = able.filter(i => i <= 2);
   const places = plan(f, cal).early(today) && early.length ? early : able;
   const lastDay = walk(dayOf(askedAt.getTime()), 1, cal);
   const steps = today <= lastDay ? 0 : 1 + between(lastDay, today - DAY, cal);
   const people = [...new Set(places.map(i => f.chain[i]!))];
-  return people[Math.min(steps, people.length - 1)] ?? f.chain[4];
+  return people[Math.min(steps, people.length - 1)] ?? null;
 }
 
 /** The daily list belongs to the Keeper; from 13:00 also to the Deputy, from 16:00 also to the Administrator. Whoever is away gives way at once. */

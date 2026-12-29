@@ -133,6 +133,7 @@ function factsOf(r: Row, s: StandIns): HoldFacts {
     givenOn: indiaDay((r.inProcess ? r.assignedAt : null) ?? r.setAt ?? r.createdAt),
     notStarted: r.processStatus === 'NOT_STARTED', papersMissing: r.received < r.total,
     yearConfirmed: !r.actualDate || s.years.has(r.actualDate.getUTCFullYear()),
+    filing: null, mayCheck: () => true,
     able: (who, place, day) => {
       const right = place === 0 ? (r.inProcess ? workers : docs) : place === 1 ? owners : standIns;
       // Without a date the work is to find it out, so who may not type one is passed by.

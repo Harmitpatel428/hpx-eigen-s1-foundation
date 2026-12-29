@@ -1,0 +1,33 @@
+{
+  "_": "Who checks a filing, day by day (stage-3-build-plan.md). People, calendar and facts as in holder.cases.json; papers here, work started.",
+  "_acts": "As there, and FILE by, BACK by: the checker sends it back, so it is given to the assignee anew. checker: who checks it right after the filing, and until when.",
+  "cases": [
+    { "name": "past the Proposed Date: the case owner to the end of the next office day", "acts": [["2027-01-25 10:00", "GIVE", "meera", "ravi"], ["2027-01-25 16:10", "FILE", "ravi"]], "until": "2027-02-02",
+      "checker": ["meera", "2027-01-28 00:00"], "holders": ["2027-01-25 10:00 meera", "2027-01-28 00:00 anand", "2027-01-29 00:00 sunita", "2027-01-29 13:00 kavita"] },
+    { "name": "early: silence stops at the Keeper until Due soon", "acts": [["2027-01-04 10:00", "GIVE", "meera", "ravi"], ["2027-01-05 11:00", "FILE", "ravi"]], "until": "2027-02-02",
+      "checker": ["meera", "2027-01-07 00:00"], "holders": ["2027-01-04 10:00 ravi", "2027-01-05 11:00 meera", "2027-01-07 00:00 anand", "2027-01-18 00:00 sunita", "2027-01-19 00:00 kavita"] },
+    { "name": "the last day at 10:00: checked the same day", "acts": [["2027-01-28 09:00", "GIVE", "meera", "ravi"], ["2027-01-29 10:00", "FILE", "ravi"]], "until": "2027-02-02",
+      "checker": ["meera", "2027-01-29 13:00"], "holders": ["2027-01-28 09:00 anand", "2027-01-29 00:00 sunita", "2027-01-29 10:00 meera", "2027-01-29 13:00 sunita", "2027-01-29 16:00 kavita"] },
+    { "name": "the last day at 15:00", "acts": [["2027-01-28 09:00", "GIVE", "meera", "ravi"], ["2027-01-29 15:00", "FILE", "ravi"]], "until": "2027-02-02",
+      "checker": ["meera", "2027-01-30 00:00"], "holders": ["2027-01-28 09:00 anand", "2027-01-29 00:00 sunita", "2027-01-29 13:00 kavita", "2027-01-29 15:00 meera", "2027-01-30 00:00 kavita"] },
+    { "name": "filed late", "acts": [["2027-02-01 09:00", "GIVE", "meera", "ravi"], ["2027-02-01 11:00", "FILE", "ravi"]], "until": "2027-02-05",
+      "checker": ["meera", "2027-02-02 00:00"], "holders": ["2027-02-01 09:00 kavita", "2027-02-01 11:00 meera", "2027-02-02 00:00 anand", "2027-02-03 00:00 sunita", "2027-02-04 00:00 kavita"] },
+    { "name": "the case owner filed it", "acts": [["2027-01-04 10:00", "GIVE", "meera", "ravi"], ["2027-01-05 11:00", "FILE", "meera"]], "until": "2027-01-20",
+      "checker": ["anand", "2027-01-07 00:00"], "holders": ["2027-01-04 10:00 ravi", "2027-01-05 11:00 anand", "2027-01-18 00:00 sunita", "2027-01-19 00:00 kavita"] },
+    { "name": "the Keeper filed it", "acts": [["2027-01-27 10:00", "GIVE", "meera", "ravi"], ["2027-01-27 11:00", "FILE", "anand"]], "until": "2027-02-01",
+      "checker": ["meera", "2027-01-29 00:00"], "holders": ["2027-01-27 10:00 anand", "2027-01-27 11:00 meera", "2027-01-29 00:00 sunita", "2027-01-29 13:00 kavita"] },
+    { "name": "the case owner may not check", "mayNotCheck": ["meera"], "acts": [["2027-01-04 10:00", "GIVE", "meera", "ravi"], ["2027-01-05 11:00", "FILE", "ravi"]], "until": "2027-01-08",
+      "checker": ["anand", "2027-01-07 00:00"], "holders": ["2027-01-04 10:00 ravi", "2027-01-05 11:00 anand"] },
+    { "name": "the case owner is away", "facts": { "leave": [["meera", "2027-01-04", "2027-01-08"]] }, "acts": [["2027-01-04 10:00", "GIVE", "meera", "ravi"], ["2027-01-05 11:00", "FILE", "ravi"]], "until": "2027-01-08",
+      "checker": ["anand", "2027-01-07 00:00"], "holders": ["2027-01-04 10:00 ravi", "2027-01-05 11:00 anand"] },
+    { "name": "nobody but the filer is there", "facts": { "leave": [["meera", "2027-01-04", "2027-01-08"], ["anand", "2027-01-04", "2027-01-08"], ["sunita", "2027-01-04", "2027-01-08"]] },
+      "acts": [["2027-01-04 10:00", "GIVE", "meera", "ravi"], ["2027-01-05 11:00", "FILE", "kavita"]], "until": "2027-01-08",
+      "checker": ["kavita", null], "holders": ["2027-01-04 10:00 ravi", "2027-01-05 11:00 kavita"] },
+    { "name": "sent back before the Proposed Date: the assignee, asked anew", "acts": [["2027-01-04 10:00", "GIVE", "meera", "ravi"], ["2027-01-06 10:00", "FILE", "ravi"], ["2027-01-06 11:00", "BACK", "meera"]], "until": "2027-01-08",
+      "checker": ["meera", "2027-01-08 00:00"], "holders": ["2027-01-04 10:00 ravi", "2027-01-06 00:00 meera", "2027-01-06 11:00 ravi", "2027-01-08 00:00 meera"] },
+    { "name": "sent back with 2 office days left: the Keeper", "acts": [["2027-01-27 09:00", "GIVE", "meera", "ravi"], ["2027-01-27 10:00", "FILE", "ravi"], ["2027-01-27 11:00", "BACK", "meera"]], "until": "2027-01-27",
+      "checker": ["meera", "2027-01-29 00:00"], "holders": ["2027-01-27 09:00 anand", "2027-01-27 10:00 meera", "2027-01-27 11:00 anand"] },
+    { "name": "sent back after the Actual Date: the Administrator", "acts": [["2027-02-01 09:00", "GIVE", "meera", "ravi"], ["2027-02-01 10:00", "FILE", "ravi"], ["2027-02-01 11:00", "BACK", "meera"]], "until": "2027-02-01",
+      "checker": ["meera", "2027-02-02 00:00"], "holders": ["2027-02-01 09:00 kavita", "2027-02-01 10:00 meera", "2027-02-01 11:00 kavita"] }
+  ]
+}

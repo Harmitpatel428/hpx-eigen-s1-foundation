@@ -1,9 +1,10 @@
 import {
-  act, advance, begin, firstDayWithNobody, Hold, HoldChange, HoldFacts, indiaMoment, mayClose, requestAnswerer, stepError,
+  act, advance, begin, firstDayWithNobody, Hold, HoldChange, HoldFacts, indiaMoment, mayClose, requestAnswerer, secondPerson, stepError, stopAnswerer,
 } from '../../src/domain/holder';
 import { addCalendarDays, PlanningCalendar, subtractWorkingDays, toKey } from '../../src/services/case-planning.dates';
 import { deadlineState, lastOfficeDay } from '../../src/domain/deadline';
 import table from './holder.cases.json';
+import filed from './filing.cases.json';
 import dates from './deadline.cases.json';
 
 type Leave = [string, string, string][];
@@ -12,7 +13,8 @@ type Act = [at: string, kind: string, by?: string, arg?: string, paper?: string]
 
 const day = (s: string) => new Date(`${s}T00:00:00.000Z`);
 const moment = (s: string) => indiaMoment(day(s.slice(0, 10)), s.slice(11));
-const say = (c: HoldChange) => `${new Date(c.at.getTime() + 330 * 60_000).toISOString().slice(0, 16).replace('T', ' ')} ${c.to}`;
+const indian = (d: Date) => new Date(d.getTime() + 330 * 60_000).toISOString().slice(0, 16).replace('T', ' ');
+const say = (c: HoldChange) => `${indian(c.at)} ${c.to}`;
 const calendar = (closed: string[] = []): PlanningCalendar => ({ workingWeekdays: table.calendar.workingWeekdays, holidays: new Set([...table.calendar.holidays, ...closed]) });
 const cal = calendar();
 
@@ -21,13 +23,14 @@ function factsOf(over: Partial<Facts> = {}): HoldFacts {
   return {
     actual: f.actual ? day(f.actual) : null, proposed: f.proposed ? day(f.proposed) : null,
     chain: [f.assignee, f.owner, 'anand', 'sunita', 'kavita'], givenOn: day('2027-01-04'), notStarted: true, papersMissing: true, yearConfirmed: f.yearConfirmed,
+    filing: null, mayCheck: () => true,
     able: (who, _place, on) => !f.leave.some(([p, from, to]) => p === who && on >= day(from) && on <= day(to)),
   };
 }
 
 /** Plays the acts and returns every change of Holder. `every` settles that often in between, as pages and saves do. */
-function play(facts: HoldFacts, acts: Act[], until: string, c = cal, every?: number): { changes: string[]; hold: Hold } {
-  let f = facts, hold: Hold | null = null;
+function play(facts: HoldFacts, acts: Act[], until: string, c = cal, every?: number): { changes: string[]; hold: Hold; checker: [string | null, string | null] | null } {
+  let f = facts, hold: Hold | null = null, checker: [string | null, string | null] | null = null;
   const all: HoldChange[] = [];
   const keep = (r: { hold: Hold; changes: HoldChange[] }) => { hold = r.hold; all.push(...r.changes); };
   const to = (now: Date) => {
@@ -39,12 +42,17 @@ function play(facts: HoldFacts, acts: Act[], until: string, c = cal, every?: num
     if (hold) to(at);
     if (kind === 'GIVE') f = { ...f, chain: [arg!, f.chain[1], f.chain[2], f.chain[3], f.chain[4]], givenOn: day(m.slice(0, 10)) };
     if (!hold) { keep(begin(f, at, c)); if (kind === 'START') continue; if (kind === 'GIVE') continue; }
-    if (kind === 'GIVE') keep(act(f, hold!, { kind, by: by!, at, to: arg! }, c));
+    if (kind === 'FILE') {
+      f = { ...f, filing: { by: by! } };
+      keep(act(f, hold!, { kind, by: by!, at }, c));
+      checker = [hold!.holderId, hold!.answerBy && indian(hold!.answerBy)];
+    } else if (kind === 'BACK') { f = { ...f, filing: null }; keep(act(f, hold!, { kind: 'GIVE', by: by!, at, to: f.chain[0]! }, c)); }
+    else if (kind === 'GIVE') keep(act(f, hold!, { kind, by: by!, at, to: arg! }, c));
     else if (kind === 'STEP') keep(act(f, hold!, { kind, by: by!, at, day: day(arg!), newPaper: paper === 'paper' }, c));
     else keep(act(f, hold!, { kind: 'ANSWER', by: by!, at }, c));
   }
   to(indiaMoment(day(until), '23:00'));
-  return { changes: all.map(say), hold: hold! };
+  return { changes: all.map(say), hold: hold!, checker };
 }
 const rows = table.cases.map(c => [c.name, c] as const);
 
@@ -119,6 +127,61 @@ describe('who answers a request for more days', () => {
   });
   it('from Due soon on it goes above the Keeper', () => expect(requestAnswerer(factsOf(), 'ravi', asked, moment('2027-01-18 10:00'), cal)).toBe('kavita'));
   it('never the person who asked', () => expect(requestAnswerer(factsOf({ assignee: 'meera' }), 'meera', asked, moment('2027-01-05 12:00'), cal)).toBe('anand'));
+});
+
+describe('who checks a filing', () => {
+  const rowsF = filed.cases.map(c => [c.name, c] as const);
+  const facts = (c: (typeof filed.cases)[number]): HoldFacts =>
+    ({ ...factsOf(('facts' in c ? c.facts : {}) as Partial<Facts>), notStarted: false, papersMissing: false, mayCheck: who => !('mayNotCheck' in c && c.mayNotCheck!.includes(who)) });
+
+  it.each(rowsF)('%s', (_name, c) => {
+    const { changes, checker } = play(facts(c), c.acts as Act[], c.until);
+    expect({ changes, checker }).toEqual({ changes: c.holders, checker: c.checker });
+  });
+
+  it.each(rowsF)('%s: settled every 3 hours, the same', (_name, c) => {
+    expect(play(facts(c), c.acts as Act[], c.until, cal, 3 * 3_600_000).changes).toEqual(c.holders);
+  });
+
+  it('filed at 23:50 in India counts as that day', () => {
+    expect(play(factsOf(), [['2027-01-25 10:00', 'GIVE', 'meera', 'ravi'], ['2027-01-25 23:50', 'FILE', 'ravi']], '2027-01-25').checker).toEqual(['meera', '2027-01-28 00:00']);
+  });
+
+  it('never the filer, whatever happens, unless nobody else is there', () => {
+    let seed = 11;
+    const r = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor((seed / 2147483648) * n); };
+    const who = ['ravi', 'meera', 'anand', 'sunita', 'kavita'], on = (n: number) => toKey(addCalendarDays(day('2027-01-04'), n));
+    for (let i = 0; i < 500; i++) {
+      const filer = who[r(5)]!, others = ['anand', 'sunita', 'kavita'].filter(p => p !== filer);
+      // One of the three who did not file it is always there.
+      const here = others[r(others.length)]!, leave: Leave = who.filter(p => p !== here && r(3) === 0).map(p => { const from = r(30); return [p, on(from), on(from + r(20))]; });
+      const start = r(30), { changes, hold } = play(factsOf({ leave, owner: who[r(5)]! }), [[`${on(start)} 09:00`, 'GIVE', 'x', who[r(5)]], [`${on(start)} 12:00`, 'FILE', filer]], on(start + 15));
+      const since = changes.filter(c => c.slice(0, 16) >= `${on(start)} 12:00`).map(c => c.slice(17));
+      expect(since).not.toContain(filer);
+      expect(hold.holderId).not.toBe(filer);
+    }
+  });
+
+  it('names the second person before anything is saved: the first who is there, not silent, and may check', () => {
+    const at = moment('2027-01-05 11:00');
+    expect(secondPerson(factsOf(), [], 'ravi', at, cal)).toBe('meera');
+    expect(secondPerson(factsOf(), [], 'meera', at, cal)).toBe('anand');
+    expect(secondPerson(factsOf(), ['meera'], 'ravi', at, cal)).toBe('anand');
+    expect(secondPerson({ ...factsOf(), mayCheck: who => who === 'kavita' }, [], 'kavita', at, cal)).toBeNull();
+  });
+});
+
+describe('who answers a request to stop', () => {
+  const asked = moment('2027-01-05 11:00');
+  it.each([['2027-01-06 23:59', 'meera'], ['2027-01-07 00:00', 'anand'], ['2027-01-18 10:00', 'kavita']])('at %s: %s', (now, who) => {
+    expect(stopAnswerer(factsOf(), 'ravi', asked, moment(now), cal)).toBe(who);
+  });
+  it('never who asked, never somebody who may not check, null when nobody is left', () => {
+    const now = moment('2027-01-05 12:00');
+    expect(stopAnswerer(factsOf(), 'meera', asked, now, cal)).toBe('anand');
+    expect(stopAnswerer({ ...factsOf(), mayCheck: who => who !== 'meera' }, 'ravi', asked, now, cal)).toBe('anand');
+    expect(stopAnswerer({ ...factsOf(), mayCheck: who => who === 'anand' }, 'anand', asked, now, cal)).toBeNull();
+  });
 });
 
 describe('who may close the daily list', () => {
