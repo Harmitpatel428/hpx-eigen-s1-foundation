@@ -201,7 +201,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
    * POST /api/v1/process/components/:selectionId/… — the answers to "what happens with this one?".
    * accept and more-days: its assignee. next-step: its assignee while holding it, or view-all.
    * more-days/refuse and the first dates (deadline): process:assign. filing: its assignee, or view-all. filing/check:
-   * process:case:complete with view-all, and never who filed it.
+   * process:case:complete with view-all, and never who filed it. stop: process:assign; stop/answer: as filing/check, never who asked.
    */
   type Body = Record<string, unknown>;
   const answers: [path: string, permission: string | string[], run: (ctx: { tenantId: string; userId: string }, id: string, body: Body, req: Request) => Promise<unknown>][] = [
@@ -213,6 +213,8 @@ export function createProcessRouter(prisma: PrismaClient): Router {
     ['filing/upload-url', 'process:view', async (ctx, id, body, req) => { await checkFirmUploadUrlAttempts(ctx.userId, ctx.tenantId); return filings.uploadUrl(ctx, id, body, mayOf(req)); }],
     ['filing', 'process:view', (ctx, id, body, req) => filings.file(ctx, id, body, mayOf(req))],
     ['filing/check', ['process:case:complete', 'process:case:view-all'], (ctx, id, body, req) => filings.check(ctx, id, body, mayOf(req))],
+    ['stop', 'process:assign', (ctx, id, body, req) => filings.askToStop(ctx, id, body, mayOf(req))],
+    ['stop/answer', ['process:case:complete', 'process:case:view-all'], (ctx, id, body, req) => filings.answerStop(ctx, id, body, mayOf(req))],
   ];
   for (const [path, permission, run] of answers) {
     router.post(`/components/:selectionId/${path}`, authMiddleware, ...[permission].flat().map(p => permissionMiddleware(p)),

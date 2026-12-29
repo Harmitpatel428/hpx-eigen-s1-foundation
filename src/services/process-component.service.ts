@@ -70,6 +70,9 @@ export function requireNotFiled(row: HoldRow | undefined) {
   if (row?.open && waitsForCheck(row)) throw new BusinessRuleViolationError('This component is filed. Check the filing first.');
 }
 
+/** Why nothing can be done on it any more, in words. */
+const over = (row: HoldRow) => new BusinessRuleViolationError(row.stoppedAt ? 'This component is stopped.' : row.processStatus === 'COMPLETED' ? 'This component is finished.' : 'This case is finished.');
+
 const CASE_SELECT = {
   id: true, caseNumber: true, status: true, processHandoffState: true, lead: { select: { company: true } },
 } satisfies Prisma.DocCaseSelect;
@@ -292,7 +295,7 @@ export class ProcessComponentService {
    */
   async openComponent(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, documentation: boolean) {
     const found = await this.reach(tx, ctx, selectionId, documentation);
-    if (!found.row.open) throw new BusinessRuleViolationError(found.row.processStatus === 'COMPLETED' ? 'This component is finished.' : 'This case is finished.');
+    if (!found.row.open) throw over(found.row);
     return found;
   }
 
@@ -446,6 +449,9 @@ export class ProcessComponentService {
       const before = await settleBefore(tx, ctx, [selectionId]);
 
       if (before && action !== 'start') throw new BusinessRuleViolationError(action === 'complete' ? 'Enter the filing. Somebody else then checks it.' : 'This component is finished. A new government date starts it again.');
+
+      const row = before?.settled.get(selectionId);
+      if (row?.stoppedAt) throw over(row);
 
       // Re-read under the lock so we never act on a stale status.
       const cur = await tx.docCasePolicyComponent.findFirst({

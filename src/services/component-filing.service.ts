@@ -3,11 +3,11 @@ import { AuditService } from './audit.service';
 import { DocumentService } from './document.service';
 import type { TenantContext } from './documentation.service';
 import { addHistory, HistoryLine, NOT_ON, readDay, readText, wrong } from './component-deadline.service';
-import { Before, HoldRow, holdViews, loadHolds, loadNames, loadStandIns, NO_REQUEST, Recorded, recordActs, waitsForCheck } from './component-holder.service';
-import { ProcessComponentService } from './process-component.service';
+import { asksToStop, Before, HoldRow, holdViews, loadHolds, loadNames, loadStandIns, NO_REQUEST, Recorded, recordActs, stopAnswererOf, waitsForCheck } from './component-holder.service';
+import { ProcessComponentService, requireNotFiled } from './process-component.service';
 import { toKey } from './case-planning.dates';
 import { actualError, filedLate } from '../domain/deadline';
-import { checkBy, indiaDay, secondPerson } from '../domain/holder';
+import { checkBy, indiaDay, secondPerson, stopAnswerer } from '../domain/holder';
 import { today as indiaToday } from '../domain/billing';
 import { AuthorizationError, BusinessRuleViolationError, ConflictError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 import { componentAssigneeWhere } from '../utils/process-eligibility.helper';
@@ -16,7 +16,7 @@ import { handedToProcessWhere } from '../utils/process-case-visibility.helper';
 /**
  * How a component ends once a firm has deadlines on: one person enters the government's number with a proof, another
  * checks it. The proof lies in the file store and its details on the filing; it is not one of the case's documents,
- * so nobody can replace or delete it.
+ * so nobody can replace or delete it. Or it will not be filed: one person asks to stop it, another agrees.
  */
 type Tx = Prisma.TransactionClient;
 type May = { viewAll: boolean; documentation: boolean };
@@ -99,6 +99,7 @@ export class ComponentFilingService {
     const { id: filingId } = await tx.componentFiling.create({
       data: { tenantId: ctx.tenantId, selectionId, round: row.round, number, numberKey: numberKey(number), filedOn, filedBy: ctx.userId, filedAt: before.now, ...file }, select: { id: true },
     });
+    await tx.componentStop.updateMany({ where: { tenantId: ctx.tenantId, selectionId, endedAt: null }, data: { endedAt: before.now } }); // nothing may stand in the way of a filing
     await this.setStatus(tx, ctx, before, row, 'IN_PROGRESS', 'file');
     await this.record(tx, ctx, before, row, docCase, 'COMPONENT_FILING_ENTERED', {
       kind: 'FILED', payload: { number, filedOn: toKey(filedOn), file: file.originalFilename, checksum: file.checksum, filingId },
@@ -128,6 +129,41 @@ export class ComponentFilingService {
         await this.record(tx, ctx, before, row, docCase, 'COMPONENT_FILING_SENT_BACK', { kind: 'SENT_BACK', payload: { number, reason: why } }, { act: to ? { kind: 'GIVE', to, ...by } : { kind: 'ANSWER', ...by }, patch: anew });
       }
       return { right: why === null, holderName: (await holdViews(tx, ctx.tenantId, [selectionId], { userId: ctx.userId, viewAll: true }, before.now))[selectionId]?.holderName ?? null };
+    });
+  }
+
+  /** "Will not be filed." It changes nothing until somebody else agrees; the clock runs. */
+  async askToStop(ctx: TenantContext, selectionId: string, body: Body, may: May): Promise<{ stopId: string; answererName: string | null }> {
+    return this.prisma.$transaction(async tx => {
+      const { docCase, before, row } = await this.components.openComponent(tx, ctx, selectionId, may.viewAll && may.documentation);
+      requireNotFiled(row);
+      if (asksToStop(row)) throw new ConflictError();
+      const reason = readText(body.reason, 'reason', 'Say why it will not be filed.');
+      const { id: stopId } = await tx.componentStop.create({ data: { tenantId: ctx.tenantId, selectionId, round: row.round, reason, askedBy: ctx.userId, askedAt: before.now }, select: { id: true } });
+      await this.record(tx, ctx, before, row, docCase, 'COMPONENT_STOP_ASKED', { kind: 'STOP_ASKED', payload: { reason } }, null);
+      if (row.askDay) await tx.componentHold.updateMany({ where: { tenantId: ctx.tenantId, selectionId }, data: NO_REQUEST }); // it answers a request for more days
+      const who = stopAnswerer(row.facts, ctx.userId, before.now, before.now, before.standIns.cal);
+      return { stopId, answererName: (who && (await loadNames(tx, ctx.tenantId, [who])).get(who)) || null };
+    });
+  }
+
+  /** Agreed: stopped, both names in the history. Not agreed: it stays open, with the reason. Never by who asked. */
+  async answerStop(ctx: TenantContext, selectionId: string, body: Body, may: May): Promise<{ stopped: boolean }> {
+    return this.prisma.$transaction(async tx => {
+      if (!may.viewAll) throw new AuthorizationError();
+      const { docCase, before, row } = await this.components.reach(tx, ctx, selectionId, may.documentation);
+      if (!isId(body.stopId) || typeof body.agree !== 'boolean') throw new ValidationError('Send the request and whether you agree.');
+      const id = body.stopId.toLowerCase(), stop = await tx.componentStop.findFirst({ where: { id, tenantId: ctx.tenantId, selectionId } });
+      if (!stop) throw new ResourceNotFoundError();
+      if (stop.askedBy === ctx.userId) throw new AuthorizationError();
+      if (stop.endedAt || !row.open) throw new ConflictError();
+
+      const refusal = body.agree ? null : readText(body.refusal, 'refusal', 'Say why first. The person who asked will read it.');
+      await tx.componentStop.update({ where: { id }, data: { answeredBy: ctx.userId, endedAt: before.now, refusal } });
+      if (refusal === null) await tx.docCasePolicyComponent.update({ where: { id: selectionId }, data: { stoppedAt: before.now } });
+      const act: Recorded = { act: { kind: 'ANSWER', by: ctx.userId, at: before.now } };
+      await this.record(tx, ctx, before, row, docCase, refusal === null ? 'COMPONENT_STOP_AGREED' : 'COMPONENT_STOP_REFUSED', refusal === null ? { kind: 'STOP_AGREED', payload: { reason: stop.reason } } : { kind: 'STOP_REFUSED', payload: { reason: refusal } }, act);
+      return { stopped: refusal === null };
     });
   }
 
@@ -164,12 +200,14 @@ export class ComponentFilingService {
     if (!s) throw new BusinessRuleViolationError(NOT_ON);
     const [[row], usedOn] = await Promise.all([loadHolds(this.prisma, tenantId, s, [selectionId], now), this.usedOn(ctx, selectionId, number, may)]);
     const r = row!, second = r.hold && secondPerson(r.facts, r.hold.passedOver, userId, now, s.cal);
-    const names = await loadNames(this.prisma, tenantId, [second, r.filedBy]);
+    const agrees = r.hold && (stopAnswererOf(r, s, now) ?? stopAnswerer(r.facts, userId, now, now, s.cal));
+    const names = await loadNames(this.prisma, tenantId, [second, agrees, r.filedBy, r.stopBy]);
     return {
       secondName: (second && names.get(second)) || null,
       checkBy: toKey(indiaDay(new Date(checkBy(r.facts, now, s.cal).getTime() - 1))),
       filing: waitsForCheck(r) ? { id: r.filingId!, number: r.number!, filedOn: toKey(r.filedOn!), byName: names.get(r.filedBy!) ?? null, mine: r.filedBy === userId, file: r.proofName! } : null,
-      stop: null,
+      agreesName: (agrees && names.get(agrees)) || null,
+      stop: asksToStop(r) && may.viewAll ? { id: r.stopId!, reason: r.stopReason!, byName: names.get(r.stopBy!) ?? null, mine: r.stopBy === userId } : null,
       usedOn,
     };
   }

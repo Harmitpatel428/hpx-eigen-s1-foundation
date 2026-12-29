@@ -184,7 +184,7 @@ export async function nearestDates(db: PrismaClient, tenantId: string, caseIds: 
   const today = indiaDay(now);
   const rows = await db.docCasePolicyComponent.findMany({
     where: {
-      tenantId, caseId: { in: caseIds }, deletedAt: null, processStatus: { not: 'COMPLETED' },
+      tenantId, caseId: { in: caseIds }, deletedAt: null, processStatus: { not: 'COMPLETED' }, stoppedAt: null,
       policyAssignment: { deletedAt: null, case: { status: { notIn: ['CLOSED', 'CANCELLED', 'CLOSED_NO_DOCS'] }, processHandoffState: { not: 'COMPLETED' } } },
     },
     select: { caseId: true, component: { select: { name: true } }, deadlines: { where: { closedAt: null }, select: { actualDate: true, proposedDate: true } } },

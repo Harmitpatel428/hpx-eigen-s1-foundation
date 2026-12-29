@@ -176,7 +176,7 @@ describe('in January', () => {
   it('before filing it says who will check it, and until when', async () => {
     clock('2027-01-05 11:00');
     const names = Object.fromEntries((await prisma.user.findMany({ where: { tenantId: w.tenantId } })).map(u => [u.id, u.email.split('@')[0]]));
-    expect(await filings.closing(w.as('priya'), w.selA, undefined, own)).toEqual({ secondName: names[w.who.meera], checkBy: '2027-01-06', filing: null, stop: null, usedOn: null });
+    expect(await filings.closing(w.as('priya'), w.selA, undefined, own)).toEqual({ secondName: names[w.who.meera], checkBy: '2027-01-06', agreesName: names[w.who.meera], filing: null, stop: null, usedOn: null });
     expect(await filings.closing(w.as('meera'), w.selA, undefined, everything)).toMatchObject({ secondName: names[w.who.anand] });
     const { filingId } = await file('GJ-SAMPLE-001', '2027-01-05');
     expect((await filings.closing(w.as('meera'), w.selA, undefined, everything)).filing).toEqual({ id: filingId, number: 'GJ-SAMPLE-001', filedOn: '2027-01-05', byName: names[w.who.priya], mine: false, file: 'ack.pdf' });

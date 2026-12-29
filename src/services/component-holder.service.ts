@@ -2,7 +2,7 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { loadPlanningCalendar } from './case-calendar.service';
 import { PlanningCalendar, toKey } from './case-planning.dates';
 import type { TenantContext } from './documentation.service';
-import { act, advance, begin, firstDayWithNobody, Hold, HoldAct, HoldChange, HoldFacts, indiaDay, indiaMoment, repick, requestAnswerer } from '../domain/holder';
+import { act, advance, begin, firstDayWithNobody, Hold, HoldAct, HoldChange, HoldFacts, indiaDay, indiaMoment, repick, requestAnswerer, stopAnswerer } from '../domain/holder';
 import { DEFAULT_SAFETY, dmy, filedLate, Safety } from '../domain/deadline';
 import { BusinessRuleViolationError } from '../types/exceptions';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
@@ -34,6 +34,8 @@ type Row = {
   askDay: Date | null; askReason: string | null; askBy: string | null; askAt: Date | null; askNo: string | null;
   /** The filing of this round that stands, or the last one that was sent back (`wrong`). */
   filingId: string | null; number: string | null; filedOn: Date | null; filedBy: string | null; checkedBy: string | null; wrong: string | null; proofName: string | null;
+  /** The last request of this round to stop it. */
+  stoppedAt: Date | null; stopId: string | null; stopReason: string | null; stopBy: string | null; stopAskedAt: Date | null; stopAnsweredBy: string | null; stopEnded: Date | null;
 };
 export type HoldRow = Row & { facts: HoldFacts; hold: Hold | null; changes: HoldChange[] };
 /** No source and no reason: staff can get this answer, and a manager's own words are for the history. */
@@ -49,6 +51,9 @@ export type ClosingView = {
   filed?: { on: string; number: string; byName: string | null; mine: boolean; late: boolean };
   checkedByName?: string | null; /** Until which day it has to be checked. */ due?: string | null;
   sentBack?: string; /** Finished before the firm had deadlines. */ beforeChecks?: true;
+  stopped?: { reason: string; agreedByName: string | null; late: boolean };
+  /** `reason` only for who sees every case: a manager's own words are not for staff. */
+  stopAsked?: { reason: string | null; byName: string | null; answererName: string | null; myTurn: boolean };
 };
 /** Columns an act sets besides the Holder itself. */
 type Patch = Partial<Pick<Prisma.ComponentHoldUncheckedUpdateInput, 'acceptedAt' | 'stepText' | 'stepOn' | 'papers' | 'askDay' | 'askReason' | 'askBy' | 'askAt' | 'askNo'>>;
@@ -87,15 +92,15 @@ const away = (s: Pick<StandIns, 'leave'>, who: string, day: Date) => s.leave.som
 /** Whether one of the three can stand in that day. */
 export const standsIn = (s: StandIns): HoldFacts['able'] => (who, _place, day) => s.rights.standIns.has(who) && !away(s, who, day);
 
-/** Components that still have to be filed. Finished, taken off, or on a case that is over: nobody holds them. */
-const OPEN = Prisma.sql`pc."deletedAt" IS NULL AND pa."deletedAt" IS NULL AND c."deletedAt" IS NULL AND l."deletedAt" IS NULL AND pc."processStatus" <> 'COMPLETED'
+/** Components that still have to be filed. Finished, stopped, taken off, or on a case that is over: nobody holds them. */
+const OPEN = Prisma.sql`pc."deletedAt" IS NULL AND pa."deletedAt" IS NULL AND c."deletedAt" IS NULL AND l."deletedAt" IS NULL AND pc."processStatus" <> 'COMPLETED' AND pc."stoppedAt" IS NULL
   AND c.status NOT IN ('CLOSED', 'CANCELLED', 'CLOSED_NO_DOCS') AND c."processHandoffState" <> 'COMPLETED'`;
 
 /** The same set, counted by a question of its own, so that a broken list cannot look like a quiet day. */
 export async function countOpen(db: Db, tenantId: string): Promise<number> {
   return db.docCasePolicyComponent.count({
     where: {
-      tenantId, deletedAt: null, processStatus: { not: 'COMPLETED' },
+      tenantId, deletedAt: null, processStatus: { not: 'COMPLETED' }, stoppedAt: null,
       policyAssignment: { deletedAt: null, case: { deletedAt: null, status: { notIn: ['CLOSED', 'CANCELLED', 'CLOSED_NO_DOCS'] }, processHandoffState: { not: 'COMPLETED' }, lead: { deletedAt: null } } },
     },
   });
@@ -108,7 +113,7 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
   const [asked, ids] = which === 'ALL' ? [Prisma.empty, OPEN] : [Prisma.sql`asked AS MATERIALIZED (SELECT unnest(${which}::uuid[]) AS id),`, Prisma.sql`pc.id IN (SELECT id FROM asked)`];
   return db.$queryRaw<Row[]>`
     WITH ${asked} parts AS (
-      SELECT pc.id, pc."caseId", pc.round, (${OPEN}) AS open, (c.status = 'TRANSFERRED_TO_PROCESS' AND c."processHandoffState" = 'ACCEPTED') AS "inProcess",
+      SELECT pc.id, pc."caseId", pc.round, pc."stoppedAt", (${OPEN}) AS open, (c.status = 'TRANSFERRED_TO_PROCESS' AND c."processHandoffState" = 'ACCEPTED') AS "inProcess",
         (c.status IN ('PENDING_PROCESS_REVIEW', 'TRANSFERRED_TO_PROCESS', 'RETURNED_TO_DOCUMENTATION') OR c."processHandoffState" <> 'NONE' OR c."transferredAt" IS NOT NULL) AS handed,
         pc."processStatus"::text AS "processStatus", pc."assignedTo", pc."assignedAt", pc."createdAt", pc."statusChangedAt",
         c."processAssignedTo" AS "caseOwner", c."assignedTo" AS "docAssignedTo", c."createdAt" AS "caseCreatedAt", l."ownerId" AS "leadOwner"
@@ -121,7 +126,7 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
     SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.version, docs.received, docs.total,
       ARRAY(SELECT "userId"::text FROM "ComponentPassedOver" WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id) AS "passedOver", h."settledTo", h."holderId", h.since, h."answerBy", h."answeredOn", h.idle, h.papers, h."acceptedAt",
       h."stepText", h."stepDay", h."stepOn", h."askDay", h."askReason", h."askBy", h."askAt", h."askNo",
-      f.*
+      f.*, st.*
     FROM parts
     LEFT JOIN "ComponentDeadline" dl ON dl."selectionId" = parts.id AND dl."tenantId" = ${tenantId}::uuid AND dl."closedAt" IS NULL
     LEFT JOIN "ComponentHold" h ON h."selectionId" = parts.id AND h."tenantId" = ${tenantId}::uuid
@@ -134,6 +139,10 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
       SELECT id AS "filingId", number, "filedOn", "filedBy", "checkedBy", wrong, "originalFilename" AS "proofName" FROM "ComponentFiling"
       WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id AND round = parts.round ORDER BY wrong IS NULL DESC, "filedAt" DESC LIMIT 1
     ) f ON true
+    LEFT JOIN LATERAL (
+      SELECT id AS "stopId", reason AS "stopReason", "askedBy" AS "stopBy", "askedAt" AS "stopAskedAt", "answeredBy" AS "stopAnsweredBy", "endedAt" AS "stopEnded" FROM "ComponentStop"
+      WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id AND round = parts.round ORDER BY "askedAt" DESC LIMIT 1
+    ) st ON true
     ORDER BY parts.id`;
 }
 
@@ -320,9 +329,16 @@ export function viewOf(r: HoldRow, s: StandIns, names: Map<string, string>, read
   };
 }
 
-function closingOf(r: HoldRow, names: Map<string, string>, reader: { userId: string }): ClosingView | null {
+export const asksToStop = (r: Row) => r.open && !!r.stopId && !r.stopEnded;
+/** Whose answer a request to stop waits for. Anybody else who may agree can answer as well. */
+export const stopAnswererOf = (r: HoldRow, s: StandIns, now: Date) => (asksToStop(r) ? stopAnswerer(r.facts, r.stopBy!, r.stopAskedAt!, now, s.cal) : null);
+
+function closingOf(r: HoldRow, s: StandIns, names: Map<string, string>, reader: { userId: string; viewAll: boolean }, now: Date): ClosingView | null {
   const name = (id: string | null) => (id && names.get(id)) || null;
-  if (r.wrong !== null && r.open) return { sentBack: r.wrong };
+  if (r.stoppedAt) return { stopped: { reason: r.stopReason ?? '', agreedByName: name(r.stopAnsweredBy), late: !!r.actualDate && indiaDay(r.stoppedAt) > r.actualDate } };
+  const who = stopAnswererOf(r, s, now);
+  const asked = asksToStop(r) && { stopAsked: { reason: reader.viewAll ? r.stopReason : null, byName: name(r.stopBy), answererName: name(who), myTurn: who === reader.userId } };
+  if (r.wrong !== null && r.open) return { sentBack: r.wrong, ...asked };
   if (r.filingId && r.wrong === null) {
     const until = r.hold?.answerBy;
     return {
@@ -330,7 +346,7 @@ function closingOf(r: HoldRow, names: Map<string, string>, reader: { userId: str
       ...(r.checkedBy ? { checkedByName: name(r.checkedBy) } : { due: until ? toKey(indiaDay(new Date(until.getTime() - 1))) : null }),
     };
   }
-  return r.processStatus === 'COMPLETED' ? { beforeChecks: true } : null;
+  return asked || (r.processStatus === 'COMPLETED' ? { beforeChecks: true } : null);
 }
 
 /** The dates and the Holder of each of these components, for one reader; null while the firm has deadlines off. */
@@ -338,12 +354,12 @@ export async function loadBoard(db: Db, tenantId: string, selectionIds: string[]
   const s = loaded === undefined ? await loadStandIns(db, tenantId) : loaded;
   if (!s) return null;
   const rows = await loadHolds(db, tenantId, s, selectionIds, now);
-  const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now), r.filedBy, r.checkedBy]));
+  const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now), r.filedBy, r.checkedBy, r.stopBy, r.stopAnsweredBy, stopAnswererOf(r, s, now)]));
   return {
     safety: s.safety,
     dates: Object.fromEntries(rows.flatMap(r => (r.actualDate ? [[r.id, { actualDate: toKey(r.actualDate), proposedDate: r.proposedDate && toKey(r.proposedDate), version: r.version! }]] : []))),
     holders: Object.fromEntries(rows.flatMap(r => { const v = viewOf(r, s, names, reader, now); return v ? [[r.id, v]] : []; })),
-    closing: Object.fromEntries(rows.flatMap(r => { const v = closingOf(r, names, reader); return v ? [[r.id, v]] : []; })),
+    closing: Object.fromEntries(rows.flatMap(r => { const v = closingOf(r, s, names, reader, now); return v ? [[r.id, v]] : []; })),
   };
 }
 
