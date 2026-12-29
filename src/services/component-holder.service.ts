@@ -52,7 +52,7 @@ export type ClosingView = {
   checkedByName?: string | null; /** Until which day it has to be checked. */ due?: string | null;
   /** Only on what is over: the round a new government date would end. */ round?: number;
   sentBack?: string; /** Finished before the firm had deadlines. */ beforeChecks?: true;
-  stopped?: { reason: string; agreedByName: string | null; late: boolean };
+  stopped?: { reason: string | null; agreedByName: string | null; late: boolean }; // reason: not for staff
   /** `reason` only for who sees every case: a manager's own words are not for staff. */
   stopAsked?: { reason: string | null; byName: string | null; answererName: string | null; myTurn: boolean };
 };
@@ -377,7 +377,7 @@ export function closingOf(r: HoldRow, s: StandIns, names: Map<string, string>, r
 }
 function whatClosed(r: HoldRow, s: StandIns, names: Map<string, string>, reader: { userId: string; viewAll: boolean }, now: Date): ClosingView | null {
   const name = (id: string | null) => (id && names.get(id)) || null;
-  if (r.stoppedAt) return { stopped: { reason: r.stopReason ?? '', agreedByName: name(r.stopAnsweredBy), late: !!r.actualDate && indiaDay(r.stoppedAt) > r.actualDate } };
+  if (r.stoppedAt) return { stopped: { reason: reader.viewAll ? r.stopReason ?? '' : null, agreedByName: name(r.stopAnsweredBy), late: !!r.actualDate && indiaDay(r.stoppedAt) > r.actualDate } };
   const who = stopAnswererOf(r, s, now);
   const asked = asksToStop(r) && { stopAsked: { reason: reader.viewAll ? r.stopReason : null, byName: name(r.stopBy), answererName: name(who), myTurn: who === reader.userId } };
   if (r.wrong !== null && r.open) return { sentBack: r.wrong, ...asked };
