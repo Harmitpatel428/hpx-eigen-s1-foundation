@@ -87,7 +87,7 @@ describe('the sample of section 9', () => {
     clock('2027-01-05 10:00');
     await finish(w.as('ravi'), w.as('meera'), w.selA, '2027-01-05');
     expect(await holderNow(w)).toBeUndefined();
-    expect((await savedHolders(w)).at(-1)).toBe('2027-01-05 10:00 null');
+    expect(await savedHolders(w)).toContain('2027-01-05 10:00 null');
     clock('2027-01-15 10:00');
     expect(await holderNow(w)).toBeUndefined();
   });

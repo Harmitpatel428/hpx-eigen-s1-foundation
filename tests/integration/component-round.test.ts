@@ -78,6 +78,13 @@ describe('in January', () => {
     expect(await refused(again({}, w.selA, processOnly))).toEqual([404, expect.any(String)]);
     expect((await sel(w.selA)).round).toBe(1);
   });
+  it('not on a client in the Recycle Bin', async () => {
+    await finish(w.as('ravi'), w.as('meera'), w.selA, '2027-01-05');
+    const { leadId } = await prisma.docCase.findUniqueOrThrow({ where: { id: w.caseId } });
+    await prisma.lead.update({ where: { id: leadId }, data: { deletedAt: new Date() } });
+    expect(await refused(again())).toEqual([422, 'Restore the client first.']);
+    expect((await sel(w.selA)).round).toBe(1);
+  });
   it('nothing of round 1 shows in round 2, and round 2 is filed and checked by itself', async () => {
     const { filingId } = await enter(w.as('ravi'), w.selA, own, 'WRONG', '2027-01-05');
     await filings.check(w.as('meera'), w.selA, { filingId, right: false, wrong: 'No such number' }, everything);

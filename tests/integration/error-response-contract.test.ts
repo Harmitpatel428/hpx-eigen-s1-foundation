@@ -20,7 +20,7 @@ function send(err: unknown): { status: number; raw: string } {
 }
 
 const existing = Object.entries(exceptions).filter(([name, C]) =>
-  typeof C === 'function' && C.prototype instanceof AppException && !['BulkAssignRejectedError', 'TooManyTriesError'].includes(name)) as [string, new (...a: any[]) => InstanceType<typeof AppException>][];
+  typeof C === 'function' && C.prototype instanceof AppException && !['BulkAssignRejectedError', 'OpenComponentsError', 'TooManyTriesError'].includes(name)) as [string, new (...a: any[]) => InstanceType<typeof AppException>][];
 
 describe('error response contract', () => {
   it('covers the existing exception classes', () => expect(existing.length).toBeGreaterThan(10));
@@ -43,6 +43,13 @@ describe('error response contract', () => {
     expect(send(new Error('boom'))).toEqual({
       status: 500, raw: JSON.stringify({ code: 'INTERNAL_ERROR', message: 'An unexpected error occurred.', correlationId: 'unknown' }),
     });
+  });
+
+  it('open components are named in the sentence and in details', () => {
+    const open = [{ selectionId: 's1', componentName: 'Interest', clientName: 'Indus', state: 'DUE_SOON', holderName: 'Meera' }] as ConstructorParameters<typeof exceptions.OpenComponentsError>[0];
+    const { status, raw } = send(new exceptions.OpenComponentsError(open));
+    expect(status).toBe(422);
+    expect(JSON.parse(raw)).toMatchObject({ code: 'COMPONENTS_OPEN', message: 'Indus still has 1 open component: Interest (held by Meera). File each one and have it checked, or stop it with a reason.', details: { open } });
   });
 
   it('a bulk rejection adds details', () => {

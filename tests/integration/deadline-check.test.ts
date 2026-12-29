@@ -187,6 +187,14 @@ describe('filed and asked to stop', () => {
     await enter(w.as('ravi'), last, own, 'B', '2027-01-05');
     expect(await only()).toMatchObject({ componentName: 'Last', state: 'FILED', decided: false });
   });
+  it('sent back today: decided for today, asked again tomorrow', async () => {
+    const id = await add(w, 'Back', near), { filingId } = await enter(w.as('ravi'), id, own, 'GJ-1', '2027-01-05');
+    clock('2027-01-05 11:00');
+    await filings.check(w.as('meera'), id, { filingId, right: false, wrong: 'No such number' }, everything);
+    expect(await only()).toMatchObject({ state: 'DUE_SOON', decided: true, decision: { kind: 'SENT_BACK', text: 'No such number' } });
+    clock('2027-01-06 10:00');
+    expect(await only()).toMatchObject({ decided: false });
+  });
   it('a step chosen before the filing decides nothing after it', async () => {
     const id = await add(w, 'Filed', near);
     await step(w, id, '2027-01-06');
@@ -208,6 +216,7 @@ describe('filed and asked to stop', () => {
     await expect(step(w, id, '2027-01-06', 'meera')).rejects.toMatchObject({ httpStatus: 422, message: 'Answer the request to stop first.' });
     await step(w, id, '2027-01-06');
     expect(await only()).toMatchObject({ decided: true });
+    clock('2027-01-05 10:30');
     const { stop } = await filings.closing(w.as('meera'), id, undefined, everything);
     await filings.answerStop(w.as('meera'), id, { stopId: stop!.id, agree: false, refusal: 'They still want it' }, everything);
     expect(await only()).toMatchObject({ decided: true, decision: { kind: 'STOP_REFUSED', text: 'They still want it' } });

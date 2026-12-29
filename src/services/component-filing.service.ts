@@ -78,7 +78,9 @@ export class ComponentFilingService {
         await settle(true);
         return saved;
       } catch (err) {
-        await settle(false);
+        // The save may have worked with only its answer lost: the copy goes only when it is certain that no filing has it.
+        const unused = await this.prisma.componentFiling.findFirst({ where: { tenantId: ctx.tenantId, storageKey: file.storageKey }, select: { id: true } }).then(f => !f, () => false);
+        if (unused) await settle(false);
         throw err;
       }
     } catch (err) {
@@ -179,6 +181,7 @@ export class ComponentFilingService {
       if (body.round !== row.round) throw new ConflictError(); // somebody else started it
       if (row.open) throw new BusinessRuleViolationError('This component is still open. Change its dates instead.');
       if (['CLOSED', 'CANCELLED', 'CLOSED_NO_DOCS'].includes(docCase.status) || !(row.stoppedAt || row.processStatus === 'COMPLETED')) throw new BusinessRuleViolationError('Open the case again first.');
+      if (!(await tx.docCase.count({ where: { id: docCase.id, tenantId, deletedAt: null, lead: { deletedAt: null } } }))) throw new BusinessRuleViolationError('Restore the client first.');
       const dates = readNew(body, indiaToday(now), s.cal, s.safety), round = row.round + 1;
 
       // Around it, because the case may come back to life and other components with it.

@@ -7,6 +7,7 @@ import { toKey } from '../../src/services/case-planning.dates';
 import { today as indiaToday } from '../../src/domain/billing';
 import { baseUrl, call, EXEC_PERMS, get, MANAGER_PERMS, mkUser, post, prisma, seedWorld, sel, startServer, stopServer, uid } from '../helpers/process-world';
 import { clock, components, DATES, everything, January, january, own, savedHolders } from '../helpers/sample-january';
+import { ComponentFilingService } from '../../src/services/component-filing.service';
 import { enter, fakeStore, filings, objects, PDF, upload } from '../helpers/file-store';
 
 beforeAll(async () => { fakeStore(); await startServer(); }, 60_000);
@@ -151,6 +152,21 @@ describe('in January', () => {
     spy.mockRestore();
     expect(await prisma.componentFiling.count({ where: { tenantId: w.tenantId } })).toBe(0);
     expect(await refused(filings.file(w.as('priya'), w.selA, body, own))).toBe('saved');
+  });
+
+  it.each([['and is found again', false], ['and so is the look after it', true]])('saved, but the answer of the database is lost %s: the proof stays', async (_, blind) => {
+    const body = { number: 'N', filedOn: '2027-01-25', ...(await upload(w.as('priya'), w.selA, own)) };
+    let lost = false;
+    const lossy = new Proxy(prisma, { get: (t, k) => k === '$transaction' ? async (...a: unknown[]) => {
+      const r = await (t.$transaction as (...x: unknown[]) => Promise<{ filingId?: string }>)(...a);
+      if (r.filingId) { lost = true; throw new Error('connection lost'); }
+      return r;
+    } : k === 'componentFiling' && lost && blind ? { findFirst: async () => { throw new Error('still lost'); } } : Reflect.get(t, k) });
+    const r = await new ComponentFilingService(lossy as typeof prisma).file(w.as('priya'), w.selA, body, own).catch((e: Error) => e.message);
+    const { id, storageKey } = await prisma.componentFiling.findFirstOrThrow({ where: { tenantId: w.tenantId } });
+    expect(objects.has(storageKey)).toBe(true);
+    expect(r).toEqual(blind ? expect.any(String) : { filingId: id, holderName: expect.any(String) });
+    expect(await filings.file(w.as('priya'), w.selA, body, own)).toMatchObject({ filingId: id });
   });
 
   it('a number used before is said: with its client to who may see it, without a name to everybody else', async () => {

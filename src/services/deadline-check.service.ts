@@ -28,8 +28,9 @@ function lineOf(r: HoldRow, s: StandIns, today: Date): Line {
   // Giving it to someone asks that person anew, so the Holder rules do not count it as answered; the list does.
   const givenToday = r.inProcess && !!r.assignedAt && r.assignedAt >= indiaMoment(today, '00:00');
   const dates = deadlineState(r.actualDate, r.proposedDate, today, s.cal), step = r.hold!.stepDay, answered = r.hold!.answeredOn ?? null;
-  const acted = answered?.getTime() === today.getTime() || givenToday;
   const asked = !!r.askDay && !r.askNo, isToday = (d: Date | null) => !!d && indiaDay(d).getTime() === today.getTime();
+  // Sending a filing back asks its assignee anew as well.
+  const acted = answered?.getTime() === today.getTime() || givenToday || (!!r.wrong && isToday(r.checkedAt));
   const closedDay = !!r.proposedDate && r.proposedDate >= today && !isWorkingDay(r.proposedDate, s.cal);
   const stepCame = !!step && step <= today && (acted || !answered || answered < step);
   const needs = asked || dates !== 'NOT_DUE' || closedDay || stepCame || r.hold!.holderId === s.trio[0];

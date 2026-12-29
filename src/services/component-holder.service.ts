@@ -33,7 +33,7 @@ type Row = {
   acceptedAt: Date | null; stepText: string | null; stepDay: Date | null; stepOn: Date | null;
   askDay: Date | null; askReason: string | null; askBy: string | null; askAt: Date | null; askNo: string | null;
   /** The filing of this round that stands, or the last one that was sent back (`wrong`). */
-  filingId: string | null; number: string | null; filedOn: Date | null; filedAt: Date | null; filedBy: string | null; checkedBy: string | null; wrong: string | null; proofName: string | null;
+  filingId: string | null; number: string | null; filedOn: Date | null; filedAt: Date | null; filedBy: string | null; checkedBy: string | null; checkedAt: Date | null; wrong: string | null; proofName: string | null;
   /** The last request of this round to stop it. */
   stoppedAt: Date | null; stopId: string | null; stopReason: string | null; stopBy: string | null; stopAskedAt: Date | null; stopAnsweredBy: string | null; stopEnded: Date | null;
 };
@@ -137,7 +137,7 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
       WHERE s."tenantId" = ${tenantId}::uuid AND s."deletedAt" IS NULL AND s."policyComponentId" = parts.id
     ) docs
     LEFT JOIN LATERAL (
-      SELECT id AS "filingId", number, "filedOn", "filedAt", "filedBy", "checkedBy", wrong, "originalFilename" AS "proofName" FROM "ComponentFiling"
+      SELECT id AS "filingId", number, "filedOn", "filedAt", "filedBy", "checkedBy", "checkedAt", wrong, "originalFilename" AS "proofName" FROM "ComponentFiling"
       WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id AND round = parts.round ORDER BY wrong IS NULL DESC, "filedAt" DESC LIMIT 1
     ) f ON true
     LEFT JOIN LATERAL (
