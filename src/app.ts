@@ -141,6 +141,10 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
+// A lead import is every row of a file in one request (up to 5,000 rows with their custom fields), far past
+// the limit below. The larger body is read only for a signed-in caller.
+app.use('/api/v1/leads/import', authMiddleware, express.json({ limit: '16mb' }));
+
 // Keep raw bytes for webhook HMAC verification (signature is computed over the
 // exact request body, not the re-serialized parsed object).
 app.use(express.json({

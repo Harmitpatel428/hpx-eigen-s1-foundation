@@ -22,6 +22,7 @@ import express, { Request, Response, NextFunction } from 'express';
 
 import { createLeadsRouter } from '../../src/routes/leads.router';
 import { AppException } from '../../src/types/exceptions';
+import app from '../../src/app';
 
 const prisma = new PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
@@ -289,6 +290,55 @@ describe('POST /api/v1/leads/import — custom fields / ownership / tags', () =>
       include: { tags: true },
     });
     expect(lead!.tags.map((a) => a.tagId)).toEqual([tag!.id]);
+  });
+
+  it('C07 — a value that does not fit its field type rejects the row, by field name; good ones are stored in the field\'s own form', async () => {
+    const t = await makeImporterTenant();
+    const make = async (name: string, type: string, options: string[] = []) =>
+      (await prisma.leadFieldDef.create({ data: { id: uid(), tenantId: t.tenantId, name, key: name.toLowerCase(), type, options } })).id;
+    const num = await make('Budget', 'number');
+    const date = await make('Renewal', 'date');
+    const drop = await make('Policy', 'dropdown', ['CEICED']);
+    const row = (firstName: string, values: Array<[string, unknown]>) =>
+      ({ firstName, lastName: 'Typed', customFieldValues: values.map(([fieldId, value]) => ({ fieldId, value })) });
+
+    const r = await api('POST', '/api/v1/leads/import', {
+      token: t.token,
+      body: { rows: [
+        row('Good', [[num, '007.50'], [date, '31/01/2027'], [drop, ' ceiced ']]),
+        row('Bad', [[num, '1,00,000'], [date, '31/02/2027'], [drop, 'Maybe']]),
+        row('Shape', [[num, { a: 1 }]]),
+      ] },
+    });
+
+    expect(r.body.data.imported).toBe(1);
+    expect(r.body.data.errors).toEqual([
+      { row: 2, message: 'Budget: "1,00,000" is not a number.' },
+      { row: 2, message: 'Renewal: "31/02/2027" is not a date (use day/month/year).' },
+      { row: 2, message: 'Policy: "Maybe" is not one of the options (CEICED).' },
+      { row: 3, message: 'Budget: must be text.' },
+    ]);
+    const lead = await prisma.lead.findFirst({ where: { tenantId: t.tenantId, firstName: 'Good' } });
+    expect(lead!.customFieldValues).toEqual([
+      { fieldId: num, value: '007.50' }, { fieldId: date, value: '2027-01-31' }, { fieldId: drop, value: 'CEICED' },
+    ]);
+    expect(await prisma.lead.count({ where: { tenantId: t.tenantId } })).toBe(1);
+  });
+
+  it('C08 — the real app takes a large import from a signed-in user (rows with custom fields pass 512 KB)', async () => {
+    const t = await makeImporterTenant();
+    const rows = [{ firstName: 'Big', lastName: 'File', notes: 'x'.repeat(600_000) }];
+    const real = app.listen(0, '127.0.0.1');
+    await new Promise((res) => real.once('listening', res));
+    const url = `http://127.0.0.1:${(real.address() as { port: number }).port}/api/v1/leads/import`;
+    const post = (auth: Record<string, string>) =>
+      fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body: JSON.stringify({ rows }) });
+    try {
+      expect((await post({ Authorization: `Bearer ${t.token}` })).status).toBe(200);
+      expect((await post({})).status).toBe(401); // the large body is read only after sign-in
+    } finally {
+      await new Promise((res) => real.close(res));
+    }
   });
 
 });

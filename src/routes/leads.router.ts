@@ -12,6 +12,7 @@ import {
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { LeadService, FOLLOW_UP_REQUIRED_STAGES } from '../services/lead.service';
 import { ValidationError, ResourceNotFoundError, AuthorizationError } from '../types/exceptions';
+import { checkCustomValue } from '../utils/custom-field-value';
 import { checkImportRateLimit, checkBulkOperationLimit } from '../services/auth/RateLimitService';
 import { buildOwnerFilter, buildAssigneeConjuncts, isOrganizationAdmin, ScopeType } from '../utils/scope.helper';
 import { leadReadableViaCase, leadViaVisibleCaseWhere } from '../utils/doc-case-visibility.helper';
@@ -680,15 +681,6 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
             invalidRowIndices.add(i);
             continue;
           }
-          if (Array.isArray(row.customFieldValues)) {
-            for (const v of row.customFieldValues) {
-              if (typeof v?.value === 'string' && v.value.length > 1000) {
-                rowErrors.push({ row: i + 1, message: 'Custom field value must be 1,000 characters or fewer.' });
-                invalidRowIndices.add(i);
-                break;
-              }
-            }
-          }
         }
 
         // Resolve custom-field definitions and owner ids ONCE, scoped to this
@@ -700,20 +692,28 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         };
 
         const cfIds = [...new Set(stillValidIdx().flatMap((i) => (rows[i]!.customFieldValues ?? []).map((v) => v?.fieldId).filter((v): v is string => typeof v === 'string')))];
-        let validCfIds = new Set<string>();
+        let cfDefs = new Map<string, { name: string; type: string; options: unknown }>();
         if (cfIds.length > 0) {
           const defs = await (prisma as any).leadFieldDef.findMany({
             where: { id: { in: cfIds }, tenantId },
-            select: { id: true },
+            select: { id: true, name: true, type: true, options: true },
           });
-          validCfIds = new Set<string>(defs.map((d: { id: string }) => d.id));
+          cfDefs = new Map(defs.map((d: { id: string; name: string; type: string; options: unknown }) => [d.id, d]));
         }
         for (const i of stillValidIdx()) {
           for (const v of rows[i]!.customFieldValues ?? []) {
-            if (!v || typeof v.fieldId !== 'string' || !UUID_RE.test(v.fieldId) || !validCfIds.has(v.fieldId)) {
+            const def = v && typeof v.fieldId === 'string' && UUID_RE.test(v.fieldId) ? cfDefs.get(v.fieldId) : undefined;
+            if (!def) {
               rowErrors.push({ row: i + 1, message: 'Unknown custom field — the referenced field does not exist in your organization.' });
               invalidRowIndices.add(i);
               break;
+            }
+            const checked = checkCustomValue(def, v.value);
+            if ('error' in checked) {
+              rowErrors.push({ row: i + 1, message: `${def.name}: ${checked.error}` });
+              invalidRowIndices.add(i);
+            } else {
+              v.value = checked.value;
             }
           }
         }
