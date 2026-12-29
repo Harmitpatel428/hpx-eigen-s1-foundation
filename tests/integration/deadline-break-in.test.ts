@@ -1,4 +1,6 @@
 /** Every address of the deadlines, tried with the records of another firm and with those a role may not reach. */
+import { randomUUID } from 'crypto';
+import { fakeStore } from '../helpers/file-store';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';
 
 import { today as indiaToday } from '../../src/domain/billing';
@@ -9,9 +11,10 @@ const today = indiaToday(), inDays = (n: number) => toKey(addCalendarDays(today,
 type World = Awaited<ReturnType<typeof seedWorld>>;
 let ours: World, theirs: World, early: { caseId: string; sel: string };
 const people: Record<string, string | undefined> = {};
-const holiday: Record<string, string> = {}, leave: Record<string, string> = {};
+const holiday: Record<string, string> = {}, leave: Record<string, string> = {}, filing: Record<string, string> = {}, stop: Record<string, string> = {};
 
 beforeAll(async () => {
+  fakeStore();
   await startServer();
   [ours, theirs] = [await seedWorld({ deadlinesSince: addCalendarDays(today, -10) }), await seedWorld({ deadlinesSince: addCalendarDays(today, -10) })];
   for (const w of [ours, theirs]) {
@@ -19,6 +22,9 @@ beforeAll(async () => {
     await prisma.componentDeadline.create({ data: { tenantId: w.tenantId, selectionId: w.selA, actualDate: addCalendarDays(today, 60), proposedDate: addCalendarDays(today, 40), source: 'Sample', setBy: w.manager.user.id } });
     const calendar = await prisma.workingCalendar.create({ data: { tenantId: w.tenantId } });
     holiday[w.tenantId] = (await prisma.calendarHoliday.create({ data: { tenantId: w.tenantId, calendarId: calendar.id, date: addCalendarDays(today, 100), label: 'Sample' } })).id;
+    // Component B is filed and waits for its check; A is asked to be stopped.
+    filing[w.tenantId] = (await prisma.componentFiling.create({ data: { tenantId: w.tenantId, selectionId: w.selB, round: 1, number: 'SECRET', numberKey: 'SECRET', filedOn: today, filedBy: w.deputy.user.id, uploadId: randomUUID(), storageKey: 'k', originalFilename: 'a.pdf', mimeType: 'application/pdf', sizeBytes: 1, checksum: 'c' } })).id;
+    stop[w.tenantId] = (await prisma.componentStop.create({ data: { tenantId: w.tenantId, selectionId: w.selA, round: 1, reason: 'x', askedBy: w.deputy.user.id } })).id;
     leave[w.tenantId] = (await prisma.userAway.create({ data: { tenantId: w.tenantId, userId: w.execB.user.id, from: addCalendarDays(today, 5), to: addCalendarDays(today, 6), setBy: w.manager.user.id } })).id;
   }
   // A case of our own firm that is still in Documentation: only who sees every Documentation case may touch its dates.
@@ -40,13 +46,17 @@ const doors = (sel: string, w: World): [Parameters<typeof call>[0], string, unkn
   ['POST', `/process/components/${sel}/accept`], ['POST', `/process/components/${sel}/next-step`, { text: 'x', day: inDays(0) }], ['POST', `/process/components/${sel}/more-days`, { day: inDays(41), reason: 'x' }],
   ['POST', `/process/components/${sel}/more-days/refuse`, { reason: 'x' }], ['POST', `/process/components/${sel}/deadline`, DATES], ['PATCH', `/process/components/${sel}/deadline`, { version: 1, proposedDate: inDays(38), reason: 'x' }],
   ['POST', `/process/components/${sel}/assign`, { assigneeUserId: ours.execB.user.id }],
+  ['GET', `/process/components/${sel}/closing?number=SECRET`], ['POST', `/process/components/${sel}/filing/upload-url`, { fileName: 'a.pdf', contentType: 'application/pdf', fileSizeBytes: 9 }],
+  ['POST', `/process/components/${sel}/filing`, { number: 'N', filedOn: inDays(0), uploadId: filing[w.tenantId], fileName: 'a.pdf' }], ['POST', `/process/components/${sel}/filing/check`, { filingId: filing[w.tenantId], right: true }],
+  ['POST', `/process/components/${sel}/stop`, { reason: 'x' }], ['POST', `/process/components/${sel}/stop/answer`, { stopId: stop[w.tenantId], agree: true }], ['POST', `/process/components/${sel}/round`, { ...DATES, round: 1 }],
+  ['GET', `/process/files/${filing[w.tenantId]}/content`],
   ['DELETE', `/settings/deadlines/holidays/${holiday[w.tenantId]}`], ['POST', `/settings/deadlines/leave/${leave[w.tenantId]}/end`],
 ];
 /** Everything of a firm that these addresses could change. */
 const state = async (tenantId: string) => JSON.stringify(await Promise.all([
   prisma.tenantSettings.findMany({ where: { tenantId } }), prisma.docCasePolicyComponent.findMany({ where: { tenantId }, orderBy: { id: 'asc' } }), prisma.componentDeadline.findMany({ where: { tenantId }, orderBy: { selectionId: 'asc' } }),
   prisma.componentDeadlineEvent.findMany({ where: { tenantId }, orderBy: { id: 'asc' } }), prisma.componentHold.findMany({ where: { tenantId }, orderBy: { selectionId: 'asc' } }), prisma.userAway.findMany({ where: { tenantId }, orderBy: { id: 'asc' } }),
-  prisma.calendarHoliday.findMany({ where: { tenantId }, orderBy: { id: 'asc' } }), prisma.holidayYear.findMany({ where: { tenantId }, orderBy: { year: 'asc' } }), prisma.deadlineDayCheck.findMany({ where: { tenantId }, orderBy: { day: 'asc' } }), prisma.componentPassedOver.count({ where: { tenantId } }), prisma.auditLog.count({ where: { tenantId } }),
+  prisma.calendarHoliday.findMany({ where: { tenantId }, orderBy: { id: 'asc' } }), prisma.holidayYear.findMany({ where: { tenantId }, orderBy: { year: 'asc' } }), prisma.deadlineDayCheck.findMany({ where: { tenantId }, orderBy: { day: 'asc' } }), prisma.componentPassedOver.count({ where: { tenantId } }), prisma.componentFiling.findMany({ where: { tenantId } }), prisma.componentStop.findMany({ where: { tenantId } }), prisma.auditLog.count({ where: { tenantId } }),
 ]), (_k, v) => (typeof v === 'bigint' ? String(v) : v));
 
 describe('another firm', () => {
