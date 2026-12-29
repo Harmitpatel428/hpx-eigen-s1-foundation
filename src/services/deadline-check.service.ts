@@ -133,7 +133,7 @@ export class DeadlineCheckService {
         where: { tenantId, id: { in: ids } },
         select: {
           id: true, component: { select: { name: true } },
-          policyAssignment: { select: { caseType: { select: { name: true } }, case: { select: { caseNumber: true, status: true, lead: { select: { company: true, firstName: true, lastName: true } } } } } },
+          policyAssignment: { select: { caseType: { select: { name: true } }, case: { select: { caseNumber: true, status: true, processHandoffState: true, lead: { select: { company: true, firstName: true, lastName: true } } } } } },
           deadlines: { where: { closedAt: null }, select: { noRoomReason: true } },
         },
       }),
@@ -155,7 +155,7 @@ export class DeadlineCheckService {
       return {
         selectionId: r.id, caseId: r.caseId, componentName: p.component.name, policyName: p.policyAssignment.caseType.name, caseNumber: c.caseNumber,
         companyName: c.lead.company, clientName: [c.lead.firstName, c.lead.lastName].filter(Boolean).join(' '),
-        inProcess: r.inProcess, state: r.state, processStatus: r.processStatus,
+        inProcess: r.inProcess, ...((r.state === 'COMPLETED' || r.state === 'STOPPED') && { reopens: c.processHandoffState === 'COMPLETED', doesName: name(r.assignedTo) }), state: r.state, processStatus: r.processStatus,
         assignee: r.assignedTo && r.inProcess ? { id: r.assignedTo, name: name(r.assignedTo), silentSince: r.passedOver.includes(r.assignedTo) || r.hold?.passedOver.includes(r.assignedTo) ? toKey(indiaDay(r.assignedAt ?? r.createdAt)) : null } : null,
         deadline: r.actualDate ? { actualDate: toKey(r.actualDate), proposedDate: r.proposedDate && toKey(r.proposedDate), version: r.version! } : null,
         noRoomReason: p.deadlines[0]?.noRoomReason ?? null,

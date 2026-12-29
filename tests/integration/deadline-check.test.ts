@@ -232,6 +232,10 @@ describe('filed and asked to stop', () => {
     expect(r.lines.map(l => [l.componentName, l.state])).toEqual([['Undated', 'STOPPED'], ['Late', 'COMPLETED'], ['Fine', 'COMPLETED'], ['Before', 'COMPLETED']]);
     expect(r.lines.map(l => l.closing)).toMatchObject([{ stopped: { reason: 'Client withdrew' }, round: 1 }, { filed: { late: true } }, { filed: { late: false } }, { beforeChecks: true }]);
     expect(r.counts).toMatchObject({ closed: 4, open: 0 });
+    // What the "new government date" window says: who does the work again, and whether the case comes back to life.
+    expect(r.lines.map(l => [l.reopens, l.doesName])).toEqual(r.lines.map(() => [false, expect.any(String)]));
+    await prisma.docCase.update({ where: { id: w.caseId }, data: { processHandoffState: 'COMPLETED' } });
+    expect((await see(w, 'closed')).lines.map(l => l.reopens)).toEqual([true, true, true, true]);
   });
   it('queue: a filed one comes after Due soon and before the undated; a stopped one never', async () => {
     const nearest = async () => (await cases.listCasesForProcess(w.as('meera'), {})).cases[0]!.nearest;
