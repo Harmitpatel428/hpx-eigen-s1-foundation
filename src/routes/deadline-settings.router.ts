@@ -22,6 +22,7 @@ export function createDeadlineSettingsRouter(prisma: PrismaClient): Router {
   const id = (req: Request) => { if (!UUID_RE.test(req.params.id!)) throw new ResourceNotFoundError(); return req.params.id!; };
 
   router.get('/', answer(ctx => svc.read(ctx)));
+  router.post('/on', answer(async ctx => svc.switchOn(ctx)));
   router.put('/people', answer((ctx, req) => svc.people(ctx, body(req))));
   router.put('/office-days', answer((ctx, req) => svc.officeDays(ctx, body(req))));
   router.put('/safety-days', answer(async (ctx, req) => svc.safetyDays(ctx, body(req))));

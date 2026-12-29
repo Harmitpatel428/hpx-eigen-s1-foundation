@@ -30,7 +30,7 @@ describe('who may come in', () => {
   it('403 for everybody without role:manage, also for the Keeper', async () => {
     const w = await world();
     for (const who of [w.manager, w.execA, w.keeper]) {
-      for (const [m, p] of [['GET', ''], ['PUT', '/people'], ['PUT', '/office-days'], ['PUT', '/safety-days'], ['POST', '/holidays'], ['DELETE', `/holidays/${uid()}`], ['POST', `/years/${year}/confirm`], ['POST', '/leave'], ['POST', `/leave/${uid()}/end`]] as const) {
+      for (const [m, p] of [['GET', ''], ['PUT', '/people'], ['PUT', '/office-days'], ['PUT', '/safety-days'], ['POST', '/holidays'], ['DELETE', `/holidays/${uid()}`], ['POST', '/on'], ['POST', `/years/${year}/confirm`], ['POST', '/leave'], ['POST', `/leave/${uid()}/end`]] as const) {
         expect([m, p, (await at(m, p, w, {}, who)).status]).toEqual([m, p, 403]);
       }
     }
@@ -43,6 +43,60 @@ describe('who may come in', () => {
     expect((await at('POST', `/leave/${theirs.id}/end`, w)).status).toBe(404);
     expect((await at('DELETE', `/holidays/${holiday.id}`, w)).status).toBe(404);
     expect(await read(b)).toMatchObject({ leave: [{ id: theirs.id }], holidays: [{ id: holiday.id }] });
+  });
+});
+
+describe('switching deadlines on', () => {
+  const named = (w: W) => ({ keeperId: w.keeper.user.id, deputyId: w.deputy.user.id, administratorId: w.administrator.user.id });
+  const off = async () => { // seedWorld names nobody while off
+    const w = await world(false), stand = () => mkUser(w.tenantId, STAND_IN_PERMS);
+    const [keeper, deputy, administrator] = [await stand(), await stand(), await stand()];
+    return { ...w, keeper, deputy, administrator };
+  };
+
+  it('on from today: everybody open gets a Holder, the log says who did it, the other firm stays off', async () => {
+    const [w, other] = [await off(), await off()];
+    await at('PUT', '/people', w, named(w));
+    const r = await at('POST', '/on', w);
+    expect(r.status).toBe(200);
+    expect(r.body.data).toMatchObject({ since: inDays(0), open: expect.any(Number) });
+    expect(r.body.data.open).toBeGreaterThan(0);
+    expect(await prisma.componentHold.count({ where: { tenantId: w.tenantId } })).toBe(r.body.data.open);
+    expect((await log(w, 'DEADLINES_SWITCHED_ON'))[0]).toMatchObject({ actorUserId: w.boss.user.id });
+    expect((await read(other)).since).toBeNull();
+  });
+
+  it('refused while a place is empty, and nothing is switched on', async () => {
+    const w = await off(), r = await at('POST', '/on', w);
+    expect([r.status, r.body.message]).toEqual([400, 'Name the Keeper, the Deputy and the Administrator first.']);
+    expect((await read(w)).since).toBeNull();
+    expect(await prisma.componentHold.count({ where: { tenantId: w.tenantId } })).toBe(0);
+  });
+
+  it('refused when a named person cannot see every case any more', async () => {
+    const w = await off();
+    await at('PUT', '/people', w, named(w));
+    await prisma.userRole.deleteMany({ where: { userId: w.deputy.user.id } });
+    const r = await at('POST', '/on', w);
+    expect([r.status, r.body.message]).toEqual([400, 'The Deputy cannot see every case any more. Name another person first.']);
+    expect((await read(w)).since).toBeNull();
+  });
+
+  it('refused when all three are away today', async () => {
+    const w = await off();
+    await at('PUT', '/people', w, named(w));
+    for (const who of [w.keeper, w.deputy, w.administrator]) await leave(w, who, 0, 1);
+    const r = await at('POST', '/on', w);
+    expect(r.status).toBe(422);
+    expect((await read(w)).since).toBeNull();
+  });
+
+  it('a second press changes nothing', async () => {
+    const w = await off();
+    await at('PUT', '/people', w, named(w));
+    await at('POST', '/on', w);
+    expect((await at('POST', '/on', w)).status).toBe(409);
+    expect(await log(w, 'DEADLINES_SWITCHED_ON')).toHaveLength(1);
   });
 });
 

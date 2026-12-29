@@ -2,13 +2,14 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { CaseCalendarService, parseDateOnly, UserContext } from './case-calendar.service';
 import { addCalendarDays, toKey } from './case-planning.dates';
-import { keepStandIns, loadHolds, loadNames, loadStandIns } from './component-holder.service';
+import { keepStandIns, loadHolds, loadNames, loadStandIns, nobodyOn } from './component-holder.service';
 import { today as indiaToday } from '../domain/billing';
 import { dmy } from '../domain/deadline';
 import { loadDeadlineRights } from '../utils/process-eligibility.helper';
-import { ConflictError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
+import { BusinessRuleViolationError, ConflictError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 
 const PLACES = ['keeperId', 'deputyId', 'administratorId'] as const;
+const CALLED = { keeperId: 'Keeper', deputyId: 'Deputy', administratorId: 'Administrator' };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-9a-f][0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TX = { maxWait: 5000, timeout: 20000 };
 const MAX_DAYS_AWAY = 366;
@@ -95,6 +96,22 @@ export class DeadlineSettingsService {
       const data = { keeperId: ids[0]!, deputyId: ids[1]!, administratorId: ids[2]! };
       await tx.tenantSettings.upsert({ where: { tenantId: ctx.tenantId }, create: { tenantId: ctx.tenantId, ...data }, update: data });
       return { payload: data, before: was ?? undefined };
+    });
+  }
+
+  /** Deadlines on for this firm, from today. There is no way back: it would be a way out past every open component. */
+  switchOn(ctx: UserContext, now = new Date()) {
+    return this.change(ctx, 'DEADLINES_SWITCHED_ON', now, async (tx) => {
+      const { tenantId } = ctx, since = indiaToday(now);
+      const was = await tx.tenantSettings.findUnique({ where: { tenantId }, select: { keeperId: true, deputyId: true, administratorId: true } });
+      if (PLACES.some(p => !was?.[p])) throw new ValidationError('Name the Keeper, the Deputy and the Administrator first.');
+      const { standIns } = await loadDeadlineRights(tx, tenantId), lost = PLACES.find(p => !standIns.has(was![p]!));
+      if (lost) throw new ValidationError(`The ${CALLED[lost]} cannot see every case any more. Name another person first.`);
+      if (!(await tx.tenantSettings.updateMany({ where: { tenantId, deadlinesSince: null }, data: { deadlinesSince: since } })).count) throw new ConflictError();
+      const gap = nobodyOn((await loadStandIns(tx, tenantId))!, now);
+      if (gap) throw new BusinessRuleViolationError(`On ${dmy(gap)} nobody would be left to hold the deadlines. Name another person first.`);
+      await keepStandIns(tx, tenantId, async () => {}, now); // writes down who holds each open component from today
+      return { payload: { since: toKey(since) } };
     });
   }
 
