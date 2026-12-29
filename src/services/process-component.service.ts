@@ -10,7 +10,7 @@ import { nextComponentStatus, ComponentAction } from '../domain/component-status
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
 import { addHistory, calendarFor, changeDates, datesForAssign, deadlineHistory, NOT_ON, readDay, readText, saveAssignment, wrong } from './component-deadline.service';
-import { Before, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, NO_REQUEST, Recorded, recordActs, settleBefore } from './component-holder.service';
+import { Before, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, NO_REQUEST, Recorded, recordActs, settleBefore } from './component-holder.service';
 import { dmy, proposedError } from '../domain/deadline';
 import { stepError } from '../domain/holder';
 import { today as indiaToday } from '../domain/billing';
@@ -471,7 +471,7 @@ export class ProcessComponentService {
     // thousands of requirements took half a second to assemble; so each table is asked once, side by side.
     const mine = { tenantId: ctx.tenantId, deletedAt: null, assignedTo: ctx.userId };
     const handedOver = { tenantId: ctx.tenantId, deletedAt: null, case: { deletedAt: null, status: DocCaseStatus.TRANSFERRED_TO_PROCESS } };
-    const [rows, policies, required] = await Promise.all([
+    const [rows, policies, required, standIns] = await Promise.all([
       this.prisma.docCasePolicyComponent.findMany({
         where: { ...mine, policyAssignment: handedOver },
         orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
@@ -488,10 +488,11 @@ export class ProcessComponentService {
               WHERE pc."tenantId" = ${ctx.tenantId}::uuid AND pc."assignedTo" = ${ctx.userId}::uuid AND pc."deletedAt" IS NULL) s
         JOIN "DocCaseDocument" d ON d.id = s."documentId" AND d."deletedAt" IS NULL
         GROUP BY s.id`,
+      loadStandIns(this.prisma, ctx.tenantId),
     ]);
     const policyOf = new Map(policies.map(p => [p.id, p]));
     const statusesOf = new Map(required.map(r => [r.id, r.statuses]));
-    const board = await loadBoard(this.prisma, ctx.tenantId, rows.map(r => r.id), { userId: ctx.userId, viewAll: false });
+    const board = await loadBoard(this.prisma, ctx.tenantId, rows.map(r => r.id), { userId: ctx.userId, viewAll: false }, new Date(), standIns);
     return rows.flatMap(r => {
       const policy = policyOf.get(r.policyAssignmentId);
       if (!policy) return []; // the case moved on between the questions

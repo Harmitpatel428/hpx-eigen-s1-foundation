@@ -95,9 +95,11 @@ export async function countOpen(db: Db, tenantId: string): Promise<number> {
 
 async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Promise<Row[]> {
   if (which !== 'ALL' && !which.length) return [];
-  const ids = which === 'ALL' ? Prisma.sql`${OPEN}` : Prisma.sql`pc.id IN (${Prisma.join(which.map(id => Prisma.sql`${id}::uuid`))})`;
+  // The ids are unpacked once, ahead of everything: in place, PostgreSQL turned every one into a uuid again for every row
+  // as soon as it kept the plan (176 components: 1 second instead of 20 ms).
+  const [asked, ids] = which === 'ALL' ? [Prisma.empty, OPEN] : [Prisma.sql`asked AS MATERIALIZED (SELECT unnest(${which}::uuid[]) AS id),`, Prisma.sql`pc.id IN (SELECT id FROM asked)`];
   return db.$queryRaw<Row[]>`
-    WITH parts AS (
+    WITH ${asked} parts AS (
       SELECT pc.id, pc."caseId", (${OPEN}) AS open, (c.status = 'TRANSFERRED_TO_PROCESS' AND c."processHandoffState" = 'ACCEPTED') AS "inProcess",
         (c.status IN ('PENDING_PROCESS_REVIEW', 'TRANSFERRED_TO_PROCESS', 'RETURNED_TO_DOCUMENTATION') OR c."processHandoffState" <> 'NONE' OR c."transferredAt" IS NOT NULL) AS handed,
         pc."processStatus"::text AS "processStatus", pc."assignedTo", pc."assignedAt", pc."createdAt", pc."statusChangedAt",
@@ -107,22 +109,18 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
       JOIN "DocCase" c ON c.id = pc."caseId" AND c."tenantId" = pc."tenantId"
       JOIN "Lead" l ON l.id = c."leadId" AND l."tenantId" = pc."tenantId"
       WHERE pc."tenantId" = ${tenantId}::uuid AND ${ids}
-    ), docs AS (
-      SELECT s."policyComponentId" AS id, count(DISTINCT d.id)::int AS total, count(DISTINCT d.id) FILTER (WHERE d."processRequirementStatus" = 'RECEIVED_BY_PROCESS')::int AS received
-      FROM "DocCaseDocumentComponentSource" s JOIN "DocCaseDocument" d ON d.id = s."documentId" AND d."deletedAt" IS NULL
-      WHERE s."tenantId" = ${tenantId}::uuid AND s."deletedAt" IS NULL AND s."policyComponentId" IN (SELECT id FROM parts)
-      GROUP BY s."policyComponentId"
-    ), passed AS (
-      SELECT "selectionId" AS id, array_agg("userId"::text) AS who FROM "ComponentPassedOver" WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" IN (SELECT id FROM parts) GROUP BY "selectionId"
     )
-    SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.round, dl.version, COALESCE(docs.received, 0) AS received, COALESCE(docs.total, 0) AS total,
-      COALESCE(passed.who, '{}') AS "passedOver", h."settledTo", h."holderId", h.since, h."answerBy", h."answeredOn", h.idle, h.papers, h."acceptedAt",
+    SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.round, dl.version, docs.received, docs.total,
+      ARRAY(SELECT "userId"::text FROM "ComponentPassedOver" WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id) AS "passedOver", h."settledTo", h."holderId", h.since, h."answerBy", h."answeredOn", h.idle, h.papers, h."acceptedAt",
       h."stepText", h."stepDay", h."stepOn", h."askDay", h."askReason", h."askBy", h."askAt", h."askNo"
     FROM parts
     LEFT JOIN "ComponentDeadline" dl ON dl."selectionId" = parts.id AND dl."tenantId" = ${tenantId}::uuid AND dl."closedAt" IS NULL
     LEFT JOIN "ComponentHold" h ON h."selectionId" = parts.id AND h."tenantId" = ${tenantId}::uuid
-    LEFT JOIN docs ON docs.id = parts.id
-    LEFT JOIN passed ON passed.id = parts.id
+    CROSS JOIN LATERAL (
+      SELECT count(DISTINCT d.id)::int AS total, count(DISTINCT d.id) FILTER (WHERE d."processRequirementStatus" = 'RECEIVED_BY_PROCESS')::int AS received
+      FROM "DocCaseDocumentComponentSource" s JOIN "DocCaseDocument" d ON d.id = s."documentId" AND d."deletedAt" IS NULL
+      WHERE s."tenantId" = ${tenantId}::uuid AND s."deletedAt" IS NULL AND s."policyComponentId" = parts.id
+    ) docs
     ORDER BY parts.id`;
 }
 
@@ -304,8 +302,8 @@ export function viewOf(r: HoldRow, s: StandIns, names: Map<string, string>, read
 }
 
 /** The dates and the Holder of each of these components, for one reader; null while the firm has deadlines off. */
-export async function loadBoard(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date()): Promise<{ safety: Safety; dates: Record<string, DeadlineView>; holders: Record<string, HoldView> } | null> {
-  const s = await loadStandIns(db, tenantId);
+export async function loadBoard(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date(), loaded?: StandIns | null): Promise<{ safety: Safety; dates: Record<string, DeadlineView>; holders: Record<string, HoldView> } | null> {
+  const s = loaded === undefined ? await loadStandIns(db, tenantId) : loaded;
   if (!s) return null;
   const rows = await loadHolds(db, tenantId, s, selectionIds, now);
   const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now)]));
