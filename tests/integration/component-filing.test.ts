@@ -107,6 +107,7 @@ describe('in January', () => {
     await filings.check(w.as('meera'), w.selA, { filingId, right: false, wrong: 'No such number' }, everything);
     expect(await shown(w, 'priya')).toEqual({ holder: expect.objectContaining({ holding: true, accepted: false, answerBy: '2027-01-07T18:30:00.000Z' }), closing: { sentBack: 'No such number' } });
     expect((await sel(w.selA)).processStatus).toBe('IN_PROGRESS');
+    clock('2027-01-06 12:00');
     const next = await file('N2', '2027-01-06');
     expect((await shown(w, 'priya')).closing).toMatchObject({ filed: { number: 'N2' } });
     expect((await shown(w, 'priya')).closing).not.toHaveProperty('sentBack');

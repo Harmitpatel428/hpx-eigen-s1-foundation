@@ -23,7 +23,7 @@ import { logger } from '../utils/logger';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
 import { deadlinesOn } from './component-deadline.service';
-import { keepHolders } from './component-holder.service';
+import { keepHolders, requireNoneOpen } from './component-holder.service';
 import {
   COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments,
 } from '../utils/policy-assignment-shape';
@@ -1664,6 +1664,8 @@ export class DocumentationService {
         where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null },
       });
       if (!docCase) throw new ResourceNotFoundError();
+      // The override would pull the case out of Process, with its components still to be filed there.
+      if (docCase.status === 'PENDING_PROCESS_REVIEW' || docCase.status === 'TRANSFERRED_TO_PROCESS') await requireNoneOpen(tx, ctx.tenantId, caseId);
 
       const override = await tx.docManagerOverride.create({
         data: {

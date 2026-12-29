@@ -3,8 +3,8 @@ import { loadPlanningCalendar } from './case-calendar.service';
 import { PlanningCalendar, toKey } from './case-planning.dates';
 import type { TenantContext } from './documentation.service';
 import { act, advance, begin, firstDayWithNobody, Hold, HoldAct, HoldChange, HoldFacts, indiaDay, indiaMoment, repick, requestAnswerer, stopAnswerer } from '../domain/holder';
-import { DEFAULT_SAFETY, dmy, filedLate, Safety } from '../domain/deadline';
-import { BusinessRuleViolationError } from '../types/exceptions';
+import { DEFAULT_SAFETY, deadlineState, dmy, filedLate, Safety } from '../domain/deadline';
+import { BusinessRuleViolationError, OpenComponentsError } from '../types/exceptions';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
 import { DeadlineRights, loadDeadlineRights } from '../utils/process-eligibility.helper';
 import { assigneeDisplayName } from '../utils/policy-assignment-shape';
@@ -235,7 +235,7 @@ export async function settleBefore(tx: Tx, ctx: TenantContext, selectionIds: str
 }
 
 /** After the change: what had happened until now, then the act, saved together with the change itself. */
-export async function recordActs(tx: Tx, ctx: TenantContext, before: Before, acts: Map<string, Recorded>): Promise<void> {
+export async function recordActs(tx: Tx, ctx: TenantContext, before: Before, acts: Map<string, Recorded>): Promise<HoldRow[]> {
   const { now, standIns: s, settled } = before;
   const rows = (await loadRows(tx, ctx.tenantId, [...acts.keys()])).map((r): HoldRow => {
     const facts = factsOf(r, s), was = settled.get(r.id), past = was?.changes ?? [];
@@ -258,12 +258,16 @@ export async function recordActs(tx: Tx, ctx: TenantContext, before: Before, act
     const patch: Patch = { ...(r.inProcess && done.act.by === r.assignedTo && !r.acceptedAt ? { acceptedAt: now } : {}), ...done.patch };
     if (Object.keys(patch).length) await tx.componentHold.update({ where: { tenantId_selectionId: { tenantId: ctx.tenantId, selectionId: r.id } }, data: patch });
   }
+  return rows;
 }
 
 /**
  * Around a change of a case that puts other people behind its components: another case owner or lead owner, accepted
  * or finished by Process, closed, deleted or back again, other components chosen. What happened until now is written
  * down first, under the names of that time; while there is nothing to work on, nobody holds it and no day counts.
+ *
+ * Refused as a whole when it would end a component that still has to be filed: that takes a checked filing or an agreed
+ * stop, and neither comes through here. So every way to close, take off or delete is shut in this one place.
  */
 export async function keepHolders<T>(tx: Tx, ctx: TenantContext, where: { caseIds: string[] } | { leadIds: string[] }, change: () => Promise<T>, now = new Date()): Promise<T> {
   const which = 'caseIds' in where ? where.caseIds : where.leadIds;
@@ -276,9 +280,42 @@ export async function keepHolders<T>(tx: Tx, ctx: TenantContext, where: { caseId
   const parts = cases.length ? await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "DocCasePolicyComponent" WHERE "tenantId" = ${ctx.tenantId}::uuid AND "caseId" IN (${Prisma.join(cases.map(c => Prisma.sql`${c.id}::uuid`))})` : [];
   const before = await settleBefore(tx, ctx, parts.map(p => p.id), now);
   const result = await change();
-  if (before) await recordActs(tx, ctx, before, new Map(parts.map(p => [p.id, null])));
+  if (before) {
+    const after = await recordActs(tx, ctx, before, new Map(parts.map(p => [p.id, null])));
+    const ended = after.flatMap(r => { const was = before.settled.get(r.id); return was?.open && !r.open ? [was] : []; });
+    if (ended.length) throw await stillOpen(tx, ctx.tenantId, before.standIns, ended, now);
+  }
   return result;
 }
+
+/** For a change that takes a case away from its components without ending them. */
+export async function requireNoneOpen(tx: Tx, tenantId: string, caseId: string, now = new Date()): Promise<void> {
+  const s = await loadStandIns(tx, tenantId);
+  if (!s) return;
+  const parts = await tx.docCasePolicyComponent.findMany({ where: { tenantId, caseId, deletedAt: null }, select: { id: true } });
+  const open = (await loadHolds(tx, tenantId, s, parts.map(p => p.id), now)).filter(r => r.open);
+  if (open.length) throw await stillOpen(tx, tenantId, s, open, now);
+}
+
+async function stillOpen(tx: Tx, tenantId: string, s: StandIns, rows: HoldRow[], now: Date): Promise<OpenComponentsError> {
+  const [parts, people] = await Promise.all([
+    tx.docCasePolicyComponent.findMany({
+      where: { tenantId, id: { in: rows.map(r => r.id) }, deletedAt: {} }, // the change being refused may have taken them off
+      select: { id: true, component: { select: { name: true } }, policyAssignment: { select: { case: { select: { lead: { select: { company: true, firstName: true, lastName: true } } } } } } },
+      orderBy: [{ caseId: 'asc' }, { displayOrder: 'asc' }, { id: 'asc' }],
+    }),
+    loadNames(tx, tenantId, rows.map(r => r.hold?.holderId)),
+  ]);
+  const of = new Map(rows.map(r => [r.id, r]));
+  return new OpenComponentsError(parts.map(p => {
+    const r = of.get(p.id)!, holder = r.hold?.holderId;
+    return {
+      selectionId: r.id, componentName: p.component.name, clientName: clientOf(p.policyAssignment.case.lead),
+      state: waitsForCheck(r) ? 'FILED' : deadlineState(r.actualDate, r.proposedDate, indiaDay(now), s.cal), holderName: (holder && people.get(holder)) || null,
+    };
+  }));
+}
+export const clientOf = (lead: { company: string | null; firstName: string | null; lastName: string | null }) => lead.company || [lead.firstName, lead.lastName].filter(Boolean).join(' ') || 'This client';
 
 /**
  * Around every change of who can act and when: the three people, leave, office days, holidays, roles, people leaving.

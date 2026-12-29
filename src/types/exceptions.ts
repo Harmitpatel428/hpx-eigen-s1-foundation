@@ -1,7 +1,10 @@
 import type { BulkAssignRejection } from '../domain/bulk-assign';
+import type { ComponentState } from '../domain/deadline';
+
+export type OpenComponent = { selectionId: string; componentName: string; clientName: string; state: ComponentState; holderName: string | null };
 
 /** Optional structured part of an error response. Sent only when an exception sets it. */
-export type ErrorDetails = { items: BulkAssignRejection[] } | { fields: Record<string, string> } | { until: string };
+export type ErrorDetails = { items: BulkAssignRejection[] } | { fields: Record<string, string> } | { until: string } | { open: OpenComponent[] };
 
 export enum RetryTag {
   RETRYABLE = 'RETRYABLE',
@@ -181,6 +184,17 @@ export class BulkAssignRejectedError extends AppException {
     const caseWide = items.find(i => i.reason !== 'NOT_ON_CASE');
     super('BULK_ASSIGN_REJECTED', BULK_ASSIGN_MESSAGES[(caseWide ?? items[0]).reason], RetryTag.USER_ACTION_REQUIRED, 422);
     this.details = { items };
+  }
+}
+
+/** Something would end a component that still has to be filed. It says which, who holds each, and the two ways to finish. */
+export class OpenComponentsError extends AppException {
+  constructor(open: OpenComponent[]) {
+    const clients = new Set(open.map(o => o.clientName)), one = clients.size === 1, n = `${open.length} ${one ? 'open ' : ''}component${open.length === 1 ? '' : 's'}`;
+    const names = open.slice(0, 3).map(o => `${o.componentName}${one ? '' : ` for ${o.clientName}`} (${o.holderName ? `held by ${o.holderName}` : 'held by nobody'})`);
+    const list = `${names.join(', ')}${open.length > 3 ? ` and ${open.length - 3} more` : ''}. File each one and have it checked, or stop it with a reason.`;
+    super('COMPONENTS_OPEN', one ? `${open[0]!.clientName} still has ${n}: ${list}` : `${n} of ${clients.size} clients are still open: ${list}`, RetryTag.USER_ACTION_REQUIRED, 422);
+    this.details = { open };
   }
 }
 

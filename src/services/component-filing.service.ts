@@ -3,7 +3,7 @@ import { AuditService } from './audit.service';
 import { DocumentService } from './document.service';
 import type { TenantContext } from './documentation.service';
 import { addHistory, HistoryLine, NOT_ON, readDay, readText, wrong } from './component-deadline.service';
-import { asksToStop, Before, HoldRow, holdViews, loadHolds, loadNames, loadStandIns, NO_REQUEST, Recorded, recordActs, stopAnswererOf, waitsForCheck } from './component-holder.service';
+import { asksToStop, Before, clientOf, HoldRow, holdViews, loadHolds, loadNames, loadStandIns, NO_REQUEST, Recorded, recordActs, stopAnswererOf, waitsForCheck } from './component-holder.service';
 import { ProcessComponentService, requireNotFiled } from './process-component.service';
 import { toKey } from './case-planning.dates';
 import { actualError, filedLate } from '../domain/deadline';
@@ -224,7 +224,7 @@ export class ComponentFilingService {
     });
     if (visible) {
       const { component, policyAssignment: { case: { lead } } } = visible.selection;
-      return { componentName: component.name, clientName: [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.company || '' };
+      return { componentName: component.name, clientName: clientOf(lead) };
     }
     return (await this.prisma.componentFiling.count({ where: same })) ? 'OTHER' as const : null;
   }

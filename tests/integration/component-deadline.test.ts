@@ -409,14 +409,4 @@ describe('the old dates on the policy form', () => {
     await save(w, { proposalDate: null, actualDate: '2026-12-15' });
     expect(await stored(w)).toEqual([null, '2026-12-15']);
   });
-
-  it('a component taken off the case and put back keeps its dates and history', async () => {
-    const w = await on();
-    await give(w);
-    await inDocumentation(w);
-    await save(w, {}, [w.compB.id]);
-    await save(w);
-    expect((await rows(w))[0]).toMatchObject({ version: 1, closedAt: null });
-    expect(await lines(w)).toHaveLength(1);
-  });
 });

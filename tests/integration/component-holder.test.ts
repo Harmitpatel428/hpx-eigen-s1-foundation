@@ -114,59 +114,33 @@ describe('the sample of section 9', () => {
     const lead = () => prisma.lead.findFirstOrThrow({ where: { tenantId: w.tenantId } });
     beforeEach(async () => { await giveRavi(w); clock('2027-01-05 10:00'); await components.accept(w.as('ravi'), w.selA); clock('2027-01-06 10:00'); });
 
-    // Back after the Actual Date: straight to the Administrator.
-    it('the client deleted and restored', async () => {
-      const { id } = await lead();
-      await leads.deleteLead(w.as('meera'), id);
-      clock('2027-02-08 10:00');
-      await leads.restoreLead(w.as('meera'), id);
-      expect((await shownHolders(w)).slice(-2)).toEqual(['2027-01-06 10:00 null', '2027-02-08 10:00 kavita']);
-    });
+    /** Ended before the firm had deadlines, so nobody held it: with them on, nothing open can end that way any more. */
+    const endedLongAgo = async (end: () => Promise<unknown>) => { await end(); await prisma.componentHold.deleteMany({ where: { tenantId: w.tenantId } }); clock('2027-02-08 10:00'); return savedHolders(w); };
+    // Back after the Actual Date: straight to the Administrator, from that moment on.
+    const back = async (then: string[]) => { const now = await savedHolders(w); expect(now.slice(0, then.length)).toEqual(then); expect(now.slice(then.length)).toEqual(['2027-02-08 10:00 kavita']); };
 
-    it('many clients deleted and restored', async () => {
-      const { id } = await lead();
-      await leads.bulkSoftDelete(w.as('meera'), [id]);
-      clock('2027-02-08 10:00');
+    it('a deleted client restored, alone or with others', async () => {
+      const { id } = await lead(), gone = () => prisma.lead.update({ where: { id }, data: { deletedAt: new Date() } });
+      const then = await endedLongAgo(gone);
+      await leads.restoreLead(w.as('meera'), id);
+      await back(then);
+      const again = await endedLongAgo(gone);
       await leads.bulkRestore(w.as('meera'), [id]);
-      expect((await shownHolders(w)).slice(-2)).toEqual(['2027-01-06 10:00 null', '2027-02-08 10:00 kavita']);
+      await back(again);
     });
 
     it('a case closed without papers and opened again', async () => {
-      const neha = await mkUser(w.tenantId, ['doc:view']), life = new CaseLifecycleService(prisma);
-      await prisma.lead.updateMany({ where: { tenantId: w.tenantId }, data: { ownerId: neha.user.id } });
-      await prisma.docCase.update({ where: { id: w.caseId }, data: { status: 'ACTIVE', processHandoffState: 'NONE' } });
-      await life.closeWithoutDocs(w.as('meera'), w.caseId, 'CLIENT_UNRESPONSIVE' as never);
-      const then = await savedHolders(w);
-      expect(then.at(-1)).toBe('2027-01-06 10:00 null');
-      clock('2027-02-08 10:00');
-      await life.reopenCase(w.as('meera'), w.caseId);
-      const now = await savedHolders(w);
-      expect(now.slice(0, then.length)).toEqual(then);
-      expect(now.slice(then.length)).toHaveLength(1);
-      expect(now.at(-1)).toMatch(/^2027-02-08 10:00/);
-    });
-
-    it('a manager sends the case back to Documentation: the days before stay as they were', async () => {
-      clock('2027-01-18 10:00');
-      const before = await shownHolders(w);
-      await new DocumentationService(prisma).managerOverride(w.as('meera'), w.caseId, { reason: 'x' });
-      expect((await shownHolders(w)).slice(0, before.length)).toEqual(before);
+      const then = await endedLongAgo(() => prisma.docCase.update({ where: { id: w.caseId }, data: { status: 'CLOSED_NO_DOCS', processHandoffState: 'NONE', closedAt: new Date() } }));
+      await new CaseLifecycleService(prisma).reopenCase(w.as('meera'), w.caseId);
+      await back(then);
     });
 
     it('a component taken off and chosen again', async () => {
-      const docs = new DocumentationService(prisma);
       await prisma.docCase.update({ where: { id: w.caseId }, data: { status: 'ACTIVE', processHandoffState: 'NONE' } });
-      const parts = await prisma.docCasePolicyComponent.findMany({ where: { id: { in: [w.selA, w.selB] } } }), of = (id: string) => parts.find(p => p.id === id)!.componentId;
-      const choose = (...ids: string[]) => docs.assignPolicies(w.as('meera'), w.caseId, { policies: [{ caseTypeId: w.caseType.id, componentIds: ids.map(of) }] });
-      await choose(w.selB);
-      const then = await savedHolders(w);
-      expect(then.at(-1)).toBe('2027-01-06 10:00 null');
-      clock('2027-02-08 10:00');
-      await choose(w.selA, w.selB);
-      const now = await savedHolders(w);
-      expect(now.slice(0, then.length)).toEqual(then);
-      expect(now.slice(then.length)).toHaveLength(1);
-      expect(now.at(-1)).toMatch(/^2027-02-08 10:00/);
+      const then = await endedLongAgo(() => prisma.docCasePolicyComponent.update({ where: { id: w.selB }, data: { deletedAt: new Date() } }));
+      await new DocumentationService(prisma).assignPolicies(w.as('meera'), w.caseId, { policies: [{ caseTypeId: w.caseType.id, componentIds: [w.compA.id, w.compB.id] }] });
+      expect((await savedHolders(w, w.selB)).at(-1)).toMatch(/^2027-02-08 10:00/);
+      expect(then.length).toBeGreaterThan(0);
     });
   });
 
