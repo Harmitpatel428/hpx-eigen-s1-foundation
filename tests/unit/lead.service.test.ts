@@ -40,6 +40,7 @@ function makePrismaMock() {
     // lead's current stage/date when the decision depends on it.
     $queryRaw: jest.fn().mockImplementation(async () => [mock.lockRow]),
     lockRow: { stage: LeadStage.NEW, followUpDate: null },
+    tenantSettings: { findUnique: jest.fn() }, // deadlines off
     // Default $transaction implementation calls the callback with a copy of the mock itself
     $transaction: jest.fn(),
   };
