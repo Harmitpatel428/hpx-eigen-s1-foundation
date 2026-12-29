@@ -655,7 +655,6 @@ export class DocumentationService {
         include: {
           lead:   { select: { id: true, firstName: true, lastName: true, company: true, email: true, phone: true, ownerId: true } },
           preset: { select: { id: true, name: true, category: true, color: true, icon: true } },
-          _count: { select: { documents: true, caseNotes: true, reminders: true } },
           mandateRequests: { orderBy: { createdAt: 'desc' }, take: 1, select: { status: true } },
         },
         orderBy,
@@ -674,12 +673,24 @@ export class DocumentationService {
     const assigneeIds = [...new Set(
       rows.flatMap(r => [r.lead?.ownerId, r.assignedTo]).filter((id): id is string => !!id),
     )];
-    const assignees = assigneeIds.length
-      ? await this.prisma.user.findMany({
-          where: { id: { in: assigneeIds }, tenantId: ctx.tenantId },
-          select: { id: true, firstName: true, lastName: true, email: true },
-        })
-      : [];
+    // Counted for the files on this page only: as `_count` in the list above, the database counts them for every file first.
+    const onPage = { tenantId: ctx.tenantId, caseId: { in: rows.map(r => r.id) } };
+    const [assignees, documents, notes, reminders] = await Promise.all([
+      assigneeIds.length
+        ? this.prisma.user.findMany({
+            where: { id: { in: assigneeIds }, tenantId: ctx.tenantId },
+            select: { id: true, firstName: true, lastName: true, email: true },
+          })
+        : [],
+      this.prisma.docCaseDocument.groupBy({ by: ['caseId'], where: onPage, _count: true }),
+      this.prisma.docCaseNote.groupBy({ by: ['caseId'], where: onPage, _count: true }),
+      this.prisma.docReminder.groupBy({ by: ['caseId'], where: onPage, _count: true }),
+    ]);
+    const countOf = (counts: { caseId: string; _count: number }[]) => {
+      const byCase = new Map(counts.map(c => [c.caseId, c._count]));
+      return (id: string) => byCase.get(id) ?? 0;
+    };
+    const documentsOf = countOf(documents), notesOf = countOf(notes), remindersOf = countOf(reminders);
     // emailHandle = email local part only: a fallback identifier for nameless assignees that never
     // leaks the full address to the broader doc:view audience. The full email stays in this service.
     const userMap = new Map(assignees.map(u => [u.id, {
@@ -693,6 +704,7 @@ export class DocumentationService {
       if (assignedUser && !c.lead?.ownerId) fallbackCount++;
       return {
         ...c,
+        _count: { documents: documentsOf(c.id), caseNotes: notesOf(c.id), reminders: remindersOf(c.id) },
         latestMandateStatus: mandateRequests[0]?.status ?? null,
         assignedUser,
       };
