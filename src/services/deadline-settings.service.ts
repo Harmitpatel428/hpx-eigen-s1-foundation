@@ -8,6 +8,8 @@ import { dmy } from '../domain/deadline';
 import { loadDeadlineRights } from '../utils/process-eligibility.helper';
 import { BusinessRuleViolationError, ConflictError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 
+/** What somebody must be able to do to stand behind the deadlines (the `standIns` of loadDeadlineRights), in words. */
+const NEEDS: [string, string][] = [['doc:case:view-all', 'see every Documentation case'], ['process:case:view-all', 'see every Process case'], ['process:case:complete', 'complete a case']];
 const PLACES = ['keeperId', 'deputyId', 'administratorId'] as const;
 const CALLED = { keeperId: 'Keeper', deputyId: 'Deputy', administratorId: 'Administrator' };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-9a-f][0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,6 +53,7 @@ export class DeadlineSettingsService {
         return [p, id && { id, name: names.get(id) ?? '', able: rights.standIns.has(id), holds: holds.filter(h => h.hold?.holderId === id).length }];
       })),
       candidates: list(rights.standIns),
+      others: list(staff.map(u => u.id).filter(id => !rights.standIns.has(id))).map(p => ({ ...p, lacks: NEEDS.filter(([slug]) => !rights.held.get(p.id)?.includes(slug)).map(([, words]) => words) })),
       staff: list(staff.map(u => u.id)),
       workingWeekdays: calendar.workingWeekdays,
       safety: { suggested: settings?.suggestedSafetyDays ?? 5, minimum: settings?.minimumSafetyDays ?? 3 },

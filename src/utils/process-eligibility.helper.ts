@@ -44,7 +44,7 @@ export function caseOwnerWhere(tenantId: string): Prisma.UserWhereInput {
   };
 }
 
-export type DeadlineRights = { workers: Set<string>; owners: Set<string>; docs: Set<string>; standIns: Set<string>; daters: Set<string>; checkers: Set<string> };
+export type DeadlineRights = { workers: Set<string>; owners: Set<string>; docs: Set<string>; standIns: Set<string>; daters: Set<string>; checkers: Set<string>; held: Map<string, string[]> };
 
 /**
  * Who in the firm may stand where behind a deadline, in one question: `workers` = componentAssigneeWhere, `owners` =
@@ -71,5 +71,6 @@ export async function loadDeadlineRights(client: Prisma.TransactionClient, tenan
     standIns: who(r => has(r, 'process:case:view-all', 'doc:case:view-all', 'process:case:complete')),
     daters: who(r => has(r, 'process:assign')),
     checkers: who(r => has(r, 'process:case:view-all', 'process:case:complete')),
+    held: new Map(rows.map(r => [r.id, r.slugs])),
   };
 }

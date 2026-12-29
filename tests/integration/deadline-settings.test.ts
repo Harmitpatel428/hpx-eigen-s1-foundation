@@ -119,6 +119,15 @@ describe('switching deadlines on', () => {
 });
 
 describe('the three people', () => {
+  it('names everybody else and what each one lacks, and nobody of another firm', async () => {
+    const [w, b] = [await world(), await world()], d = await read(w);
+    const of = (who: User) => d.others.find((o: { id: string }) => o.id === who.user.id);
+    expect(of(w.execA).lacks).toEqual(['see every Documentation case', 'see every Process case', 'complete a case']);
+    expect(of(w.manager).lacks).toEqual(['see every Documentation case']);
+    expect(of(w.keeper)).toBeUndefined();
+    expect(of(b.execA)).toBeUndefined();
+    expect(d.others.length + d.candidates.length).toBe(d.staff.length);
+  });
   it('shows them, who could take a place, and how many components each holds', async () => {
     const w = await world(), d = await read(w);
     expect(d).toMatchObject({ since: inDays(0), today: inDays(0), open: 2, safety: { suggested: 5, minimum: 3 }, workingWeekdays: [1, 2, 3, 4, 5] });

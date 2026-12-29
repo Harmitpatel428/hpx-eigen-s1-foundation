@@ -113,6 +113,7 @@ describe('in January', () => {
     expect((await shown(w, 'priya')).closing).toMatchObject({ filed: { number: 'N2' } });
     expect((await shown(w, 'priya')).closing).not.toHaveProperty('sentBack');
     expect(await refused(filings.check(w.as('meera'), w.selA, { filingId, right: true }, everything))).toEqual([409, expect.any(String)]); // the old window
+    clock('2027-01-06 12:01'); // two lines of one instant come back in either order
     await filings.check(w.as('meera'), w.selA, { filingId: next.filingId, right: true }, everything);
     expect(await kinds(w)).toEqual(['GIVEN', 'ACCEPTED', 'FILED', 'SENT_BACK', 'FILED', 'CHECKED']);
   });
