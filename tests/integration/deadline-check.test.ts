@@ -1,12 +1,13 @@
 /** The daily list: which lines, in which order, what counts as a decision, and who may close it when. */
 import { describe, it, beforeAll, beforeEach, afterAll, expect, jest } from '@jest/globals';
+import { PrismaClient } from '@prisma/client';
 import { today as indiaToday } from '../../src/domain/billing';
 import { toKey } from '../../src/services/case-planning.dates';
 import { DeadlineCheckService } from '../../src/services/deadline-check.service';
 import { ProcessHandoffService } from '../../src/services/process-handoff.service';
 import { call, get, post, prisma, seedWorld, startServer, stopServer } from '../helpers/process-world';
-import { clock, components, day, everything, January, january, settings } from '../helpers/sample-january';
-import { fakeStore, finish } from '../helpers/file-store';
+import { clock, components, day, everything, January, january, own, settings } from '../helpers/sample-january';
+import { enter, fakeStore, filings, finish } from '../helpers/file-store';
 
 beforeAll(async () => { fakeStore(); await startServer(); }, 60_000);
 afterAll(async () => { jest.useRealTimers(); await stopServer(); }, 60_000);
@@ -151,6 +152,104 @@ describe('the list', () => {
     await prisma.docCasePolicyComponent.updateMany({ where: { tenantId: w.tenantId }, data: { processStatus: 'COMPLETED' } });
     expect((await cases.listCasesForProcess(w.as('meera'), {})).cases[0]).toMatchObject({ nearest: null });
   });
+});
+
+describe('filed and asked to stop', () => {
+  let w: January;
+  const near = { actual: '2027-01-15', proposed: '2027-01-07' };
+  const askStop = (id: string, who: keyof January['who'] = 'meera') => filings.askToStop(w.as(who), id, { reason: 'Client withdrew' }, everything);
+  const only = async () => { const { lines } = await see(w); expect(lines).toHaveLength(1); return lines[0]!; };
+  beforeEach(async () => {
+    w = await january();
+    clock('2027-01-05 10:00');
+    await prisma.docCasePolicyComponent.updateMany({ where: { id: { in: [w.selA, w.selB] } }, data: { deletedAt: new Date() } });
+  }, 30_000);
+
+  it('filed today with the check due tomorrow: decided; tomorrow it is asked again until it is checked or has a next step', async () => {
+    const id = await add(w, 'Filed', near);
+    await enter(w.as('ravi'), id, own, 'GJ-1', '2027-01-05');
+    expect(await only()).toMatchObject({ state: 'FILED', decided: true, decision: { kind: 'FILED', number: 'GJ-1' }, closing: { filed: { number: 'GJ-1' }, due: '2027-01-06' } });
+    expect((await see(w)).counts).toMatchObject({ late: 0, open: 1 });
+    clock('2027-01-06 10:00');
+    expect(await only()).toMatchObject({ state: 'FILED', decided: false });
+    await step(w, id, '2027-01-07');
+    expect(await only()).toMatchObject({ decided: true, decision: { kind: 'NEXT_STEP' } });
+    expect((await check.close(w.as('anand'), { day: '2027-01-06', total: 1 })).closed).toMatchObject({ lines: 1 }); // somebody else still has to check it
+    clock('2027-01-07 10:00');
+    expect(await only()).toMatchObject({ decided: false });
+  });
+  it('far from its dates a filing is on the list as well, and filed on the last day it is not decided', async () => {
+    const id = await add(w, 'Far', { actual: '2027-03-31', proposed: '2027-03-22' });
+    await enter(w.as('ravi'), id, own, 'A', '2027-01-05');
+    expect(await only()).toMatchObject({ state: 'FILED' });
+    await prisma.docCasePolicyComponent.update({ where: { id }, data: { deletedAt: new Date() } });
+    const last = await add(w, 'Last', { actual: '2027-01-05', proposed: null });
+    await enter(w.as('ravi'), last, own, 'B', '2027-01-05');
+    expect(await only()).toMatchObject({ componentName: 'Last', state: 'FILED', decided: false });
+  });
+  it('a step chosen before the filing decides nothing after it', async () => {
+    const id = await add(w, 'Filed', near);
+    await step(w, id, '2027-01-06');
+    await enter(w.as('ravi'), id, own, 'GJ-1', '2027-01-05');
+    clock('2027-01-06 10:00');
+    expect(await only()).toMatchObject({ decided: false });
+  });
+  it('a filing past its Actual Date is not counted as late, and sorts by that date', async () => {
+    const ids = [await add(w, 'Filed', { actual: '2027-01-04', proposed: '2026-12-28' }), await add(w, 'Late', { actual: '2027-01-02', proposed: '2026-12-28' }), await add(w, 'Soon', near)];
+    await enter(w.as('ravi'), ids[0]!, own, 'A', '2027-01-04');
+    const r = await see(w);
+    expect([names(r), r.counts.late]).toEqual([['Late', 'Filed', 'Soon'], 1]);
+  });
+  it('a request to stop: who is asked must answer it, the Keeper may give a next step', async () => {
+    const id = await add(w, 'Ask', near);
+    await step(w, id, '2027-01-06');
+    await askStop(id, 'kavita');
+    expect(await only()).toMatchObject({ decided: false, state: 'DUE_SOON', closing: { stopAsked: { reason: 'Client withdrew' } } });
+    await expect(step(w, id, '2027-01-06', 'meera')).rejects.toMatchObject({ httpStatus: 422, message: 'Answer the request to stop first.' });
+    await step(w, id, '2027-01-06');
+    expect(await only()).toMatchObject({ decided: true });
+    const { stop } = await filings.closing(w.as('meera'), id, undefined, everything);
+    await filings.answerStop(w.as('meera'), id, { stopId: stop!.id, agree: false, refusal: 'They still want it' }, everything);
+    expect(await only()).toMatchObject({ decided: true, decision: { kind: 'STOP_REFUSED', text: 'They still want it' } });
+  });
+  it('Closed: completed, completed late, stopped also without a date, and those finished before', async () => {
+    const at = (t: string) => clock(`2027-01-05 ${t}`), late = { actual: '2027-01-04', proposed: null };
+    const ids = [await add(w, 'Before', near), await add(w, 'Fine', near), await add(w, 'Late', late), await add(w, 'Undated', null), await add(w, 'Never dated', null)];
+    await prisma.docCasePolicyComponent.updateMany({ where: { id: { in: [ids[0]!, ids[4]!] } }, data: { processStatus: 'COMPLETED', statusChangedAt: new Date() } });
+    at('11:00'); await finish(w.as('ravi'), w.as('meera'), ids[1]!, '2027-01-05');
+    at('12:00'); await finish(w.as('ravi'), w.as('meera'), ids[2]!, '2027-01-05');
+    at('12:30'); await filings.answerStop(w.as('anand'), ids[3]!, { stopId: (await askStop(ids[3]!)).stopId, agree: true }, everything);
+    const r = await see(w, 'closed');
+    expect(r.lines.map(l => [l.componentName, l.state])).toEqual([['Undated', 'STOPPED'], ['Late', 'COMPLETED'], ['Fine', 'COMPLETED'], ['Before', 'COMPLETED']]);
+    expect(r.lines.map(l => l.closing)).toMatchObject([{ stopped: { reason: 'Client withdrew' }, round: 1 }, { filed: { late: true } }, { filed: { late: false } }, { beforeChecks: true }]);
+    expect(r.counts).toMatchObject({ closed: 4, open: 0 });
+  });
+  it('queue: a filed one comes after Due soon and before the undated; a stopped one never', async () => {
+    const nearest = async () => (await cases.listCasesForProcess(w.as('meera'), {})).cases[0]!.nearest;
+    const [filed, soon, stopped] = [await add(w, 'Filed', { actual: '2027-01-04', proposed: null }), await add(w, 'Soon', near), await add(w, 'Stopped', { actual: '2027-01-03', proposed: null })];
+    await add(w, 'Undated', null); await add(w, 'Far', { actual: '2027-03-31', proposed: '2027-03-22' });
+    await enter(w.as('ravi'), filed, own, 'A', '2027-01-04');
+    await filings.answerStop(w.as('anand'), stopped, { stopId: (await askStop(stopped)).stopId, agree: true }, everything);
+    expect(await nearest()).toMatchObject({ componentName: 'Soon', more: 3 });
+    await finish(w.as('ravi'), w.as('meera'), soon, '2027-01-05');
+    expect(await nearest()).toMatchObject({ componentName: 'Filed', state: 'FILED', more: 2 });
+  });
+  it('120 lines with filings and stops ask the database as often as 5', async () => {
+    const many = async (n: number) => {
+      const parts = await Promise.all(Array.from({ length: n }, (_, i) => prisma.caseTypeComponent.create({ data: { tenantId: w.tenantId, caseTypeId: w.caseType.id, name: `N${n}-${i}` } })));
+      const sel = await prisma.docCasePolicyComponent.createManyAndReturn({ data: parts.map(p => ({ tenantId: w.tenantId, caseId: w.caseId, policyAssignmentId: w.assignment.id, componentId: p.id, createdAt: day('2026-12-01') })) });
+      await prisma.componentDeadline.createMany({ data: sel.map(s => ({ tenantId: w.tenantId, selectionId: s.id, actualDate: day('2027-01-15'), proposedDate: day('2027-01-07'), source: 'x', setBy: w.who.meera })) });
+      await prisma.componentFiling.createMany({ data: sel.filter((_, i) => i % 2).map((s, i) => ({ tenantId: w.tenantId, selectionId: s.id, round: 1, number: `${n}-${i}`, numberKey: `${n}-${i}`, filedOn: day('2027-01-05'), filedBy: w.who.ravi, uploadId: s.id, storageKey: 'k', originalFilename: 'a.pdf', mimeType: 'application/pdf', sizeBytes: 1, checksum: 'c' })) });
+      await prisma.componentStop.createMany({ data: sel.filter((_, i) => !(i % 2)).map(s => ({ tenantId: w.tenantId, selectionId: s.id, round: 1, reason: 'x', askedBy: w.who.meera })) });
+    };
+    const db = new PrismaClient({ log: [{ emit: 'event', level: 'query' }] }), counting = new DeadlineCheckService(db);
+    let asked = 0; db.$on('query', () => { asked++; });
+    const count = async () => { asked = 0; const r = await counting.list(w.as('anand'), { list: 'decide', page: 1, documentation: true }); return [r.total, asked]; };
+    await many(5); const [few, a] = await count();
+    await many(115); const [all, b] = await count();
+    await db.$disconnect();
+    expect([few, all, b]).toEqual([5, 120, a]);
+  }, 60_000);
 });
 
 describe('closing it', () => {
