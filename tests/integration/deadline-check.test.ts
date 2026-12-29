@@ -204,6 +204,8 @@ describe('over the address', () => {
     expect(JSON.stringify(mine.body)).not.toContain(b.selA);
     expect((await post('/deadlines/close', w.manager.token, { day: toKey(today), total: 2 })).status).toBe(403);
     expect((await call('GET', '/process/deadlines')).status).toBe(401);
+    expect((await get('/calendar', w.execA.token)).body.data).toEqual({ today: toKey(today), workingWeekdays: [1, 2, 3, 4, 5], holidays: [], safety: { suggested: 5, minimum: 3 } });
+    expect((await get('/calendar', off.execA.token)).body.data).toBeNull();
     expect(Object.keys((await get('/cases', off.manager.token)).body.data)).toEqual(['cases', 'counts', 'page', 'pageSize']);
     expect((await get('/cases', off.manager.token)).body.data.cases[0]).not.toHaveProperty('nearest');
   }, 40_000);

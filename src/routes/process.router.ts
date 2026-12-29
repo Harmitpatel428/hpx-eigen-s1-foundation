@@ -5,6 +5,8 @@ import { ProcessHandoffService, ProcessBucket } from '../services/process-handof
 import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
 import { ProcessComponentService } from '../services/process-component.service';
 import type { ComponentAction } from '../domain/component-status';
+import { calendarFor, deadlinesOn } from '../services/component-deadline.service';
+import { loadSafety } from '../services/component-holder.service';
 import { DeadlineCheckService, LISTS, ListName } from '../services/deadline-check.service';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { DocumentService } from '../services/document.service';
@@ -104,6 +106,15 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   // GET /api/v1/process/cases/:caseId/documents/download-all — those same files as one ZIP
   mountDownloadAll(router, files, 'process:view',
     (ctx, req) => files.listProcessDocumentsForDownload(ctx, req.params.caseId, { restrictToUserId: restrictTo(req) }));
+
+  /** GET /api/v1/process/calendar — office days, holidays and safety days, to count days on a page; null while deadlines are off. */
+  router.get('/calendar', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: (await deadlinesOn(prisma, tenantId)) ? await calendarFor(prisma, tenantId, await loadSafety(prisma, tenantId)) : null });
+      } catch (err) { next(err); }
+    });
 
   /** GET /api/v1/process/deadlines?list=decide|soon|undated|closed&page= — the list of the day, 50 lines a page. View-all only. */
   router.get('/deadlines', authMiddleware, permissionMiddleware('process:view'), permissionMiddleware('process:case:view-all'),

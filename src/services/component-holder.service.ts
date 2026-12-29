@@ -37,7 +37,7 @@ export type HoldRow = Row & { facts: HoldFacts; hold: Hold | null; changes: Hold
 /** No source and no reason: staff can get this answer, and a manager's own words are for the history. */
 export type DeadlineView = { actualDate: string; proposedDate: string | null; version: number };
 export type HoldView = {
-  holderName: string | null; holding: boolean; answerBy: string | null; accepted: boolean;
+  holderName: string | null; holding: boolean; /** The Holder is the person who does the work. */ byAssignee: boolean; answerBy: string | null; accepted: boolean;
   ask: { day: string; reason: string; byName: string | null; answererName: string | null } | null;
   refused: string | null;
   step?: { text: string; day: string } | null;
@@ -296,7 +296,7 @@ export function viewOf(r: HoldRow, s: StandIns, names: Map<string, string>, read
   if (!r.hold) return null;
   const holding = r.hold.holderId === reader.userId, name = (id: string | null) => (id && names.get(id)) || null;
   return {
-    holderName: name(r.hold.holderId), holding, answerBy: holding || reader.viewAll ? stamp(r.hold.answerBy) : null, accepted: !!r.acceptedAt,
+    holderName: name(r.hold.holderId), holding, byAssignee: !!r.hold.holderId && r.hold.holderId === r.assignedTo, answerBy: holding || reader.viewAll ? stamp(r.hold.answerBy) : null, accepted: !!r.acceptedAt,
     ask: openAsk(r) ? { day: toKey(r.askDay!), reason: r.askReason ?? '', byName: name(r.askBy), answererName: name(answererOf(r, s, now)) } : null,
     refused: r.askNo,
     ...(reader.viewAll ? { step: r.stepText && r.hold.stepDay ? { text: r.stepText, day: toKey(r.hold.stepDay) } : null } : {}),

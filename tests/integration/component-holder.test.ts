@@ -27,7 +27,7 @@ describe('the sample of section 9', () => {
     // Undated until then: Ravi was not there yet, so the case owner had to find the date.
     expect(await savedHolders(w)).toEqual(['2027-01-04 09:00 meera', '2027-01-04 10:00 ravi'].map((x, i) => (i ? x : expect.stringMatching(/^2027-01-04 0\d:\d\d meera$/) as unknown as string)));
     expect(await kinds(w)).toEqual(expect.arrayContaining(['GIVEN', 'HOLDER_CHANGED']));
-    expect(await holderNow(w)).toMatchObject({ holderName: await emailName(w.who.ravi), accepted: false, answerBy: '2027-01-05T18:30:00.000Z', ask: null, refused: null, step: null });
+    expect(await holderNow(w)).toMatchObject({ holderName: await emailName(w.who.ravi), byAssignee: true, accepted: false, answerBy: '2027-01-05T18:30:00.000Z', ask: null, refused: null, step: null });
   });
 
   it('everyone silent: five people, seen without one save, then written with the real moments', async () => {
