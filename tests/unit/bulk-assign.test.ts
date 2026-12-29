@@ -20,6 +20,7 @@ function makeTxMock(overrides: Record<string, any> = {}) {
   return {
     $executeRaw: jest.fn().mockResolvedValue(undefined),
     $queryRaw: jest.fn().mockResolvedValue([]),
+    tenantSettings: { findUnique: jest.fn().mockResolvedValue(null) }, // deadlines off
     lead: {
       findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
