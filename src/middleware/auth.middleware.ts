@@ -80,16 +80,25 @@ export async function authMiddleware(
 
     // Validate session per state machine spec:
     // Must be ACTIVE/CREATED, not expired, not soft-deleted, tenant-scoped
-    const session = await prisma.session.findFirst({
-      where: {
-        id: sessionId,
-        tenantId,
-        userId,
-        status: { in: [SessionStatus.ACTIVE, SessionStatus.CREATED] },
-        expiresAt: { gt: new Date() },
-        deletedAt: { equals: null },
-      },
-    });
+    // The person and the permissions depend only on the token, so all three are asked for together;
+    // nothing is used before the session is found good.
+    const [session, userRecord, permissions] = await Promise.all([
+      prisma.session.findFirst({
+        where: {
+          id: sessionId,
+          tenantId,
+          userId,
+          status: { in: [SessionStatus.ACTIVE, SessionStatus.CREATED] },
+          expiresAt: { gt: new Date() },
+          deletedAt: { equals: null },
+        },
+      }),
+      prisma.user.findFirst({
+        where: { id: userId, tenantId, deletedAt: { equals: null } },
+        select: { status: true, teamId: true, departmentId: true, tenant: { select: { status: true, isActive: true, deletedAt: true } } },
+      }),
+      permissionService.getPermissionManifest(userId, tenantId),
+    ]);
 
     if (!session) {
       // Distinguish expired vs revoked for better error messages
@@ -142,18 +151,7 @@ export async function authMiddleware(
           })
         : Promise.resolve();
 
-    // The user context fetch and the permission manifest are independent of each
-    // other and of the two session writes — run them all concurrently instead of
-    // paying 4 sequential round trips.
-    const [userRecord, permissions] = await Promise.all([
-      prisma.user.findFirst({
-        where: { id: userId, tenantId, deletedAt: { equals: null } },
-        select: { status: true, teamId: true, departmentId: true, tenant: { select: { status: true, isActive: true, deletedAt: true } } },
-      }),
-      permissionService.getPermissionManifest(userId, tenantId),
-      promote,
-      touch,
-    ]);
+    await Promise.all([promote, touch]);
     // Suspension also revokes sessions; this covers one created while the suspension was being written.
     // No record: the account was deleted, or it belongs to another firm than the token says.
     if (!userRecord || DISABLED_USER_STATUSES.includes(userRecord.status)) throw new SessionRevokedError();
