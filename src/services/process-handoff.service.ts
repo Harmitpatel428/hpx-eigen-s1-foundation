@@ -28,7 +28,7 @@ import { COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, 
 import { resolveProcessRecipients } from '../utils/process-notify.helper';
 import type { TenantContext } from './documentation.service';
 import { caseDeadlines, deadlinesOn } from './component-deadline.service';
-import { keepHolders, loadStandIns, recordActs, settleBefore } from './component-holder.service';
+import { extras, keepHolders, loadBoard, loadStandIns, recordActs, settleBefore } from './component-holder.service';
 import { nearestDates } from './deadline-check.service';
 
 /**
@@ -372,7 +372,7 @@ export class ProcessHandoffService {
         caseNotes: { where: { deletedAt: null }, orderBy: { createdAt: 'desc' } },
         _count: { select: { documents: true } },
       },
-    }), deadlinesOn(this.prisma, ctx.tenantId)]);
+    }), extras.on ? deadlinesOn(this.prisma, ctx.tenantId) : false]);
     if (!docCase) throw new ResourceNotFoundError();
     const people = await this.prisma.user.findMany({
       where: { id: { in: [docCase.processAssignedTo, docCase.processHandoffBy].filter((x): x is string => !!x) }, tenantId: ctx.tenantId },
@@ -391,9 +391,12 @@ export class ProcessHandoffService {
         }))
       : null;
     const { documents, policyAssignments, ...rest } = docCase;
-    const [shapedPolicies, deadlines] = await Promise.all([
+    const partIds = policyAssignments.flatMap(pa => pa.components.map(c => c.id));
+    const [shapedPolicies, deadlines, board] = await Promise.all([
       loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId),
-      withDeadlines ? caseDeadlines(this.prisma, ctx.tenantId, policyAssignments.flatMap(pa => pa.components.map(c => c.id)), { userId: ctx.userId, viewAll: !opts.restrictToUserId }) : null,
+      withDeadlines ? caseDeadlines(this.prisma, ctx.tenantId, partIds, { userId: ctx.userId, viewAll: !opts.restrictToUserId }) : null,
+      // The two dates alone are every firm's, and come by themselves: no screen of the other rules then shows.
+      extras.on ? null : loadBoard(this.prisma, ctx.tenantId, partIds, { userId: ctx.userId, viewAll: !opts.restrictToUserId }),
     ]);
     return {
       ...rest,
@@ -403,6 +406,7 @@ export class ProcessHandoffService {
       processHandoffByName: handoffBy ? nameOf(handoffBy) : null,
       ownerEligible,
       deadlines,
+      ...(board && { componentDates: board.dates }),
     };
   }
 

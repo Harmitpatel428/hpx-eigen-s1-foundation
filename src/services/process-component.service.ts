@@ -9,8 +9,8 @@ import { componentAssigneeWhere } from '../utils/process-eligibility.helper';
 import { nextComponentStatus, ComponentAction } from '../domain/component-status';
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
-import { addHistory, calendarFor, changeDates, datesForAssign, deadlineHistory, NOT_ON, readDay, readText, saveAssignment, wrong } from './component-deadline.service';
-import { Before, type ClosingView, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, NO_REQUEST, Recorded, recordActs, settleBefore, stopAnswererOf, waitsForCheck } from './component-holder.service';
+import { addHistory, calendarFor, changeDates, datesForAssign, deadlineHistory, NOT_ON, readDay, readText, saveAssignment, saveTwoDates, wrong } from './component-deadline.service';
+import { Before, type ClosingView, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, extras, NO_REQUEST, Recorded, recordActs, settleBefore, stopAnswererOf, waitsForCheck } from './component-holder.service';
 import { dmy, proposedError } from '../domain/deadline';
 import { stepError } from '../domain/holder';
 import { today as indiaToday } from '../domain/billing';
@@ -242,6 +242,7 @@ export class ProcessComponentService {
     tx: Prisma.TransactionClient, ctx: TenantContext, before: Before | null, to: string,
     fresh: Awaited<ReturnType<typeof datesForAssign>>, changed: { id: string; assignedTo: string | null }[], docCase: { id: string; caseNumber: string | null },
   ) {
+    if (!extras.on) return saveTwoDates(tx, this.audit, ctx, to, fresh, changed, docCase);
     if (!before) return;
     await saveAssignment(tx, this.audit, ctx, to, fresh, changed, docCase, before);
     const by = { by: ctx.userId, at: before.now };

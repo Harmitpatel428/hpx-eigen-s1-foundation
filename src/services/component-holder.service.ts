@@ -65,7 +65,15 @@ export type Before = { now: Date; standIns: StandIns; settled: Map<string, HoldR
 export const NO_REQUEST: Patch = { askDay: null, askReason: null, askBy: null, askAt: null, askNo: null };
 
 /** The three people, leave, days and rights of a firm; null while it has deadlines off. */
+/**
+ * The rules beyond the two dates: who holds a component, filing and checking, stopping, the closing refusals.
+ * Off since 29/12/2026, when the owner found them too complex and kept only the two dates. Nothing they wrote is removed.
+ * ponytail: a switch, not a deletion, so it can go back; delete the old paths once the owner is sure.
+ */
+export const extras = { on: process.env.DEADLINE_EXTRAS === '1' };
+
 export async function loadStandIns(db: Db, tenantId: string): Promise<StandIns | null> {
+  if (!extras.on) return null;
   const s = await db.tenantSettings.findUnique({
     where: { tenantId },
     select: { deadlinesSince: true, keeperId: true, deputyId: true, administratorId: true, suggestedSafetyDays: true, minimumSafetyDays: true },
@@ -229,7 +237,7 @@ async function save(tx: Tx, tenantId: string, rows: HoldRow[], actor: string | n
 /** Ahead of a change to these components. null: the firm has deadlines off, and nothing below may happen. */
 export async function settleBefore(tx: Tx, ctx: TenantContext, selectionIds: string[], now = new Date()): Promise<Before | null> {
   const on = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "TenantSettings" WHERE "tenantId" = ${ctx.tenantId}::uuid AND "deadlinesSince" IS NOT NULL FOR SHARE`;
-  if (!on.length || !selectionIds.length) return null;
+  if (!extras.on || !on.length || !selectionIds.length) return null;
   await tx.$queryRaw`SELECT 1 FROM "DocCasePolicyComponent" WHERE "tenantId" = ${ctx.tenantId}::uuid AND id IN (${Prisma.join(selectionIds.map(id => Prisma.sql`${id}::uuid`))}) ORDER BY id FOR UPDATE`;
   const standIns = (await loadStandIns(tx, ctx.tenantId))!;
   return { now, standIns, settled: new Map((await loadHolds(tx, ctx.tenantId, standIns, selectionIds, now)).map(r => [r.id, r])) };
@@ -325,7 +333,7 @@ export const clientOf = (lead: { company: string | null; firstName: string | nul
  */
 export async function keepStandIns<T>(tx: Tx, tenantId: string, change: () => Promise<T>, now = new Date()): Promise<{ result: T; moved: number }> {
   const on = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "TenantSettings" WHERE "tenantId" = ${tenantId}::uuid AND "deadlinesSince" IS NOT NULL FOR UPDATE`;
-  if (!on.length) return { result: await change(), moved: 0 };
+  if (!extras.on || !on.length) return { result: await change(), moved: 0 };
   const was = (await loadStandIns(tx, tenantId))!, gapBefore = nobodyOn(was, now);
   const rows = await loadHolds(tx, tenantId, was, 'ALL', now);
   await save(tx, tenantId, rows, null, now);
@@ -396,6 +404,16 @@ export const peopleIn = (r: HoldRow, s: StandIns, now: Date) => [r.hold?.holderI
 
 /** The dates and the Holder of each of these components, for one reader; null while the firm has deadlines off. */
 export async function loadBoard(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date(), loaded?: StandIns | null): Promise<{ safety: Safety; dates: Record<string, DeadlineView>; holders: Record<string, HoldView>; closing: Record<string, ClosingView> } | null> {
+  if (!extras.on) {
+    const rows = await db.componentDeadline.findMany({
+      where: { tenantId, selectionId: { in: selectionIds }, closedAt: null },
+      select: { selectionId: true, actualDate: true, proposedDate: true, version: true },
+    });
+    return {
+      safety: await loadSafety(db, tenantId), holders: {}, closing: {},
+      dates: Object.fromEntries(rows.map(r => [r.selectionId, { actualDate: toKey(r.actualDate), proposedDate: r.proposedDate && toKey(r.proposedDate), version: r.version }])),
+    };
+  }
   const s = loaded === undefined ? await loadStandIns(db, tenantId) : loaded;
   if (!s) return null;
   const rows = await loadHolds(db, tenantId, s, selectionIds, now);

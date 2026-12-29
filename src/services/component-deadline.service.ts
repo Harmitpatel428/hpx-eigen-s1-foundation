@@ -4,7 +4,7 @@ import { parseDateOnly } from './case-calendar.service';
 import { PlanningCalendar, toKey } from './case-planning.dates';
 import type { TenantContext } from './documentation.service';
 import { actualError, dmy, proposedError, Safety, suggestProposed } from '../domain/deadline';
-import { Before, DeadlineView, loadBoard, loadHolds, loadStandIns } from './component-holder.service';
+import { Before, DeadlineView, extras, loadBoard, loadHolds, loadStandIns } from './component-holder.service';
 import { today as indiaToday } from '../domain/billing';
 import { assigneeDisplayName, loadComponentAssignees } from '../utils/policy-assignment-shape';
 import { BusinessRuleViolationError, ConflictError, ValidationError } from '../types/exceptions';
@@ -77,6 +77,7 @@ export function readNew(input: unknown, today: Date, cal: PlanningCalendar, safe
  */
 export async function datesForAssign(tx: Tx, ctx: TenantContext, before: Before | null, selectionIds: string[], sent: Map<string, unknown>, several = false): Promise<Map<string, Dates>> {
   const fresh = new Map<string, Dates>();
+  if (!extras.on) return twoDates(tx, ctx, selectionIds, sent, several);
   if (!before) {
     if (sent.size) throw new BusinessRuleViolationError(NOT_ON);
     return fresh;
@@ -102,6 +103,70 @@ export async function datesForAssign(tx: Tx, ctx: TenantContext, before: Before 
   }
   if (Object.keys(fields).length) throw new ValidationError('Some components still need their dates.', fields);
   return fresh;
+}
+
+/** The two dates and nothing else. A component without dates cannot be given; one that has them may be sent new ones. */
+async function twoDates(tx: Tx, ctx: TenantContext, selectionIds: string[], sent: Map<string, unknown>, several: boolean): Promise<Map<string, Dates>> {
+  const ids = [...new Set(selectionIds)], fresh = new Map<string, Dates>(), fields: Record<string, string> = {};
+  const dated = new Set((await tx.componentDeadline.findMany({
+    where: { tenantId: ctx.tenantId, selectionId: { in: ids }, closedAt: null }, select: { selectionId: true },
+  })).map(r => r.selectionId));
+  for (const id of ids) {
+    if (!sent.has(id) && dated.has(id)) continue;
+    try {
+      const v = (sent.get(id) ?? {}) as Record<string, unknown>;
+      const actualDate = readActual(v.actualDate, indiaToday());
+      const proposedDate = readDay(v.proposedDate, 'proposedDate', 'Choose a Proposed Date.');
+      if (proposedDate >= actualDate) throw wrong('proposedDate', 'The Proposed Date must be before the Actual Date.');
+      fresh.set(id, { actualDate, proposedDate, source: 'Typed when assigning', noRoomReason: null }); // the column may not be empty
+    } catch (e) {
+      if (!several || !(e instanceof ValidationError)) throw e;
+      fields[id] = e.message;
+    }
+  }
+  if (Object.keys(fields).length) throw new ValidationError('Some components still need their dates.', fields);
+  return fresh;
+}
+
+/** Saves what twoDates read: new dates, or new ones over old ones, with the old ones kept in the history. */
+export async function saveTwoDates(
+  tx: Tx, audit: AuditService, ctx: TenantContext, to: string, sent: Map<string, Dates>,
+  changed: { id: string; assignedTo: string | null }[], docCase: { id: string; caseNumber: string | null }, now = new Date(),
+): Promise<void> {
+  const ids = [...new Set([...sent.keys(), ...changed.map(c => c.id)])];
+  const [parts, open] = await Promise.all([
+    tx.docCasePolicyComponent.findMany({ where: { tenantId: ctx.tenantId, id: { in: ids } }, select: { id: true, round: true } }),
+    tx.componentDeadline.findMany({ where: { tenantId: ctx.tenantId, selectionId: { in: ids }, closedAt: null } }),
+  ]);
+  const round = new Map(parts.map(p => [p.id, p.round])), had = new Map(open.map(r => [r.selectionId, r]));
+  const lines: HistoryLine[] = changed.map(c => ({ selectionId: c.id, round: round.get(c.id)!, kind: 'GIVEN', payload: { to, from: c.assignedTo } }));
+  const set: Record<string, unknown>[] = [];
+  for (const [selectionId, d] of sent) {
+    const was = had.get(selectionId), after = { actualDate: toKey(d.actualDate), proposedDate: dayIn(d.proposedDate) };
+    if (!was) {
+      await tx.componentDeadline.create({ data: { tenantId: ctx.tenantId, selectionId, round: round.get(selectionId)!, setBy: ctx.userId, setAt: now, ...d } });
+      set.push({ selectionId, ...after });
+      lines.push({ selectionId, round: round.get(selectionId)!, kind: 'DATED', payload: after });
+      continue;
+    }
+    const old = { actualDate: toKey(was.actualDate), proposedDate: dayIn(was.proposedDate) };
+    if (old.actualDate === after.actualDate && old.proposedDate === after.proposedDate) continue;
+    const saved = await tx.componentDeadline.updateMany({
+      where: { id: was.id, tenantId: ctx.tenantId, version: was.version },
+      data: { actualDate: d.actualDate, proposedDate: d.proposedDate, noRoomReason: null, version: was.version + 1, setBy: ctx.userId, setAt: now },
+    });
+    if (saved.count === 0) throw new ConflictError();
+    lines.push({ selectionId, round: was.round, kind: old.actualDate === after.actualDate ? 'PROPOSED_CHANGED' : 'ACTUAL_CHANGED', payload: { ...after, before: old } });
+    await audit.appendInTx(tx, {
+      tenantId: ctx.tenantId, actorUserId: ctx.userId, eventType: 'COMPONENT_DEADLINE_CHANGED', operation: 'UPDATE',
+      entityType: 'DocCase', entityId: docCase.id, payload: { caseId: docCase.id, caseNumber: docCase.caseNumber, selectionId, ...after }, beforeState: old, afterState: after,
+    });
+  }
+  if (set.length) await audit.appendInTx(tx, {
+    tenantId: ctx.tenantId, actorUserId: ctx.userId, eventType: 'COMPONENT_DEADLINE_SET', operation: 'CREATE',
+    entityType: 'DocCase', entityId: docCase.id, payload: { caseId: docCase.id, caseNumber: docCase.caseNumber, components: set },
+  });
+  await addHistory(tx, ctx, lines, now);
 }
 
 export async function addHistory(tx: Tx, ctx: TenantContext, lines: HistoryLine[], now: Date): Promise<void> {
