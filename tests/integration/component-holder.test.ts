@@ -7,8 +7,9 @@ import { ProcessHandoffService } from '../../src/services/process-handoff.servic
 import { holdViews } from '../../src/services/component-holder.service';
 import { prisma, seedWorld, STAND_IN_PERMS, mkUser, startServer, stopServer, get, post, patch, assignUrl } from '../helpers/process-world';
 import { clock, components, DATES, day, everything, January, january, savedHolders, settings, shownHolders } from '../helpers/sample-january';
+import { fakeStore, finish } from '../helpers/file-store';
 
-beforeAll(startServer, 60_000);
+beforeAll(async () => { fakeStore(); await startServer(); }, 60_000);
 afterAll(async () => { jest.useRealTimers(); await stopServer(); }, 60_000);
 
 const cases = new ProcessHandoffService(prisma);
@@ -81,17 +82,14 @@ describe('the sample of section 9', () => {
     expect(new Set(all).size).toBe(all.length);
   });
 
-  it('finished: nobody holds it; taken up again: held again', async () => {
+  it('finished: nobody holds it', async () => {
     await giveRavi(w);
-    await components.transition(w.as('ravi'), w.selA, 'start', false);
     clock('2027-01-05 10:00');
-    await components.transition(w.as('ravi'), w.selA, 'complete', false);
+    await finish(w.as('ravi'), w.as('meera'), w.selA, '2027-01-05');
     expect(await holderNow(w)).toBeUndefined();
     expect((await savedHolders(w)).at(-1)).toBe('2027-01-05 10:00 null');
     clock('2027-01-15 10:00');
     expect(await holderNow(w)).toBeUndefined();
-    await components.transition(w.as('ravi'), w.selA, 'reopen', false);
-    expect(await holderNow(w)).toMatchObject({ holderName: await emailName(w.who.ravi), accepted: true, answerBy: null });
   });
 
   it('a component taken off, or a case that is over, is held by nobody', async () => {

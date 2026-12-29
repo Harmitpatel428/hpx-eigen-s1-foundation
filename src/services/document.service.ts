@@ -92,6 +92,12 @@ type ReplaceInput = {
   expiresAt?: Date | null;
 };
 
+/** The evidence of a filing: what an office scans or photographs. */
+const PROOF_TYPES = ['application/pdf', 'image/jpeg', 'image/png'];
+function onlyProof(contentType: string) {
+  if (!PROOF_TYPES.includes(contentType)) throw new ValidationError('Add a PDF, JPG or PNG.', { proof: 'Add a PDF, JPG or PNG.' });
+}
+
 export class DocumentService {
   private readonly audit: AuditService;
   private readonly docs: DocumentationService;
@@ -128,6 +134,27 @@ export class DocumentService {
       stagingKey, fileInfo.contentType, fileInfo.fileSizeBytes, DOCUMENT_POLICY.PRESIGNED_URL_SECONDS,
     );
     return { uploadUrl: url, uploadId, expiresAt };
+  }
+
+  // ─── the proof of a filing: the same checks, not one of the case's documents ────
+
+  async proofUploadUrl(ctx: TenantContext, caseId: string, file: { fileName: string; contentType: string; fileSizeBytes: number }) {
+    onlyProof(file.contentType);
+    return this.uploadUrl(ctx, caseId, file);
+  }
+
+  /** Checks and stores it. The upload stays until `settle(true)`, so that a save that failed can be tried again. */
+  async storeProof(ctx: TenantContext, caseId: string, uploadId: string, fileName: string) {
+    const stagingKey = docStagingKey(ctx.tenantId, caseId, uploadId, fileName);
+    const { bytes, head } = await this.gateStagedObject(stagingKey, { caseId, uploadId });
+    onlyProof(head.contentType!);
+    const storageKey = docFinalKey(ctx.tenantId, caseId, crypto.randomUUID(), fileName);
+    await storageService.copyObject(stagingKey, storageKey);
+    return {
+      file: { uploadId, storageKey, originalFilename: fileName, mimeType: head.contentType!, sizeBytes: head.contentLength!, checksum: crypto.createHash('sha256').update(bytes).digest('hex') },
+      settle: (saved: boolean) => storageService.deleteObject(saved ? stagingKey : storageKey)
+        .catch(err => logger.warn({ err: (err as Error).message, caseId, uploadId }, 'A leftover file of a filing was not deleted')),
+    };
   }
 
   // ─── confirm ──────────────────────────────────────────────────────────────

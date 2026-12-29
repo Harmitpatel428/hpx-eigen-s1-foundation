@@ -59,7 +59,9 @@ describe('the three people', () => {
     const twice = await at('PUT', '/people', w, { ...ids, deputyId: ids.keeperId });
     expect([twice.status, twice.body.details.fields]).toEqual([400, { deputyId: 'Choose three different people.' }]);
     const narrow = await at('PUT', '/people', w, { ...ids, deputyId: w.manager.user.id });
-    expect([narrow.status, narrow.body.details.fields]).toEqual([400, { deputyId: 'Choose somebody who sees every case in Documentation and in Process.' }]);
+    expect([narrow.status, narrow.body.details.fields]).toEqual([400, { deputyId: 'Choose somebody who sees every case in Documentation and in Process, and may complete a case.' }]);
+    const noChecker = await mkUser(w.tenantId, STAND_IN_PERMS.filter(p => p !== 'process:case:complete')); // a filing could reach them, and they could not check it
+    expect((await at('PUT', '/people', w, { ...ids, deputyId: noChecker.user.id })).status).toBe(400);
     expect(await settings(w)).toMatchObject(ids);
   });
   it('swaps two of them, moves what they hold, and writes one line', async () => {
@@ -87,7 +89,8 @@ describe('never all three away', () => {
     expect([(await leave(w, w.keeper, 2, 9)).status, (await leave(w, w.deputy, 2, 9)).status]).toEqual([200, 200]);
     const { roleId } = await prisma.userRole.findFirstOrThrow({ where: { userId: w.administrator.user.id } });
     const permission = await prisma.permission.findUniqueOrThrow({ where: { slug: 'doc:case:view-all' } });
-    return { w, roleId, permissionId: permission.id };
+    const checking = await prisma.permission.findUniqueOrThrow({ where: { slug: 'process:case:complete' } });
+    return { w, roleId, permissionId: permission.id, checkingId: checking.id };
   }
   const refusal = (n: number) => `On ${dmy(inDays(n))} nobody would be left to hold the deadlines. Name another person first.`;
   const doors: [string, (x: Awaited<ReturnType<typeof lastOne>>) => ReturnType<typeof call>][] = [
@@ -95,6 +98,7 @@ describe('never all three away', () => {
     ['remove', x => call('PUT', `/users/${x.w.administrator.user.id}/terminate`, x.w.boss.token, { reason: 'test' })],
     ['take the role', x => call('DELETE', `/roles/${x.roleId}/users/${x.w.administrator.user.id}`, x.w.boss.token)],
     ['take the permission', x => call('DELETE', `/roles/${x.roleId}/permissions/${x.permissionId}`, x.w.boss.token)],
+    ['take the right to check', x => call('DELETE', `/roles/${x.roleId}/permissions/${x.checkingId}`, x.w.boss.token)],
     ['delete the role', x => call('DELETE', `/roles/${x.roleId}`, x.w.boss.token)],
   ];
   it.each(doors)('%s: refused, and nothing changed', async (_name, door) => {
@@ -209,11 +213,12 @@ it('one question for all rights gives what the rules for each place give', async
   const w = await world(), rights = await loadDeadlineRights(prisma, w.tenantId);
   await mkUser(w.tenantId, [...new Set([...MANAGER_PERMS, ...EXEC_PERMS])], true);
   const suspended = await mkUser(w.tenantId, STAND_IN_PERMS);
+  await mkUser(w.tenantId, STAND_IN_PERMS.filter(p => p !== 'process:case:complete'));
   await prisma.user.update({ where: { id: suspended.user.id }, data: { status: 'SUSPENDED' } });
   const active = { tenantId: w.tenantId, deletedAt: null, status: 'ACTIVE' as const }, holds = (...s: string[]) => ({ ...active, AND: s.map(x => holdsPermissionWhere(w.tenantId, x)) });
   const again = await loadDeadlineRights(prisma, w.tenantId);
   for (const [set, where] of [[again.workers, componentAssigneeWhere(w.tenantId)], [again.owners, caseOwnerWhere(w.tenantId)], [again.docs, holds('doc:view')],
-    [again.standIns, holds('process:case:view-all', 'doc:case:view-all')], [again.daters, holds('process:assign')]] as const) {
+    [again.standIns, holds('process:case:view-all', 'doc:case:view-all', 'process:case:complete')], [again.checkers, holds('process:case:view-all', 'process:case:complete')], [again.daters, holds('process:assign')]] as const) {
     expect([...set].sort()).toEqual((await prisma.user.findMany({ where, select: { id: true } })).map(u => u.id).sort());
   }
   expect(again.workers).toEqual(rights.workers); // a system role never makes a worker

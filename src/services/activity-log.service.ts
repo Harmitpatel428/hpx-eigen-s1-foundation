@@ -38,7 +38,14 @@ function subjects(db: PrismaClient, tenantId: string, people: Map<string, string
     Opportunity: async (ids) => (await db.opportunity.findMany({ where: { ...own(ids), ...alsoDeleted }, select: { id: true, ...lead } })).map((r) => [r.id, nameOf(r.lead)]),
     DocCase: files,
     CaseFieldValue: files, // written with the file's id
-    Document: async (ids) => clientOf(await db.document.findMany({ where: own(ids), select: ofCase })),
+    // Opening the proof of a filing is logged like opening a document, with the filing's id.
+    Document: async (ids) => {
+      const [files, proofs] = await Promise.all([
+        db.document.findMany({ where: own(ids), select: ofCase }),
+        db.componentFiling.findMany({ where: own(ids), select: { id: true, selection: { select: { policyAssignment: { select: ofCase } } } } }),
+      ]);
+      return [...clientOf(files), ...proofs.map((r): [string, string] => [r.id, nameOf(r.selection.policyAssignment.case.lead)])];
+    },
     DocCaseDocument: async (ids) => clientOf(await db.docCaseDocument.findMany({ where: own(ids), select: ofCase })),
     MandateRequest: async (ids) => clientOf(await db.mandateRequest.findMany({ where: own(ids), select: ofCase })),
     PortalContactChangeRequest: async (ids) => clientOf(await db.portalContactChangeRequest.findMany({ where: own(ids), select: ofCase })),

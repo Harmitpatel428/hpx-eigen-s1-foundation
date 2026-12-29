@@ -31,6 +31,9 @@ export function lastOfficeDay(actual: Date, cal: PlanningCalendar): Date {
 
 export const latestProposed = (actual: Date, cal: PlanningCalendar, safety = DEFAULT_SAFETY) => subtractWorkingDays(lastOfficeDay(actual, cal), safety.minimum, cal);
 
+/** "Completed late": the day it was filed counts, not the day of the check. */
+export const filedLate = (filedOn: Date, actual: Date) => filedOn > actual;
+
 export const dueSoonFrom = (proposed: Date, cal: PlanningCalendar) => subtractWorkingDays(proposed, SOON, cal);
 
 export function deadlineState(actual: Date | null, proposed: Date | null, day: Date, cal: PlanningCalendar): DeadlineState {

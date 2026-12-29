@@ -10,7 +10,7 @@ import { nextComponentStatus, ComponentAction } from '../domain/component-status
 import { caseAssignBlock, planBulkAssign } from '../domain/bulk-assign';
 import type { TenantContext } from './documentation.service';
 import { addHistory, calendarFor, changeDates, datesForAssign, deadlineHistory, NOT_ON, readDay, readText, saveAssignment, wrong } from './component-deadline.service';
-import { Before, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, NO_REQUEST, Recorded, recordActs, settleBefore } from './component-holder.service';
+import { Before, type ClosingView, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, NO_REQUEST, Recorded, recordActs, settleBefore, waitsForCheck } from './component-holder.service';
 import { dmy, proposedError } from '../domain/deadline';
 import { stepError } from '../domain/holder';
 import { today as indiaToday } from '../domain/billing';
@@ -37,6 +37,7 @@ export type MyComponentRow = {
   /** Only while the firm has deadlines on. */
   deadline?: DeadlineView | null;
   holder?: HoldView | null;
+  closing?: ClosingView | null;
 };
 
 export type ComponentDetail = {
@@ -60,8 +61,14 @@ export type ComponentDetail = {
   /** Only while the firm has deadlines on. */
   deadline?: DeadlineView | null;
   holder?: HoldView | null;
+  closing?: ClosingView | null;
   calendar?: Awaited<ReturnType<typeof calendarFor>>;
 };
+
+/** While somebody checks a filing, what they check stays as it is. */
+export function requireNotFiled(row: HoldRow | undefined) {
+  if (row?.open && waitsForCheck(row)) throw new BusinessRuleViolationError('This component is filed. Check the filing first.');
+}
 
 const CASE_SELECT = {
   id: true, caseNumber: true, status: true, processHandoffState: true, lead: { select: { company: true } },
@@ -99,6 +106,7 @@ export class ProcessComponentService {
       const sel = await this.findSelection(tx, ctx, selectionId);
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
       const before = await settleBefore(tx, ctx, [selectionId]);
+      requireNotFiled(before?.settled.get(selectionId));
 
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
 
@@ -175,6 +183,7 @@ export class ProcessComponentService {
 
       const plan = planBulkAssign(selectionIds, rows, caseAssignBlock(docCase.status, docCase.processHandoffState), assigneeUserId);
       if (plan.rejected.length) throw new BulkAssignRejectedError(plan.rejected);
+      before?.settled.forEach(requireNotFiled);
       await this.requireComponentAssignee(tx, ctx, assigneeUserId);
       const fresh = await datesForAssign(tx, ctx, before, selectionIds, dates, true);
 
@@ -281,7 +290,14 @@ export class ProcessComponentService {
    * For the dates and the answers: the component still has to be filed, its case is locked and what happened until now
    * is worked out. A case that is not in Process now is open only to who sees every Documentation case.
    */
-  private async openComponent(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, documentation: boolean): Promise<{ docCase: { id: string; caseNumber: string | null }; before: Before; row: HoldRow }> {
+  async openComponent(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, documentation: boolean) {
+    const found = await this.reach(tx, ctx, selectionId, documentation);
+    if (!found.row.open) throw new BusinessRuleViolationError(found.row.processStatus === 'COMPLETED' ? 'This component is finished.' : 'This case is finished.');
+    return found;
+  }
+
+  /** The same for a component that may be finished already. */
+  async reach(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, documentation: boolean): Promise<{ docCase: { id: string; caseNumber: string | null }; before: Before; row: HoldRow }> {
     const sel = await this.findSelection(tx, ctx, selectionId);
     const docCase = await this.lockCase(tx, ctx, sel.caseId);
     const before = await settleBefore(tx, ctx, [selectionId]);
@@ -292,15 +308,14 @@ export class ProcessComponentService {
       throw new BusinessRuleViolationError('Components can only be changed while the case is being processed.');
     }
     if (!before) throw new BusinessRuleViolationError(NOT_ON);
-    const row = before.settled.get(selectionId)!;
-    if (!row.open) throw new BusinessRuleViolationError(row.processStatus === 'COMPLETED' ? 'This component is finished.' : 'This case is finished.');
-    return { docCase, before, row };
+    return { docCase, before, row: before.settled.get(selectionId)! };
   }
 
   /** Move a component's Proposed Date, or both dates when the government moved its own. It answers a request for more days. */
   async changeDates(ctx: TenantContext, selectionId: string, body: Record<string, unknown>, documentation: boolean): Promise<DeadlineView> {
     return this.prisma.$transaction(async (tx) => {
-      const { docCase, before } = await this.openComponent(tx, ctx, selectionId, documentation);
+      const { docCase, before, row } = await this.openComponent(tx, ctx, selectionId, documentation);
+      requireNotFiled(row);
       const view = await changeDates(tx, this.audit, ctx, before, selectionId, body, docCase);
       await recordActs(tx, ctx, before, new Map([[selectionId, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now }, patch: NO_REQUEST }]]));
       return view;
@@ -323,7 +338,7 @@ export class ProcessComponentService {
     tx: Prisma.TransactionClient, ctx: TenantContext, before: Before, selectionId: string, viewAll: boolean,
     line: Pick<Parameters<typeof addHistory>[2][number], 'kind' | 'payload'>, done: Recorded,
   ): Promise<HoldView> {
-    await addHistory(tx, ctx, [{ selectionId, round: before.settled.get(selectionId)!.round ?? 1, ...line }], before.now);
+    await addHistory(tx, ctx, [{ selectionId, round: before.settled.get(selectionId)!.round, ...line }], before.now);
     await recordActs(tx, ctx, before, new Map([[selectionId, done]]));
     return this.viewNow(tx, ctx, before, selectionId, viewAll);
   }
@@ -333,7 +348,7 @@ export class ProcessComponentService {
   }
 
   /** Read under the lock: a page that is still open may belong to who had it before. */
-  private async requireMine(tx: Prisma.TransactionClient, ctx: TenantContext, row: HoldRow) {
+  async requireMine(tx: Prisma.TransactionClient, ctx: TenantContext, row: HoldRow) {
     if (row.assignedTo !== ctx.userId || !(await tx.user.count({ where: { id: ctx.userId, ...componentAssigneeWhere(ctx.tenantId) } }))) throw new ResourceNotFoundError();
   }
 
@@ -343,6 +358,7 @@ export class ProcessComponentService {
       await this.requireAssignee(tx, ctx, selectionId);
       const { before, row } = await this.openComponent(tx, ctx, selectionId, false);
       await this.requireMine(tx, ctx, row);
+      requireNotFiled(row);
       if (row.acceptedAt && row.hold?.holderId === ctx.userId) return this.viewNow(tx, ctx, before, selectionId, false);
       return this.answer(tx, ctx, before, selectionId, false, { kind: 'ACCEPTED', payload: {} }, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now }, patch: { acceptedAt: before.now } });
     });
@@ -374,6 +390,7 @@ export class ProcessComponentService {
       await this.requireAssignee(tx, ctx, selectionId);
       const { before, row } = await this.openComponent(tx, ctx, selectionId, false);
       await this.requireMine(tx, ctx, row);
+      requireNotFiled(row);
       if (!row.actualDate || !row.proposedDate) throw new BusinessRuleViolationError('This component has no Proposed Date to move.');
       if (row.askDay && !row.askNo) throw new ConflictError();
       const { cal, safety } = before.standIns, day = readDay(body.day, 'day', 'Choose a day.');
@@ -398,7 +415,7 @@ export class ProcessComponentService {
   }
 
   /** Before any lock: a component that is not theirs is a plain 404, whatever state it is in. */
-  private async requireAssignee(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string) {
+  async requireAssignee(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string) {
     const sel = await this.findSelection(tx, ctx, selectionId);
     if (sel.assignedTo !== ctx.userId) throw new ResourceNotFoundError();
   }
@@ -427,6 +444,8 @@ export class ProcessComponentService {
       }
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
       const before = await settleBefore(tx, ctx, [selectionId]);
+
+      if (before && action !== 'start') throw new BusinessRuleViolationError(action === 'complete' ? 'Enter the filing. Somebody else then checks it.' : 'This component is finished. A new government date starts it again.');
 
       // Re-read under the lock so we never act on a stale status.
       const cur = await tx.docCasePolicyComponent.findFirst({
@@ -505,7 +524,7 @@ export class ProcessComponentService {
         processStatus: r.processStatus,
         case: { id: c.id, caseNumber: c.caseNumber, company: c.lead.company, frozen: c.processHandoffState === ProcessHandoffState.COMPLETED },
         requirementStatuses: statusesOf.get(r.id) ?? [],
-        ...(board && { deadline: board.dates[r.id] ?? null, holder: board.holders[r.id] ?? null }),
+        ...(board && { deadline: board.dates[r.id] ?? null, holder: board.holders[r.id] ?? null, closing: board.closing[r.id] ?? null }),
       }];
     });
   }
@@ -578,7 +597,7 @@ export class ProcessComponentService {
           .map(pc => ({ componentName: pc.component.name, assigneeName: nameOf(pc.assignedTo) })),
         file: d.uploadedFiles[0] ? { id: d.uploadedFiles[0].id, uploadedAt: d.uploadedFiles[0].createdAt } : null,
       })),
-      ...(board && { deadline: board.dates[selectionId] ?? null, holder: board.holders[selectionId] ?? null, calendar: calendar! }),
+      ...(board && { deadline: board.dates[selectionId] ?? null, holder: board.holders[selectionId] ?? null, closing: board.closing[selectionId] ?? null, calendar: calendar! }),
     };
   }
 

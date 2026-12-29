@@ -15,7 +15,7 @@ import { BusinessRuleViolationError, ConflictError, ValidationError } from '../t
  */
 type Tx = Prisma.TransactionClient;
 type Dates = { actualDate: Date; proposedDate: Date | null; source: string; noRoomReason: string | null };
-export type HistoryLine = { selectionId: string; round: number; kind: 'GIVEN' | 'DATED' | 'PROPOSED_CHANGED' | 'ACTUAL_CHANGED' | 'ACCEPTED' | 'NEXT_STEP' | 'DAYS_ASKED' | 'DAYS_REFUSED'; payload: Prisma.InputJsonObject };
+export type HistoryLine = { selectionId: string; round: number; kind: 'GIVEN' | 'DATED' | 'PROPOSED_CHANGED' | 'ACTUAL_CHANGED' | 'ACCEPTED' | 'NEXT_STEP' | 'DAYS_ASKED' | 'DAYS_REFUSED' | 'FILED' | 'CHECKED' | 'SENT_BACK'; payload: Prisma.InputJsonObject };
 
 const MAX_TEXT = 300;
 const MAX_LINES = 500;
@@ -187,6 +187,7 @@ export async function caseDeadlines(prisma: PrismaClient, tenantId: string, sele
     ...(await calendarFor(prisma, tenantId, board.safety)),
     bySelection: board.dates,
     holders: board.holders,
+    closing: board.closing,
   };
 }
 

@@ -352,6 +352,7 @@ describe('the case as Process sees it', () => {
       safety: { suggested: 5, minimum: 3 }, today: toKey(today), workingWeekdays: [1, 2, 3, 4, 5, 6], holidays: [{ date: '2030-01-26', name: 'Republic Day' }],
       bySelection: { [w.selA]: { actualDate: inDays(60), proposedDate: dates().proposedDate, version: 1 } },
       holders: { [w.selA]: expect.objectContaining({ holding: false, accepted: false }), [w.selB]: expect.objectContaining({ holding: true }) },
+      closing: {},
     });
   });
 

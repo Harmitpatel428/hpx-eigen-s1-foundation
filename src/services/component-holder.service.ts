@@ -3,7 +3,7 @@ import { loadPlanningCalendar } from './case-calendar.service';
 import { PlanningCalendar, toKey } from './case-planning.dates';
 import type { TenantContext } from './documentation.service';
 import { act, advance, begin, firstDayWithNobody, Hold, HoldAct, HoldChange, HoldFacts, indiaDay, indiaMoment, repick, requestAnswerer } from '../domain/holder';
-import { DEFAULT_SAFETY, dmy, Safety } from '../domain/deadline';
+import { DEFAULT_SAFETY, dmy, filedLate, Safety } from '../domain/deadline';
 import { BusinessRuleViolationError } from '../types/exceptions';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
 import { DeadlineRights, loadDeadlineRights } from '../utils/process-eligibility.helper';
@@ -27,11 +27,13 @@ type Row = {
   id: string; caseId: string; open: boolean; inProcess: boolean; /** Process has seen the case, now or earlier. */ handed: boolean; processStatus: string;
   assignedTo: string | null; assignedAt: Date | null; createdAt: Date; statusChangedAt: Date | null;
   caseOwner: string | null; docAssignedTo: string | null; caseCreatedAt: Date; leadOwner: string | null;
-  actualDate: Date | null; proposedDate: Date | null; setAt: Date | null; round: number | null; version: number | null;
+  actualDate: Date | null; proposedDate: Date | null; setAt: Date | null; round: number; version: number | null;
   received: number; total: number; passedOver: string[];
   settledTo: Date | null; holderId: string | null; since: Date | null; answerBy: Date | null; answeredOn: Date | null; idle: number | null; papers: number | null;
   acceptedAt: Date | null; stepText: string | null; stepDay: Date | null; stepOn: Date | null;
   askDay: Date | null; askReason: string | null; askBy: string | null; askAt: Date | null; askNo: string | null;
+  /** The filing of this round that stands, or the last one that was sent back (`wrong`). */
+  filingId: string | null; number: string | null; filedOn: Date | null; filedBy: string | null; checkedBy: string | null; wrong: string | null; proofName: string | null;
 };
 export type HoldRow = Row & { facts: HoldFacts; hold: Hold | null; changes: HoldChange[] };
 /** No source and no reason: staff can get this answer, and a manager's own words are for the history. */
@@ -41,6 +43,12 @@ export type HoldView = {
   ask: { day: string; reason: string; byName: string | null; answererName: string | null } | null;
   refused: string | null;
   step?: { text: string; day: string } | null;
+};
+/** What was filed or stopped in the present round, as far as this reader may know it. Only what applies is there. */
+export type ClosingView = {
+  filed?: { on: string; number: string; byName: string | null; mine: boolean; late: boolean };
+  checkedByName?: string | null; /** Until which day it has to be checked. */ due?: string | null;
+  sentBack?: string; /** Finished before the firm had deadlines. */ beforeChecks?: true;
 };
 /** Columns an act sets besides the Holder itself. */
 type Patch = Partial<Pick<Prisma.ComponentHoldUncheckedUpdateInput, 'acceptedAt' | 'stepText' | 'stepOn' | 'papers' | 'askDay' | 'askReason' | 'askBy' | 'askAt' | 'askNo'>>;
@@ -100,7 +108,7 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
   const [asked, ids] = which === 'ALL' ? [Prisma.empty, OPEN] : [Prisma.sql`asked AS MATERIALIZED (SELECT unnest(${which}::uuid[]) AS id),`, Prisma.sql`pc.id IN (SELECT id FROM asked)`];
   return db.$queryRaw<Row[]>`
     WITH ${asked} parts AS (
-      SELECT pc.id, pc."caseId", (${OPEN}) AS open, (c.status = 'TRANSFERRED_TO_PROCESS' AND c."processHandoffState" = 'ACCEPTED') AS "inProcess",
+      SELECT pc.id, pc."caseId", pc.round, (${OPEN}) AS open, (c.status = 'TRANSFERRED_TO_PROCESS' AND c."processHandoffState" = 'ACCEPTED') AS "inProcess",
         (c.status IN ('PENDING_PROCESS_REVIEW', 'TRANSFERRED_TO_PROCESS', 'RETURNED_TO_DOCUMENTATION') OR c."processHandoffState" <> 'NONE' OR c."transferredAt" IS NOT NULL) AS handed,
         pc."processStatus"::text AS "processStatus", pc."assignedTo", pc."assignedAt", pc."createdAt", pc."statusChangedAt",
         c."processAssignedTo" AS "caseOwner", c."assignedTo" AS "docAssignedTo", c."createdAt" AS "caseCreatedAt", l."ownerId" AS "leadOwner"
@@ -110,9 +118,10 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
       JOIN "Lead" l ON l.id = c."leadId" AND l."tenantId" = pc."tenantId"
       WHERE pc."tenantId" = ${tenantId}::uuid AND ${ids}
     )
-    SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.round, dl.version, docs.received, docs.total,
+    SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.version, docs.received, docs.total,
       ARRAY(SELECT "userId"::text FROM "ComponentPassedOver" WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id) AS "passedOver", h."settledTo", h."holderId", h.since, h."answerBy", h."answeredOn", h.idle, h.papers, h."acceptedAt",
-      h."stepText", h."stepDay", h."stepOn", h."askDay", h."askReason", h."askBy", h."askAt", h."askNo"
+      h."stepText", h."stepDay", h."stepOn", h."askDay", h."askReason", h."askBy", h."askAt", h."askNo",
+      f.*
     FROM parts
     LEFT JOIN "ComponentDeadline" dl ON dl."selectionId" = parts.id AND dl."tenantId" = ${tenantId}::uuid AND dl."closedAt" IS NULL
     LEFT JOIN "ComponentHold" h ON h."selectionId" = parts.id AND h."tenantId" = ${tenantId}::uuid
@@ -121,11 +130,18 @@ async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Prom
       FROM "DocCaseDocumentComponentSource" s JOIN "DocCaseDocument" d ON d.id = s."documentId" AND d."deletedAt" IS NULL
       WHERE s."tenantId" = ${tenantId}::uuid AND s."deletedAt" IS NULL AND s."policyComponentId" = parts.id
     ) docs
+    LEFT JOIN LATERAL (
+      SELECT id AS "filingId", number, "filedOn", "filedBy", "checkedBy", wrong, "originalFilename" AS "proofName" FROM "ComponentFiling"
+      WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" = parts.id AND round = parts.round ORDER BY wrong IS NULL DESC, "filedAt" DESC LIMIT 1
+    ) f ON true
     ORDER BY parts.id`;
 }
 
+/** Filed, and nobody has checked it yet. */
+export const waitsForCheck = (r: Row) => !!r.filingId && !r.checkedBy;
+
 function factsOf(r: Row, s: StandIns): HoldFacts {
-  const { workers, owners, docs, standIns, daters } = s.rights;
+  const { workers, owners, docs, standIns, daters, checkers } = s.rights;
   const worker = r.inProcess ? r.assignedTo : resolveDocAssignee(r.leadOwner, r.docAssignedTo, r.caseCreatedAt, s.docPeople);
   return {
     actual: r.actualDate, proposed: r.proposedDate,
@@ -133,7 +149,7 @@ function factsOf(r: Row, s: StandIns): HoldFacts {
     givenOn: indiaDay((r.inProcess ? r.assignedAt : null) ?? r.setAt ?? r.createdAt),
     notStarted: r.processStatus === 'NOT_STARTED', papersMissing: r.received < r.total,
     yearConfirmed: !r.actualDate || s.years.has(r.actualDate.getUTCFullYear()),
-    filing: null, mayCheck: () => true,
+    filing: waitsForCheck(r) ? { by: r.filedBy! } : null, mayCheck: who => checkers.has(who),
     able: (who, place, day) => {
       const right = place === 0 ? (r.inProcess ? workers : docs) : place === 1 ? owners : standIns;
       // Without a date the work is to find it out, so who may not type one is passed by.
@@ -192,7 +208,7 @@ async function save(tx: Tx, tenantId: string, rows: HoldRow[], actor: string | n
   const events = rows.flatMap(r => {
     let before = 0; // two changes of one moment keep their order
     return r.changes.map(c => ({
-      tenantId, selectionId: r.id, round: r.round ?? 1, kind: 'HOLDER_CHANGED', createdAt: new Date(before = Math.max(c.at.getTime(), before + 1)),
+      tenantId, selectionId: r.id, round: r.round, kind: 'HOLDER_CHANGED', createdAt: new Date(before = Math.max(c.at.getTime(), before + 1)),
       actorUserId: c.why === 'NO_ANSWER' || c.why === 'DAY' || c.at < now ? null : actor,
       payload: { to: c.to, from: c.from, why: c.why, savedAt: now.toISOString() },
     }));
@@ -304,16 +320,30 @@ export function viewOf(r: HoldRow, s: StandIns, names: Map<string, string>, read
   };
 }
 
+function closingOf(r: HoldRow, names: Map<string, string>, reader: { userId: string }): ClosingView | null {
+  const name = (id: string | null) => (id && names.get(id)) || null;
+  if (r.wrong !== null && r.open) return { sentBack: r.wrong };
+  if (r.filingId && r.wrong === null) {
+    const until = r.hold?.answerBy;
+    return {
+      filed: { on: toKey(r.filedOn!), number: r.number!, byName: name(r.filedBy), mine: r.filedBy === reader.userId, late: !!r.actualDate && filedLate(r.filedOn!, r.actualDate) },
+      ...(r.checkedBy ? { checkedByName: name(r.checkedBy) } : { due: until ? toKey(indiaDay(new Date(until.getTime() - 1))) : null }),
+    };
+  }
+  return r.processStatus === 'COMPLETED' ? { beforeChecks: true } : null;
+}
+
 /** The dates and the Holder of each of these components, for one reader; null while the firm has deadlines off. */
-export async function loadBoard(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date(), loaded?: StandIns | null): Promise<{ safety: Safety; dates: Record<string, DeadlineView>; holders: Record<string, HoldView> } | null> {
+export async function loadBoard(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date(), loaded?: StandIns | null): Promise<{ safety: Safety; dates: Record<string, DeadlineView>; holders: Record<string, HoldView>; closing: Record<string, ClosingView> } | null> {
   const s = loaded === undefined ? await loadStandIns(db, tenantId) : loaded;
   if (!s) return null;
   const rows = await loadHolds(db, tenantId, s, selectionIds, now);
-  const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now)]));
+  const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now), r.filedBy, r.checkedBy]));
   return {
     safety: s.safety,
     dates: Object.fromEntries(rows.flatMap(r => (r.actualDate ? [[r.id, { actualDate: toKey(r.actualDate), proposedDate: r.proposedDate && toKey(r.proposedDate), version: r.version! }]] : []))),
     holders: Object.fromEntries(rows.flatMap(r => { const v = viewOf(r, s, names, reader, now); return v ? [[r.id, v]] : []; })),
+    closing: Object.fromEntries(rows.flatMap(r => { const v = closingOf(r, names, reader); return v ? [[r.id, v]] : []; })),
   };
 }
 

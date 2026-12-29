@@ -44,12 +44,12 @@ export function caseOwnerWhere(tenantId: string): Prisma.UserWhereInput {
   };
 }
 
-export type DeadlineRights = { workers: Set<string>; owners: Set<string>; docs: Set<string>; standIns: Set<string>; daters: Set<string> };
+export type DeadlineRights = { workers: Set<string>; owners: Set<string>; docs: Set<string>; standIns: Set<string>; daters: Set<string>; checkers: Set<string> };
 
 /**
  * Who in the firm may stand where behind a deadline, in one question: `workers` = componentAssigneeWhere, `owners` =
- * caseOwnerWhere, `docs` = active with doc:view, `standIns` = active and sees every case in both departments,
- * `daters` = active and may type a date. deadline-settings.test.ts holds it against the predicates above.
+ * caseOwnerWhere, `docs` = active with doc:view, `checkers` = active and may check a filing or agree to a
+ * stop, `standIns` = checkers who see every case in both departments, `daters` = active and may type a date. deadline-settings.test.ts holds it against the predicates above.
  */
 export async function loadDeadlineRights(client: Prisma.TransactionClient, tenantId: string): Promise<DeadlineRights> {
   const rows = await client.$queryRaw<{ id: string; slugs: string[]; worker: boolean }[]>`
@@ -60,7 +60,7 @@ export async function loadDeadlineRights(client: Prisma.TransactionClient, tenan
     JOIN "RolePermission" rp ON rp."roleId" = r.id
     JOIN "Permission" p ON p.id = rp."permissionId"
     WHERE u."tenantId" = ${tenantId}::uuid AND u."deletedAt" IS NULL AND u.status = 'ACTIVE'
-      AND p.slug IN ('process:assignable', 'process:view', 'process:case:view-all', 'process:assign', 'doc:view', 'doc:case:view-all')
+      AND p.slug IN ('process:assignable', 'process:view', 'process:case:view-all', 'process:assign', 'process:case:complete', 'doc:view', 'doc:case:view-all')
     GROUP BY u.id`;
   const who = (test: (r: { slugs: string[]; worker: boolean }) => boolean) => new Set(rows.filter(test).map(r => r.id));
   const has = (r: { slugs: string[] }, ...slugs: string[]) => slugs.every(s => r.slugs.includes(s));
@@ -68,7 +68,8 @@ export async function loadDeadlineRights(client: Prisma.TransactionClient, tenan
     workers: who(r => r.worker && has(r, 'process:view')),
     owners: who(r => r.worker && has(r, 'process:view', 'process:case:view-all')),
     docs: who(r => has(r, 'doc:view')),
-    standIns: who(r => has(r, 'process:case:view-all', 'doc:case:view-all')),
+    standIns: who(r => has(r, 'process:case:view-all', 'doc:case:view-all', 'process:case:complete')),
     daters: who(r => has(r, 'process:assign')),
+    checkers: who(r => has(r, 'process:case:view-all', 'process:case:complete')),
   };
 }

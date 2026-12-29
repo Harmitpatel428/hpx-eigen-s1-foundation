@@ -113,10 +113,10 @@ export async function stopServer() {
   await prisma.$disconnect();
 }
 
-export const MANAGER_PERMS = ['process:view', 'process:case:view-all', 'process:assign', 'process:assignable', 'process:requirement:annotate'];
+export const MANAGER_PERMS = ['process:view', 'process:case:view-all', 'process:assign', 'process:assignable', 'process:requirement:annotate', 'process:case:complete'];
 export const EXEC_PERMS = ['process:view', 'process:assignable', 'process:requirement:annotate'];
 
-export const STAND_IN_PERMS = ['process:view', 'process:case:view-all', 'process:assign', 'doc:view', 'doc:case:view-all'];
+export const STAND_IN_PERMS = ['process:view', 'process:case:view-all', 'process:assign', 'doc:view', 'doc:case:view-all', 'process:case:complete'];
 
 /** Deadlines on, with the three people behind them and the holidays of every year near today confirmed. */
 export async function switchOn(tenantId: string, since: Date) {

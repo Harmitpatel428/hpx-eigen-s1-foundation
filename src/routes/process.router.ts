@@ -4,15 +4,17 @@ import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../m
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
 import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
 import { ProcessComponentService } from '../services/process-component.service';
+import { ComponentFilingService } from '../services/component-filing.service';
 import type { ComponentAction } from '../domain/component-status';
 import { calendarFor, deadlinesOn } from '../services/component-deadline.service';
 import { loadSafety } from '../services/component-holder.service';
 import { DeadlineCheckService, LISTS, ListName } from '../services/deadline-check.service';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { DocumentService } from '../services/document.service';
+import { checkFirmUploadUrlAttempts } from '../services/auth/RateLimitService';
 import { mountDocumentContent, mountDownloadAll } from './document-content.handler';
 import { requireCaseEngineEnabled } from '../middleware/case-engine.middleware';
-import { ValidationError } from '../types/exceptions';
+import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BULK_COMPONENTS = 200;
@@ -53,6 +55,8 @@ function restrictTo(req: Request): string | undefined {
 /** Cases still in Documentation are open to who sees them all there; Process rights alone stop at what was handed over. */
 const seesDocumentation = (req: Request) => !!(req as AuthenticatedRequest).user.permissions['doc:case:view-all'];
 
+const mayOf = (req: Request) => ({ viewAll: canViewAll(req), documentation: seesDocumentation(req) });
+
 /** Mounted at /api/v1/process — the Process department queue + accept/return. */
 export function createProcessRouter(prisma: PrismaClient): Router {
   const router = Router();
@@ -61,6 +65,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   const reports = new ProcessReportsService(prisma);
   const components = new ProcessComponentService(prisma);
   const files = new DocumentService(prisma);
+  const filings = new ComponentFilingService(prisma);
   const deadlines = new DeadlineCheckService(prisma);
 
   /**
@@ -100,9 +105,14 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       } catch (err) { next(err); }
     });
 
-  // HEAD|GET /api/v1/process/files/:id/content — a file the case detail lists (same case scope; read-only)
-  mountDocumentContent(router, files, 'process:view',
-    (ctx, req) => files.getForProcessContent(ctx, uuid(req.params.id, 'Invalid document id.'), { restrictToUserId: restrictTo(req) }));
+  // HEAD|GET /api/v1/process/files/:id/content — a file the case detail lists (same case scope; read-only), or the proof of a filing
+  mountDocumentContent(router, files, 'process:view', async (ctx, req) => {
+    const id = uuid(req.params.id, 'Invalid document id.');
+    try { return await files.getForProcessContent(ctx, id, { restrictToUserId: restrictTo(req) }); } catch (err) {
+      if (!(err instanceof ResourceNotFoundError)) throw err;
+      return filings.proof(ctx, id, mayOf(req));
+    }
+  });
   // GET /api/v1/process/cases/:caseId/documents/download-all — those same files as one ZIP
   mountDownloadAll(router, files, 'process:view',
     (ctx, req) => files.listProcessDocumentsForDownload(ctx, req.params.caseId, { restrictToUserId: restrictTo(req) }));
@@ -190,18 +200,22 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   /**
    * POST /api/v1/process/components/:selectionId/… — the answers to "what happens with this one?".
    * accept and more-days: its assignee. next-step: its assignee while holding it, or view-all.
-   * more-days/refuse and the first dates (deadline): process:assign.
+   * more-days/refuse and the first dates (deadline): process:assign. filing: its assignee, or view-all. filing/check:
+   * process:case:complete with view-all, and never who filed it.
    */
   type Body = Record<string, unknown>;
-  const answers: [path: string, permission: string, run: (ctx: { tenantId: string; userId: string }, id: string, body: Body, req: Request) => Promise<unknown>][] = [
+  const answers: [path: string, permission: string | string[], run: (ctx: { tenantId: string; userId: string }, id: string, body: Body, req: Request) => Promise<unknown>][] = [
     ['accept', 'process:view', (ctx, id) => components.accept(ctx, id)],
-    ['next-step', 'process:view', (ctx, id, body, req) => components.nextStep(ctx, id, body, { viewAll: canViewAll(req), documentation: seesDocumentation(req) })],
+    ['next-step', 'process:view', (ctx, id, body, req) => components.nextStep(ctx, id, body, mayOf(req))],
     ['more-days', 'process:view', (ctx, id, body) => components.askMoreDays(ctx, id, body)],
-    ['more-days/refuse', 'process:assign', (ctx, id, body, req) => components.refuseMoreDays(ctx, id, body, { viewAll: canViewAll(req), documentation: seesDocumentation(req) })],
+    ['more-days/refuse', 'process:assign', (ctx, id, body, req) => components.refuseMoreDays(ctx, id, body, mayOf(req))],
     ['deadline', 'process:assign', (ctx, id, body, req) => components.firstDates(ctx, id, body, canViewAll(req) && seesDocumentation(req))],
+    ['filing/upload-url', 'process:view', async (ctx, id, body, req) => { await checkFirmUploadUrlAttempts(ctx.userId, ctx.tenantId); return filings.uploadUrl(ctx, id, body, mayOf(req)); }],
+    ['filing', 'process:view', (ctx, id, body, req) => filings.file(ctx, id, body, mayOf(req))],
+    ['filing/check', ['process:case:complete', 'process:case:view-all'], (ctx, id, body, req) => filings.check(ctx, id, body, mayOf(req))],
   ];
   for (const [path, permission, run] of answers) {
-    router.post(`/components/:selectionId/${path}`, authMiddleware, permissionMiddleware(permission),
+    router.post(`/components/:selectionId/${path}`, authMiddleware, ...[permission].flat().map(p => permissionMiddleware(p)),
       async (req: Request, res: Response, next: NextFunction) => {
         try {
           const { tenantId, userId } = (req as AuthenticatedRequest).user;
@@ -209,6 +223,15 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         } catch (err) { next(err); }
       });
   }
+
+  /** GET /api/v1/process/components/:selectionId/closing?number= — what the windows to file, check and stop show. Its assignee, or view-all. */
+  router.get('/components/:selectionId/closing', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await filings.closing({ tenantId, userId }, uuid(req.params.selectionId, 'Invalid component id.'), text(req.query.number, 'number'), mayOf(req)) });
+      } catch (err) { next(err); }
+    });
 
   /** GET /api/v1/process/components/:selectionId/history — managers only, also for a person's own component. */
   router.get('/components/:selectionId/history', authMiddleware, permissionMiddleware('process:view'), permissionMiddleware('process:case:view-all'),

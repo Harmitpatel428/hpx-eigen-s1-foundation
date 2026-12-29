@@ -86,7 +86,7 @@ export class DeadlineSettingsService {
       for (const place of PLACES) {
         const id = await this.personOfFirm(tx, ctx.tenantId, body[place]);
         if (ids.includes(id)) fields[place] = 'Choose three different people.';
-        else if (!standIns.has(id)) fields[place] = 'Choose somebody who sees every case in Documentation and in Process.';
+        else if (!standIns.has(id)) fields[place] = 'Choose somebody who sees every case in Documentation and in Process, and may complete a case.';
         ids.push(id);
       }
       const first = Object.values(fields)[0];

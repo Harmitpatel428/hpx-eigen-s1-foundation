@@ -6,8 +6,9 @@ import { DeadlineCheckService } from '../../src/services/deadline-check.service'
 import { ProcessHandoffService } from '../../src/services/process-handoff.service';
 import { call, get, post, prisma, seedWorld, startServer, stopServer } from '../helpers/process-world';
 import { clock, components, day, everything, January, january, settings } from '../helpers/sample-january';
+import { fakeStore, finish } from '../helpers/file-store';
 
-beforeAll(startServer, 60_000);
+beforeAll(async () => { fakeStore(); await startServer(); }, 60_000);
 afterAll(async () => { jest.useRealTimers(); await stopServer(); }, 60_000);
 
 const check = new DeadlineCheckService(prisma), cases = new ProcessHandoffService(prisma);
@@ -114,8 +115,7 @@ describe('the list', () => {
     const [a, b] = [await add(w, 'First', { actual: '2027-03-31', proposed: '2027-03-22' }), await add(w, 'Second', { actual: '2027-03-31', proposed: '2027-03-22' })];
     for (const [id, at] of [[a, '10:01'], [b, '10:02']] as const) {
       clock(`2027-01-05 ${at}`);
-      await components.transition(w.as('ravi'), id, 'start', false);
-      await components.transition(w.as('ravi'), id, 'complete', false);
+      await finish(w.as('ravi'), w.as('meera'), id, '2027-01-05');
     }
     const r = await see(w, 'closed');
     expect([names(r), r.counts]).toMatchObject([['Second', 'First'], { closed: 2, open: 0, decide: 0 }]);
