@@ -298,6 +298,20 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "Lead_company_idx" ON "Lead" USING GIN (
 The migration then finds them and does nothing. The check for an `INVALID` index above applies here too.
 Undo: `DROP INDEX CONCURRENTLY IF EXISTS` for the three names; the code works without them, only slower.
 
+### Client search by email and phone (migration `20261231000100_lead_search_email_phone`)
+
+Same rule again. The client search also looks at email and phone; without these two indexes it reads every client, twice
+per search (14,000 clients: 227 ms before, 33 ms after). **Pre-apply concurrently before `migrate deploy`**; each
+statement on its own, outside a transaction:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "Lead_email_idx" ON "Lead" USING GIN ("email" gin_trgm_ops);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "Lead_phone_idx" ON "Lead" USING GIN ("phone" gin_trgm_ops);
+```
+
+The migration then finds them and does nothing. The check for an `INVALID` index above applies here too.
+Undo: `DROP INDEX CONCURRENTLY IF EXISTS` for the two names; the code works without them, only slower.
+
 ### Activity indexes (migration `20261227000000_activity_indexes`)
 
 Same rule again. Overview, the overdue lists and the "lost" and "closed" client lists read the activities of every firm

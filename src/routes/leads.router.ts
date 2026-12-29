@@ -110,6 +110,9 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
     return [dealWhere((req as AuthenticatedRequest).user.tenantId, deal as DealFilter)];
   };
 
+  /** More clients than this found through a contact or an earlier number: too many to list by ID, so the database compares them itself. */
+  const MANY_FOUND = 2000;
+
   // Shared filter parsing for GET / (list) and GET /export — single source of
   // truth for status/stage/assignee/role/search so both endpoints always agree.
   const buildLeadFilterWhere = async (req: Request): Promise<Prisma.LeadWhereInput> => {
@@ -176,17 +179,21 @@ export function createLeadsRouter(prisma: PrismaClient): Router {
         { email: { contains: search, mode: 'insensitive' } },
         { company: { contains: search, mode: 'insensitive' } },
       ];
-      const phoneCond = phoneSearchCondition(search, tenantId);
-      if (phoneCond) textConditions.push(phoneCond);
       // Keep legacy fallback for raw substring match on lead.phone
       textConditions.push({ phone: { contains: search, mode: 'insensitive' } });
       // M8/C4: Search matches contact phone/email (semi-join, no row duplication)
-      textConditions.push({
-        contacts: { some: { tenantId, phone: { contains: search, mode: 'insensitive' }, deletedAt: null } },
-      });
-      textConditions.push({
-        contacts: { some: { tenantId, email: { contains: search, mode: 'insensitive' }, deletedAt: null } },
-      });
+      // Asked first, each table by itself: as part of the lists below, a look at contacts and earlier numbers keeps the
+      // database from using the indexes on names. Under three letters the indexes cannot help either.
+      const inContact: Prisma.ContactWhereInput = { tenantId, deletedAt: null, OR: [
+        { phone: { contains: search, mode: 'insensitive' } }, { email: { contains: search, mode: 'insensitive' } },
+      ] };
+      const phoneCond = phoneSearchCondition(search, tenantId);
+      const found = search.length < 3 ? null : (await Promise.all([
+        prisma.contact.findMany({ where: { ...inContact, leadId: { not: null } }, select: { leadId: true }, take: MANY_FOUND + 1 }),
+        phoneCond ? prisma.leadPhone.findMany({ where: phoneCond.phones!.some, select: { leadId: true }, take: MANY_FOUND + 1 }) : [],
+      ])).flat();
+      if (!found || found.length > MANY_FOUND) textConditions.push({ contacts: { some: inContact } }, ...(phoneCond ? [phoneCond] : []));
+      else textConditions.push({ id: { in: [...new Set(found.map(f => f.leadId!))] } });
       // Through AND, never `whereClause.OR =`: the OWN scope is itself a top-level OR
       // (ownerId | managerId) and assigning OR here replaced it, so any search returned
       // every lead in the tenant.
