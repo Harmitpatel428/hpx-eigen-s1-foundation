@@ -66,6 +66,24 @@ describe('switching deadlines on', () => {
     expect((await read(other)).since).toBeNull();
   });
 
+  it('from nothing: the three are named one at a time, as the screen sends them, then it goes on', async () => {
+    const w = await off(), ids = named(w);
+    for (const [place, id] of Object.entries(ids)) expect((await at('PUT', '/people', w, { [place]: id })).status).toBe(200);
+    expect(await settings(w)).toMatchObject(ids);
+    expect((await at('POST', '/on', w)).status).toBe(200);
+  });
+
+  it('while off a person can be moved to an empty place, which empties the old one; never while on', async () => {
+    const w = await off();
+    await at('PUT', '/people', w, { keeperId: w.keeper.user.id });
+    expect((await at('PUT', '/people', w, { deputyId: w.keeper.user.id, keeperId: null })).status).toBe(200);
+    expect(await settings(w)).toMatchObject({ keeperId: null, deputyId: w.keeper.user.id });
+    await at('PUT', '/people', w, named(w));
+    await at('POST', '/on', w);
+    expect((await at('PUT', '/people', w, { keeperId: null })).status).toBe(400);
+    expect((await settings(w)).keeperId).toBe(w.keeper.user.id);
+  });
+
   it('refused while a place is empty, and nothing is switched on', async () => {
     const w = await off(), r = await at('POST', '/on', w);
     expect([r.status, r.body.message]).toEqual([400, 'Name the Keeper, the Deputy and the Administrator first.']);

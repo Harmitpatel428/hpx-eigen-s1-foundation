@@ -81,21 +81,28 @@ export class DeadlineSettingsService {
     return found.id;
   }
 
+  /** Only the places sent are changed, so a firm can name the three one at a time. null empties a place, while off. */
   people(ctx: UserContext, body: Body, now = new Date()) {
     return this.change(ctx, 'DEADLINE_PEOPLE_CHANGED', now, async (tx) => {
-      const { standIns } = await loadDeadlineRights(tx, ctx.tenantId), ids: string[] = [], fields: Record<string, string> = {};
-      for (const place of PLACES) {
-        const id = await this.personOfFirm(tx, ctx.tenantId, body[place]);
-        if (ids.includes(id)) fields[place] = 'Choose three different people.';
-        else if (!standIns.has(id)) fields[place] = 'Choose somebody who sees every case in Documentation and in Process, and may complete a case.';
-        ids.push(id);
+      const { standIns } = await loadDeadlineRights(tx, ctx.tenantId), fields: Record<string, string> = {};
+      const was = await tx.tenantSettings.findUnique({ where: { tenantId: ctx.tenantId }, select: { keeperId: true, deputyId: true, administratorId: true, deadlinesSince: true } });
+      const data = { keeperId: was?.keeperId ?? null, deputyId: was?.deputyId ?? null, administratorId: was?.administratorId ?? null };
+      const sent = PLACES.filter(place => body[place] !== undefined);
+      if (!sent.length) throw new ValidationError('Choose a person.');
+      for (const place of sent) {
+        if (body[place] === null && !was?.deadlinesSince) { data[place] = null; continue; }
+        if (body[place] === null) fields[place] = 'While deadlines are on, all three places need a person.';
+        else {
+          const id = await this.personOfFirm(tx, ctx.tenantId, body[place]);
+          if (!standIns.has(id)) fields[place] = 'Choose somebody who sees every case in Documentation and in Process, and may complete a case.';
+          data[place] = id;
+        }
       }
-      const first = Object.values(fields)[0];
+      PLACES.forEach((place, i) => { if (data[place] && PLACES.slice(0, i).some(x => data[x] === data[place])) fields[place] = 'Choose three different people.'; });
+      const first = PLACES.map(x => fields[x]).find(Boolean);
       if (first) throw new ValidationError(first, fields);
-      const was = await tx.tenantSettings.findUnique({ where: { tenantId: ctx.tenantId }, select: { keeperId: true, deputyId: true, administratorId: true } });
-      const data = { keeperId: ids[0]!, deputyId: ids[1]!, administratorId: ids[2]! };
       await tx.tenantSettings.upsert({ where: { tenantId: ctx.tenantId }, create: { tenantId: ctx.tenantId, ...data }, update: data });
-      return { payload: data, before: was ?? undefined };
+      return { payload: data, before: was ? { keeperId: was.keeperId, deputyId: was.deputyId, administratorId: was.administratorId } : undefined };
     });
   }
 
