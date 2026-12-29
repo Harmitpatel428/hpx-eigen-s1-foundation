@@ -5,7 +5,7 @@ import type { TenantContext } from './documentation.service';
 import { calendarFor, NOT_ON, readDay } from './component-deadline.service';
 import { answererOf, countOpen, HoldRow, HoldView, loadHolds, loadNames, loadStandIns, StandIns, standsIn, viewOf } from './component-holder.service';
 import { DeadlineState, deadlineState } from '../domain/deadline';
-import { indiaDay, indiaMoment, mayClose } from '../domain/holder';
+import { indiaDay, indiaMoment, mayClose, stepError } from '../domain/holder';
 import { AuthorizationError, BusinessRuleViolationError, ConflictError, ValidationError } from '../types/exceptions';
 
 export const LISTS = ['decide', 'soon', 'undated', 'closed'] as const;
@@ -32,7 +32,8 @@ function lineOf(r: HoldRow, s: StandIns, today: Date): Line {
   const closedDay = !!r.proposedDate && r.proposedDate >= today && !isWorkingDay(r.proposedDate, s.cal);
   const stepCame = !!step && step <= today && (acted || !answered || answered < step);
   const needs = asked || state !== 'NOT_DUE' || closedDay || stepCame || r.hold!.holderId === s.trio[0];
-  const later = !!step && step > today;
+  // A day chosen earlier counts only while it could still be chosen: the dates or the office days may have changed since.
+  const later = !!step && step > today && !stepError(step, r.facts, today, s.cal);
   return { ...r, state, closedDay, onList: needs && (asked || acted || !later), decided: !asked && (acted || later) };
 }
 

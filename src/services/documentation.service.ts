@@ -23,6 +23,7 @@ import { logger } from '../utils/logger';
 import { docCaseVisibilityWhere } from '../utils/doc-case-visibility.helper';
 import { resolveDocAssignee } from '../utils/doc-assignee.helper';
 import { deadlinesOn } from './component-deadline.service';
+import { keepHolders } from './component-holder.service';
 import {
   COMPONENT_SOURCES_INCLUDE, POLICY_ASSIGNMENTS_INCLUDE, shapeDocuments, loadShapedPolicyAssignments,
 } from '../utils/policy-assignment-shape';
@@ -875,7 +876,7 @@ export class DocumentationService {
       if (!seenType.has(input.primaryCaseTypeId)) throw new ValidationError('primaryCaseTypeId must be one of the submitted policies.');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepHolders(tx, ctx, { caseIds: [caseId] }, async () => {
       // 1. Lock the case row (serializes concurrent assigns + doc generation).
       const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "DocCase" WHERE id = ${caseId}::uuid AND "tenantId" = ${ctx.tenantId}::uuid AND "deletedAt" IS NULL FOR UPDATE`;
       if (locked.length === 0) throw new ResourceNotFoundError();
@@ -1029,7 +1030,7 @@ export class DocumentationService {
       });
 
       return this.getCaseById(ctx, caseId);
-    }, { maxWait: 5000, timeout: 20000 });
+    }), { maxWait: 5000, timeout: 20000 });
   }
 
   /**
@@ -1658,7 +1659,7 @@ export class DocumentationService {
   ) {
     if (!input.reason?.trim()) throw new ValidationError('Override reason is required.');
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepHolders(tx, ctx, { caseIds: [caseId] }, async () => {
       const docCase = await tx.docCase.findFirst({
         where: { id: caseId, tenantId: ctx.tenantId, deletedAt: null },
       });
@@ -1697,7 +1698,7 @@ export class DocumentationService {
       });
 
       return override;
-    });
+    }));
   }
 
   // ─── TRANSFER TO PROCESS ───────────────────────────────────────────────────

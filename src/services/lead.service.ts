@@ -801,7 +801,7 @@ export class LeadService {
   async deleteLead(ctx: TenantContext, leadId: string, ownerFilter: LeadOwnerFilter = {}) {
     await this.getLeadById(ctx, leadId);
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction((tx) => keepHolders(tx, ctx, { leadIds: [leadId] }, async () => {
       await orNotFound(tx.lead.update({
         where: { id: leadId, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter } as Prisma.LeadWhereUniqueInput,
         data: { deletedAt: new Date() },
@@ -815,14 +815,14 @@ export class LeadService {
         operation: 'DELETE',
         payload: {},
       });
-    }, { maxWait: 5000, timeout: 15000 });
+    }), { maxWait: 5000, timeout: 15000 });
   }
 
   /** Bulk soft-delete: every lead asked for, with its audit row, or nothing. */
   async bulkSoftDelete(ctx: TenantContext, leadIds: string[], ownerFilter: LeadOwnerFilter = {}) {
     const ids = [...new Set(leadIds)];
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction((tx) => keepHolders(tx, ctx, { leadIds: ids }, async () => {
       const { count } = await tx.lead.updateMany({
         where: { id: { in: ids }, tenantId: ctx.tenantId, deletedAt: null, ...ownerFilter },
         data: { deletedAt: new Date() },
@@ -847,7 +847,7 @@ export class LeadService {
         operation: 'DELETE',
         payload: { count, leadIds: ids },
       });
-    }, { maxWait: 5000, timeout: 15000 });
+    }), { maxWait: 5000, timeout: 15000 });
 
     return { count: ids.length };
   }
@@ -886,10 +886,10 @@ export class LeadService {
 
     // deletedAt must be set explicitly in the where: the global db.ts extension
     // injects `deletedAt: null` otherwise, which never matches a soft-deleted row (P2025).
-    await orNotFound(this.prisma.lead.update({
+    await this.prisma.$transaction((tx) => keepHolders(tx, ctx, { leadIds: [leadId] }, () => orNotFound(tx.lead.update({
       where: { id: leadId, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter } as Prisma.LeadWhereUniqueInput,
       data: { deletedAt: null },
-    }));
+    }))), { maxWait: 5000, timeout: 15000 });
 
     await this.audit.log({
       tenantId: ctx.tenantId,
@@ -904,10 +904,10 @@ export class LeadService {
 
   /** Bulk restore soft-deleted leads */
   async bulkRestore(ctx: TenantContext, leadIds: string[], ownerFilter: LeadOwnerFilter = {}) {
-    const result = await this.prisma.lead.updateMany({
+    const result = await this.prisma.$transaction((tx) => keepHolders(tx, ctx, { leadIds }, () => tx.lead.updateMany({
       where: { id: { in: leadIds }, tenantId: ctx.tenantId, deletedAt: { not: null }, ...ownerFilter },
       data: { deletedAt: null },
-    });
+    })), { maxWait: 5000, timeout: 15000 });
 
     await this.audit.log({
       tenantId: ctx.tenantId,

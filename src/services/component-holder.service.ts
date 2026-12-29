@@ -236,7 +236,8 @@ export async function recordActs(tx: Tx, ctx: TenantContext, before: Before, act
 
 /**
  * Around a change of a case that puts other people behind its components: another case owner or lead owner, accepted
- * or finished by Process. What happened until now is written down first, under the names of that time.
+ * or finished by Process, closed, deleted or back again, other components chosen. What happened until now is written
+ * down first, under the names of that time; while there is nothing to work on, nobody holds it and no day counts.
  */
 export async function keepHolders<T>(tx: Tx, ctx: TenantContext, where: { caseIds: string[] } | { leadIds: string[] }, change: () => Promise<T>, now = new Date()): Promise<T> {
   const which = 'caseIds' in where ? where.caseIds : where.leadIds;
@@ -245,7 +246,8 @@ export async function keepHolders<T>(tx: Tx, ctx: TenantContext, where: { caseId
   if (!settings?.deadlinesSince) return change();
   const ids = Prisma.join(which.map(id => Prisma.sql`${id}::uuid`));
   const cases = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "DocCase" WHERE "tenantId" = ${ctx.tenantId}::uuid AND ${'caseIds' in where ? Prisma.sql`id` : Prisma.sql`"leadId"`} IN (${ids}) ORDER BY id FOR UPDATE`;
-  const parts = await tx.docCasePolicyComponent.findMany({ where: { tenantId: ctx.tenantId, caseId: { in: cases.map(c => c.id) }, deletedAt: null }, select: { id: true } });
+  // Those taken off as well: the change may bring them back.
+  const parts = cases.length ? await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "DocCasePolicyComponent" WHERE "tenantId" = ${ctx.tenantId}::uuid AND "caseId" IN (${Prisma.join(cases.map(c => Prisma.sql`${c.id}::uuid`))})` : [];
   const before = await settleBefore(tx, ctx, parts.map(p => p.id), now);
   const result = await change();
   if (before) await recordActs(tx, ctx, before, new Map(parts.map(p => [p.id, null])));

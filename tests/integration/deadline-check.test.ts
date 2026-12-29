@@ -80,6 +80,25 @@ describe('the list', () => {
     expect((await see(w)).lines).toMatchObject([{ componentName: 'Far', decided: false }]);
   });
 
+  it('a next step written long ago does not hide a line whose dates came nearer', async () => {
+    const id = await add(w, 'Far', { actual: '2027-03-31', proposed: '2027-03-22' });
+    await step(w, id, '2027-01-18');
+    clock('2027-01-06 10:00');
+    await components.changeDates(w.as('meera'), id, { version: 1, actualDate: '2027-01-18', proposedDate: '2027-01-11', reason: 'Government letter' }, false);
+    clock('2027-01-07 10:00');
+    expect((await see(w)).lines).toMatchObject([{ componentName: 'Far', state: 'DUE_SOON', decided: false }]);
+    expect(await status(check.close(w.as('anand'), { day: '2027-01-07', total: 1 }))).toBe(422);
+  });
+
+  it('nor one that is Due soon earlier because of a holiday added later', async () => {
+    const id = await add(w, 'Far', { actual: '2027-02-19', proposed: '2027-02-12' }); // Due soon from 09/02
+    await step(w, id, '2027-02-09');
+    clock('2027-01-06 10:00');
+    for (const date of ['2027-02-10', '2027-02-11']) await settings.addHoliday(w.as('kavita'), { date, name: 'New' });
+    clock('2027-02-05 10:00');
+    expect((await see(w)).lines).toMatchObject([{ componentName: 'Far', state: 'DUE_SOON', decided: false }]);
+  });
+
   it('a holiday added on a Proposed Date puts the line on the list; moving the date takes it off', async () => {
     const id = await add(w, 'Far', { actual: '2027-03-31', proposed: '2027-03-22' });
     await calm(w, id);

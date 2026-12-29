@@ -1,5 +1,6 @@
 import { PrismaClient, Prisma, DocCaseStatus, MandateRequestStatus, DocEventType } from '@prisma/client';
 import { AuditService } from './audit.service';
+import { keepHolders } from './component-holder.service';
 import { PortalService } from './portal.service';
 import { ResourceNotFoundError, BusinessRuleViolationError } from '../types/exceptions';
 import type { TenantContext } from './documentation.service';
@@ -30,7 +31,7 @@ export class CaseLifecycleService {
     closedAt: Date;
     closedReason: string;
   }> {
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepHolders(tx, ctx, { caseIds: [caseId] }, async () => {
       const closableStatuses: DocCaseStatus[] = ['INCOMING', 'ACTIVE'];
 
       const result = await tx.docCase.updateMany({
@@ -126,7 +127,7 @@ export class CaseLifecycleService {
         closedAt: updated.closedAt!,
         closedReason: updated.closedReason ?? reason,
       };
-    }, { maxWait: 5000, timeout: 15000 });
+    }), { maxWait: 5000, timeout: 15000 });
   }
 
   async reopenCase(
@@ -138,7 +139,7 @@ export class CaseLifecycleService {
     status: string;
     reopenedAt: Date;
   }> {
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepHolders(tx, ctx, { caseIds: [caseId] }, async () => {
       const result = await tx.docCase.updateMany({
         where: {
           id: caseId,
@@ -196,6 +197,6 @@ export class CaseLifecycleService {
         status: updated.status,
         reopenedAt: updated.reopenedAt!,
       };
-    }, { maxWait: 5000, timeout: 15000 });
+    }), { maxWait: 5000, timeout: 15000 });
   }
 }
