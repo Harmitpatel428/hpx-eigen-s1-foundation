@@ -331,6 +331,10 @@ model User {
   casesProcessed      DocCase[]
   componentsHeld      ComponentHold[]      @relation("Holder")
   moreDaysAsked       ComponentHold[]      @relation("MoreDays")
+  filings             ComponentFiling[]    @relation("Filer")
+  filingsChecked      ComponentFiling[]    @relation("Checker")
+  stopsAsked          ComponentStop[]      @relation("StopAsker")
+  stopsAnswered       ComponentStop[]      @relation("StopAnswerer")
   passedOver          ComponentPassedOver[]
   away                UserAway[]           @relation("Away")
   awaySet             UserAway[]           @relation("AwaySetBy")
@@ -1238,6 +1242,7 @@ enum DocEventType {
   PROCESS_CASE_COMPLETED
   PROCESS_COMPONENT_ASSIGNED
   PROCESS_COMPONENT_STATUS_CHANGED
+  PROCESS_CASE_REOPENED
 }
 
 // ─── DocPreset — reusable document requirement template ───────────
@@ -1693,6 +1698,10 @@ model DocCasePolicyComponent {
   assignedBy         String?   @db.Uuid
   processStatus      ComponentProcessStatus @default(NOT_STARTED)
   statusChangedAt    DateTime?
+  // A new government date after it was completed or stopped starts the next round; dates, filings, stops and history carry its number.
+  round              Int       @default(1)
+  // Will not be filed: a second person agreed. It is not open any more, whatever processStatus says.
+  stoppedAt          DateTime?
   createdBy          String?   @db.Uuid
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
@@ -1707,6 +1716,8 @@ model DocCasePolicyComponent {
   deadlineEvents     ComponentDeadlineEvent[]
   hold               ComponentHold?
   passedOver         ComponentPassedOver[]
+  filings            ComponentFiling[]
+  stops              ComponentStop[]
 
   @@unique([tenantId, policyAssignmentId, componentId])
   @@unique([tenantId, id])
@@ -1794,6 +1805,58 @@ model ComponentPassedOver {
   user      User                   @relation(fields: [tenantId, userId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
 
   @@id([tenantId, selectionId, userId])
+}
+
+/// A filing and its check. The proof lies in the file store, its details here; it is not one of the case's documents,
+/// so nobody can replace or delete it. One filing stands per round ("ComponentFiling_one_standing", partial, migration
+/// only): a wrong one stays, and the next may come. The database refuses the filer as checker.
+model ComponentFiling {
+  id               String    @id @default(uuid()) @db.Uuid
+  tenantId         String    @db.Uuid
+  selectionId      String    @db.Uuid
+  round            Int
+  number           String
+  numberKey        String // capitals, no spaces: to find the same number again
+  filedOn          DateTime  @db.Date
+  filedBy          String    @db.Uuid
+  filedAt          DateTime  @default(now())
+  uploadId         String    @unique @db.Uuid
+  storageKey       String
+  originalFilename String
+  mimeType         String
+  sizeBytes        Int
+  checksum         String
+  checkedBy        String?   @db.Uuid
+  checkedAt        DateTime?
+  wrong            String? // sent back, and why
+
+  selection DocCasePolicyComponent @relation(fields: [tenantId, selectionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  filer     User                   @relation("Filer", fields: [tenantId, filedBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  checker   User?                  @relation("Checker", fields: [tenantId, checkedBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([tenantId, selectionId, filedAt])
+  @@index([tenantId, numberKey])
+}
+
+/// "Will not be filed", asked by one person and answered by another. Ended without an answer: a filing overtook it.
+/// One open request per component ("ComponentStop_one_open", partial, migration only).
+model ComponentStop {
+  id          String    @id @default(uuid()) @db.Uuid
+  tenantId    String    @db.Uuid
+  selectionId String    @db.Uuid
+  round       Int
+  reason      String
+  askedBy     String    @db.Uuid
+  askedAt     DateTime  @default(now())
+  answeredBy  String?   @db.Uuid
+  endedAt     DateTime?
+  refusal     String? // a "no", and why
+
+  selection DocCasePolicyComponent @relation(fields: [tenantId, selectionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  asker     User                   @relation("StopAsker", fields: [tenantId, askedBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  answerer  User?                  @relation("StopAnswerer", fields: [tenantId, answeredBy], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([tenantId, selectionId, askedAt])
 }
 
 /// Leave. Both days included.
