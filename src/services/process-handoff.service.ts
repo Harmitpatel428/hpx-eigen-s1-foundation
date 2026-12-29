@@ -59,6 +59,9 @@ function assigneeShape(
   return { id: u.id, firstName: u.firstName, lastName: u.lastName, emailHandle: u.email ? u.email.split('@')[0] : null };
 }
 
+/** More clients than this under one search: too many to list by ID, so the database compares the names itself. */
+const MANY_NAMES = 2000;
+
 /**
  * Process-side of the Documentation → Process handover (Option B).
  * Mirrors handoff.service.ts (the Sales→Doc inbound side). Pure state rules live
@@ -238,15 +241,19 @@ export class ProcessHandoffService {
     const conjuncts: Prisma.DocCaseWhereInput[] = [processCaseVisibilityWhere(opts.restrictToUserId)];
     if (opts.search) {
       const code = caseCodeOf(opts.search); // an ID with the firm's older letters still finds its file
+      const calledThat: Prisma.LeadWhereInput = { OR: [
+        { firstName: { contains: opts.search, mode: 'insensitive' } },
+        { lastName:  { contains: opts.search, mode: 'insensitive' } },
+        { company:   { contains: opts.search, mode: 'insensitive' } },
+      ] };
+      // Asked once, first: inside the four questions below the name indexes cannot be used. `deletedAt: {}`: a file outlives its lead.
+      // Under three letters the indexes cannot help either.
+      const named = opts.search.length < 3 ? null : await this.prisma.lead.findMany({ where: { tenantId: ctx.tenantId, deletedAt: {}, ...calledThat }, select: { id: true }, take: MANY_NAMES + 1 });
       conjuncts.push({
         OR: [
           ...(code ? fileWithCode(code) : []),
           { caseNumber: { contains: opts.search, mode: 'insensitive' } },
-          { lead: { is: { OR: [
-            { firstName: { contains: opts.search, mode: 'insensitive' } },
-            { lastName:  { contains: opts.search, mode: 'insensitive' } },
-            { company:   { contains: opts.search, mode: 'insensitive' } },
-          ] } } },
+          !named || named.length > MANY_NAMES ? { lead: { is: calledThat } } : { leadId: { in: named.map(l => l.id) } },
         ],
       });
     }
