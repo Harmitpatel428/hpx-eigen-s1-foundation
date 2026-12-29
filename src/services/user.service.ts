@@ -1,6 +1,7 @@
 import { PrismaClient, Prisma, UserStatus, SessionStatus } from '@prisma/client';
 import { hashPassword } from './auth/passwords';
 import { AuditService } from './audit.service';
+import { keepStandIns } from './component-holder.service';
 import {
   ResourceNotFoundError,
   BusinessRuleViolationError,
@@ -32,40 +33,45 @@ export class UserService {
     actorUserId: string,
     tx?: Prisma.TransactionClient
   ): Promise<{ success: boolean; sessionsRevoked: number }> {
-    const db: DbClient = tx ?? this.prisma;
+    if (!tx) return this.prisma.$transaction(own => this.suspendUser(userId, tenantId, reason, actorUserId, own), { timeout: 20000 });
+    const db: DbClient = tx;
 
-    const user = await db.user.findFirst({
-      where: { id: userId, tenantId, deletedAt: { equals: null } }
-    });
+    // Refused when the deadlines of the firm would be left to nobody; that is known only after the change.
+    const { user, sessionResult } = (await keepStandIns(tx, tenantId, async () => {
+      const user = await db.user.findFirst({
+        where: { id: userId, tenantId, deletedAt: { equals: null } }
+      });
 
-    if (!user) throw new ResourceNotFoundError();
+      if (!user) throw new ResourceNotFoundError();
 
-    const suspendableStates: UserStatus[] = [UserStatus.ACTIVE];
-    if (!suspendableStates.includes(user.status)) {
-      throw new BusinessRuleViolationError();
-    }
-
-    const sessionResult = await db.session.updateMany({
-      where: {
-        userId,
-        tenantId,
-        status: { in: [SessionStatus.CREATED, SessionStatus.ACTIVE] },
-        deletedAt: { equals: null }
-      },
-      data: {
-        status: SessionStatus.INVALIDATED,
-        invalidatedAt: new Date()
+      const suspendableStates: UserStatus[] = [UserStatus.ACTIVE];
+      if (!suspendableStates.includes(user.status)) {
+        throw new BusinessRuleViolationError();
       }
-    });
 
-    await db.user.update({
-      where: { id: userId },
-      data: {
-        status: UserStatus.SUSPENDED,
-        suspendedAt: new Date(),
-        suspensionReason: reason
-      }
-    });
+      const sessionResult = await db.session.updateMany({
+        where: {
+          userId,
+          tenantId,
+          status: { in: [SessionStatus.CREATED, SessionStatus.ACTIVE] },
+          deletedAt: { equals: null }
+        },
+        data: {
+          status: SessionStatus.INVALIDATED,
+          invalidatedAt: new Date()
+        }
+      });
+
+      await db.user.update({
+        where: { id: userId },
+        data: {
+          status: UserStatus.SUSPENDED,
+          suspendedAt: new Date(),
+          suspensionReason: reason
+        }
+      });
+      return { user, sessionResult };
+    })).result;
 
     try {
       await this.auditService.log({
@@ -103,39 +109,44 @@ export class UserService {
     actorUserId: string,
     tx?: Prisma.TransactionClient
   ): Promise<{ success: boolean; sessionsRevoked: number }> {
-    const db: DbClient = tx ?? this.prisma;
+    if (!tx) return this.prisma.$transaction(own => this.terminateUser(userId, tenantId, reason, actorUserId, own), { timeout: 20000 });
+    const db: DbClient = tx;
 
-    const user = await db.user.findFirst({
-      where: { id: userId, tenantId, deletedAt: { equals: null } }
-    });
+    // Refused when the deadlines of the firm would be left to nobody; that is known only after the change.
+    const { user, sessionResult } = (await keepStandIns(tx, tenantId, async () => {
+      const user = await db.user.findFirst({
+        where: { id: userId, tenantId, deletedAt: { equals: null } }
+      });
 
-    if (!user) throw new ResourceNotFoundError();
+      if (!user) throw new ResourceNotFoundError();
 
-    if (user.status === UserStatus.TERMINATED) {
-      throw new BusinessRuleViolationError();
-    }
-
-    const sessionResult = await db.session.updateMany({
-      where: {
-        userId,
-        tenantId,
-        status: { in: [SessionStatus.CREATED, SessionStatus.ACTIVE] },
-        deletedAt: { equals: null }
-      },
-      data: {
-        status: SessionStatus.INVALIDATED,
-        invalidatedAt: new Date()
+      if (user.status === UserStatus.TERMINATED) {
+        throw new BusinessRuleViolationError();
       }
-    });
 
-    await db.user.update({
-      where: { id: userId },
-      data: {
-        status: UserStatus.TERMINATED,
-        terminatedAt: new Date(),
-        terminationReason: reason
-      }
-    });
+      const sessionResult = await db.session.updateMany({
+        where: {
+          userId,
+          tenantId,
+          status: { in: [SessionStatus.CREATED, SessionStatus.ACTIVE] },
+          deletedAt: { equals: null }
+        },
+        data: {
+          status: SessionStatus.INVALIDATED,
+          invalidatedAt: new Date()
+        }
+      });
+
+      await db.user.update({
+        where: { id: userId },
+        data: {
+          status: UserStatus.TERMINATED,
+          terminatedAt: new Date(),
+          terminationReason: reason
+        }
+      });
+      return { user, sessionResult };
+    })).result;
 
     try {
       await this.auditService.log({

@@ -24,13 +24,13 @@ export function createCaseCalendarRouter(prisma: PrismaClient): Router {
     try { res.json({ success: true, data: await svc.getCalendar(ctxOf(req)) }); } catch (e) { next(e); }
   });
   router.put('/', permissionMiddleware(MANAGE), async (req, res, next) => {
-    try { res.json({ success: true, data: await svc.upsertCalendar(ctxOf(req), req.body ?? {}) }); } catch (e) { next(e); }
+    try { res.json({ success: true, data: (await svc.upsertCalendar(ctxOf(req), req.body ?? {})).result }); } catch (e) { next(e); }
   });
   router.post('/holidays', permissionMiddleware(MANAGE), async (req, res, next) => {
-    try { res.status(201).json({ success: true, data: await svc.addHoliday(ctxOf(req), req.body ?? {}) }); } catch (e) { next(e); }
+    try { res.status(201).json({ success: true, data: (await svc.addHoliday(ctxOf(req), req.body ?? {})).result }); } catch (e) { next(e); }
   });
   router.delete('/holidays/:holidayId', permissionMiddleware(MANAGE), async (req, res, next) => {
-    try { res.json({ success: true, data: await svc.removeHoliday(ctxOf(req), req.params.holidayId) }); } catch (e) { next(e); }
+    try { res.json({ success: true, data: (await svc.removeHoliday(ctxOf(req), req.params.holidayId)).result }); } catch (e) { next(e); }
   });
   return router;
 }

@@ -145,7 +145,7 @@ function askAssignee(f: HoldFacts, p: Plan, h: Hold, at: number) {
 export function begin(f: HoldFacts, at: Date, cal: PlanningCalendar): Settled {
   const p = plan(f, cal), changes: HoldChange[] = [];
   const hold: Hold = { holderId: null, answerBy: null, answeredOn: null, stepDay: null, idle: 0, passedOver: [], settledTo: at };
-  repickInto(f, p, hold, at.getTime(), 'GIVEN', changes);
+  repickInto(f, p, hold, at.getTime(), f.chain[0] ? 'GIVEN' : 'DAY', changes);
   askAssignee(f, p, hold, at.getTime());
   return { hold, changes };
 }

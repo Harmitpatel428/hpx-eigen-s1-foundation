@@ -1,0 +1,285 @@
+import { Prisma, PrismaClient } from '@prisma/client';
+import { loadPlanningCalendar } from './case-calendar.service';
+import { PlanningCalendar, toKey } from './case-planning.dates';
+import type { TenantContext } from './documentation.service';
+import { act, advance, begin, firstDayWithNobody, Hold, HoldAct, HoldChange, HoldFacts, indiaDay, indiaMoment, repick, requestAnswerer } from '../domain/holder';
+import { DEFAULT_SAFETY, dmy, Safety } from '../domain/deadline';
+import { BusinessRuleViolationError } from '../types/exceptions';
+import { resolveDocAssignee } from '../utils/doc-assignee.helper';
+import { DeadlineRights, loadDeadlineRights } from '../utils/process-eligibility.helper';
+import { assigneeDisplayName } from '../utils/policy-assignment-shape';
+
+/**
+ * Who holds the components of a firm, now. The rules are in src/domain/holder.ts; this file feeds them and stores
+ * the answer. Reading works out the present and writes nothing. A save calls `settleBefore` ahead of its own change
+ * and `recordActs` after it, in one transaction: first what happened since the last save goes into the history, each
+ * change with its real moment, then the act.
+ *
+ * Lock order: the case, then the firm's settings row, then the components, then the activity log. A change of
+ * people, leave or days takes the settings row alone (keepStandIns), so it never meets a half-done act.
+ */
+type Tx = Prisma.TransactionClient;
+type Db = PrismaClient | Tx;
+type Trio = [keeper: string, deputy: string, administrator: string];
+export type StandIns = { since: Date; trio: Trio; safety: Safety; cal: PlanningCalendar; years: Set<number>; leave: { userId: string; from: Date; to: Date }[]; rights: DeadlineRights; docPeople: Map<string, string> };
+
+type Row = {
+  id: string; caseId: string; open: boolean; inProcess: boolean; processStatus: string;
+  assignedTo: string | null; assignedAt: Date | null; createdAt: Date; statusChangedAt: Date | null;
+  caseOwner: string | null; docAssignedTo: string | null; caseCreatedAt: Date; leadOwner: string | null;
+  actualDate: Date | null; proposedDate: Date | null; setAt: Date | null; round: number | null;
+  received: number; total: number; passedOver: string[];
+  settledTo: Date | null; holderId: string | null; since: Date | null; answerBy: Date | null; answeredOn: Date | null; idle: number | null; papers: number | null;
+  acceptedAt: Date | null; stepText: string | null; stepDay: Date | null; stepOn: Date | null;
+  askDay: Date | null; askReason: string | null; askBy: string | null; askAt: Date | null; askNo: string | null;
+};
+export type HoldRow = Row & { facts: HoldFacts; hold: Hold | null; changes: HoldChange[] };
+export type HoldView = {
+  holderName: string | null; holding: boolean; answerBy: string | null; accepted: boolean;
+  ask: { day: string; reason: string; byName: string | null; answererName: string | null } | null;
+  refused: string | null;
+  step?: { text: string; day: string } | null;
+};
+/** Columns an act sets besides the Holder itself. */
+type Patch = Partial<Pick<Prisma.ComponentHoldUncheckedUpdateInput, 'acceptedAt' | 'stepText' | 'stepOn' | 'papers' | 'askDay' | 'askReason' | 'askBy' | 'askAt' | 'askNo'>>;
+export type Recorded = { act: HoldAct; patch?: Patch };
+export type Before = { now: Date; standIns: StandIns; settled: Map<string, HoldRow> };
+
+export const NO_REQUEST: Patch = { askDay: null, askReason: null, askBy: null, askAt: null, askNo: null };
+
+/** The three people, leave, days and rights of a firm; null while it has deadlines off. */
+export async function loadStandIns(db: Db, tenantId: string): Promise<StandIns | null> {
+  const s = await db.tenantSettings.findUnique({
+    where: { tenantId },
+    select: { deadlinesSince: true, keeperId: true, deputyId: true, administratorId: true, suggestedSafetyDays: true, minimumSafetyDays: true },
+  });
+  if (!s?.deadlinesSince) return null;
+  const [cal, years, leave, rights] = await Promise.all([
+    loadPlanningCalendar(db, tenantId),
+    db.holidayYear.findMany({ where: { tenantId }, select: { year: true } }),
+    db.userAway.findMany({ where: { tenantId }, select: { userId: true, from: true, to: true } }),
+    loadDeadlineRights(db, tenantId),
+  ]);
+  return {
+    since: s.deadlinesSince, trio: [s.keeperId!, s.deputyId!, s.administratorId!], // the database keeps all three while it is on
+    safety: { suggested: s.suggestedSafetyDays, minimum: s.minimumSafetyDays }, cal, years: new Set(years.map(y => y.year)), leave, rights,
+    docPeople: new Map([...rights.docs].map(id => [id, id])),
+  };
+}
+
+export async function loadSafety(db: Db, tenantId: string): Promise<Safety> {
+  const s = await db.tenantSettings.findUnique({ where: { tenantId }, select: { suggestedSafetyDays: true, minimumSafetyDays: true } });
+  return s ? { suggested: s.suggestedSafetyDays, minimum: s.minimumSafetyDays } : DEFAULT_SAFETY;
+}
+
+const away = (s: Pick<StandIns, 'leave'>, who: string, day: Date) => s.leave.some(l => l.userId === who && day >= l.from && day <= l.to);
+/** Whether one of the three can stand in that day. */
+export const standsIn = (s: StandIns): HoldFacts['able'] => (who, _place, day) => s.rights.standIns.has(who) && !away(s, who, day);
+
+/** Components that still have to be filed. Finished, taken off, or on a case that is over: nobody holds them. */
+const OPEN = Prisma.sql`pc."deletedAt" IS NULL AND pa."deletedAt" IS NULL AND c."deletedAt" IS NULL AND l."deletedAt" IS NULL AND pc."processStatus" <> 'COMPLETED'
+  AND c.status NOT IN ('CLOSED', 'CANCELLED', 'CLOSED_NO_DOCS') AND c."processHandoffState" <> 'COMPLETED'`;
+
+/** The same set, counted by a question of its own, so that a broken list cannot look like a quiet day. */
+export async function countOpen(db: Db, tenantId: string): Promise<number> {
+  return db.docCasePolicyComponent.count({
+    where: {
+      tenantId, deletedAt: null, processStatus: { not: 'COMPLETED' },
+      policyAssignment: { deletedAt: null, case: { deletedAt: null, status: { notIn: ['CLOSED', 'CANCELLED', 'CLOSED_NO_DOCS'] }, processHandoffState: { not: 'COMPLETED' }, lead: { deletedAt: null } } },
+    },
+  });
+}
+
+async function loadRows(db: Db, tenantId: string, which: string[] | 'ALL'): Promise<Row[]> {
+  if (which !== 'ALL' && !which.length) return [];
+  const ids = which === 'ALL' ? Prisma.sql`${OPEN}` : Prisma.sql`pc.id IN (${Prisma.join(which.map(id => Prisma.sql`${id}::uuid`))})`;
+  return db.$queryRaw<Row[]>`
+    WITH parts AS (
+      SELECT pc.id, pc."caseId", (${OPEN}) AS open, (c.status = 'TRANSFERRED_TO_PROCESS' AND c."processHandoffState" = 'ACCEPTED') AS "inProcess",
+        pc."processStatus"::text AS "processStatus", pc."assignedTo", pc."assignedAt", pc."createdAt", pc."statusChangedAt",
+        c."processAssignedTo" AS "caseOwner", c."assignedTo" AS "docAssignedTo", c."createdAt" AS "caseCreatedAt", l."ownerId" AS "leadOwner"
+      FROM "DocCasePolicyComponent" pc
+      JOIN "DocCasePolicyAssignment" pa ON pa.id = pc."policyAssignmentId" AND pa."tenantId" = pc."tenantId"
+      JOIN "DocCase" c ON c.id = pc."caseId" AND c."tenantId" = pc."tenantId"
+      JOIN "Lead" l ON l.id = c."leadId" AND l."tenantId" = pc."tenantId"
+      WHERE pc."tenantId" = ${tenantId}::uuid AND ${ids}
+    ), docs AS (
+      SELECT s."policyComponentId" AS id, count(DISTINCT d.id)::int AS total, count(DISTINCT d.id) FILTER (WHERE d."processRequirementStatus" = 'RECEIVED_BY_PROCESS')::int AS received
+      FROM "DocCaseDocumentComponentSource" s JOIN "DocCaseDocument" d ON d.id = s."documentId" AND d."deletedAt" IS NULL
+      WHERE s."tenantId" = ${tenantId}::uuid AND s."deletedAt" IS NULL AND s."policyComponentId" IN (SELECT id FROM parts)
+      GROUP BY s."policyComponentId"
+    ), passed AS (
+      SELECT "selectionId" AS id, array_agg("userId"::text) AS who FROM "ComponentPassedOver" WHERE "tenantId" = ${tenantId}::uuid AND "selectionId" IN (SELECT id FROM parts) GROUP BY "selectionId"
+    )
+    SELECT parts.*, dl."actualDate", dl."proposedDate", dl."setAt", dl.round, COALESCE(docs.received, 0) AS received, COALESCE(docs.total, 0) AS total,
+      COALESCE(passed.who, '{}') AS "passedOver", h."settledTo", h."holderId", h.since, h."answerBy", h."answeredOn", h.idle, h.papers, h."acceptedAt",
+      h."stepText", h."stepDay", h."stepOn", h."askDay", h."askReason", h."askBy", h."askAt", h."askNo"
+    FROM parts
+    LEFT JOIN "ComponentDeadline" dl ON dl."selectionId" = parts.id AND dl."tenantId" = ${tenantId}::uuid AND dl."closedAt" IS NULL
+    LEFT JOIN "ComponentHold" h ON h."selectionId" = parts.id AND h."tenantId" = ${tenantId}::uuid
+    LEFT JOIN docs ON docs.id = parts.id
+    LEFT JOIN passed ON passed.id = parts.id
+    ORDER BY parts.id`;
+}
+
+function factsOf(r: Row, s: StandIns): HoldFacts {
+  const { workers, owners, docs, standIns, daters } = s.rights;
+  const worker = r.inProcess ? r.assignedTo : resolveDocAssignee(r.leadOwner, r.docAssignedTo, r.caseCreatedAt, s.docPeople);
+  return {
+    actual: r.actualDate, proposed: r.proposedDate,
+    chain: [worker, r.inProcess ? r.caseOwner : null, ...s.trio],
+    givenOn: indiaDay((r.inProcess ? r.assignedAt : null) ?? r.setAt ?? r.createdAt),
+    notStarted: r.processStatus === 'NOT_STARTED', papersMissing: r.received < r.total,
+    yearConfirmed: !r.actualDate || s.years.has(r.actualDate.getUTCFullYear()),
+    able: (who, place, day) => {
+      const right = place === 0 ? (r.inProcess ? workers : docs) : place === 1 ? owners : standIns;
+      // Without a date the work is to find it out, so who may not type one is passed by.
+      return right.has(who) && (place > 1 || !!r.actualDate || daters.has(who)) && !away(s, who, day);
+    },
+  };
+}
+
+const latest = (...days: (Date | null)[]) => new Date(Math.max(...days.map(d => d?.getTime() ?? 0)));
+
+/** Works a component out up to `now`. A component without a row starts at the last thing that happened to it. */
+function settle(r: Row, s: StandIns, now: Date): HoldRow {
+  const facts = factsOf(r, s);
+  if (!r.open) return { ...r, facts, hold: null, changes: [] };
+  let hold: Hold, changes: HoldChange[] = [];
+  if (r.settledTo) {
+    hold = { holderId: r.holderId, answerBy: r.answerBy, answeredOn: r.answeredOn, stepDay: r.stepDay, idle: r.idle ?? 0, passedOver: r.passedOver, settledTo: r.settledTo };
+  } else {
+    const start = latest(indiaMoment(s.since, '00:00'), r.createdAt, r.assignedAt, r.setAt, r.statusChangedAt);
+    ({ hold, changes } = begin(facts, start < now ? start : now, s.cal));
+  }
+  const then = advance(facts, hold, now, s.cal);
+  changes = [...changes, ...then.changes];
+  hold = then.hold;
+  // The case went to the other department, or one of the three was replaced: not somebody of this order any more.
+  if (!hold.holderId || !facts.chain.includes(hold.holderId)) {
+    const next = repick(facts, hold, now, s.cal);
+    return { ...r, facts, hold: next.hold, changes: [...changes, ...next.changes] };
+  }
+  return { ...r, facts, hold, changes };
+}
+
+/** The components asked for, or all open ones of the firm, worked out up to now. Writes nothing. */
+export async function loadHolds(db: Db, tenantId: string, s: StandIns, which: string[] | 'ALL', now: Date): Promise<HoldRow[]> {
+  return (await loadRows(db, tenantId, which)).map(r => settle(r, s, now));
+}
+
+const stamp = (d: Date | null) => d && d.toISOString();
+
+async function save(tx: Tx, tenantId: string, rows: HoldRow[], actor: string | null, now: Date): Promise<void> {
+  const held = rows.filter((r): r is HoldRow & { hold: Hold } => !!r.hold), ids = rows.map(r => r.id);
+  if (!rows.length) return;
+  const lines = JSON.stringify(held.map(({ id, hold: h, changes, since }) => ({
+    selectionId: id, holderId: h.holderId, since: stamp(changes.at(-1)?.at ?? since ?? now), answerBy: stamp(h.answerBy),
+    answeredOn: h.answeredOn && toKey(h.answeredOn), stepDay: h.stepDay && toKey(h.stepDay), idle: h.idle, settledTo: stamp(h.settledTo),
+  })));
+  if (held.length) await tx.$executeRaw`
+    INSERT INTO "ComponentHold" ("tenantId", "selectionId", "holderId", since, "answerBy", "answeredOn", "stepDay", idle, "settledTo")
+    SELECT ${tenantId}::uuid, x."selectionId", x."holderId", x.since, x."answerBy", x."answeredOn", x."stepDay", x.idle, x."settledTo"
+    FROM jsonb_to_recordset(${lines}::jsonb) AS x("selectionId" uuid, "holderId" uuid, since timestamp, "answerBy" timestamp, "answeredOn" date, "stepDay" date, idle int, "settledTo" timestamp)
+    ON CONFLICT ("tenantId", "selectionId") DO UPDATE SET "holderId" = EXCLUDED."holderId", since = EXCLUDED.since, "answerBy" = EXCLUDED."answerBy",
+      "answeredOn" = EXCLUDED."answeredOn", "stepDay" = EXCLUDED."stepDay", idle = EXCLUDED.idle, "settledTo" = EXCLUDED."settledTo"`;
+  await tx.componentPassedOver.deleteMany({ where: { tenantId, selectionId: { in: ids } } });
+  const passed = held.flatMap(r => r.hold.passedOver.map(userId => ({ tenantId, selectionId: r.id, userId })));
+  if (passed.length) await tx.componentPassedOver.createMany({ data: passed });
+  const events = rows.flatMap(r => r.changes.map(c => ({
+    tenantId, selectionId: r.id, round: r.round ?? 1, kind: 'HOLDER_CHANGED', createdAt: c.at,
+    actorUserId: c.why === 'NO_ANSWER' || c.why === 'DAY' || c.at < now ? null : actor,
+    payload: { to: c.to, from: c.from, why: c.why, savedAt: now.toISOString() },
+  })));
+  if (events.length) await tx.componentDeadlineEvent.createMany({ data: events });
+}
+
+/** Ahead of a change to these components. null: the firm has deadlines off, and nothing below may happen. */
+export async function settleBefore(tx: Tx, ctx: TenantContext, selectionIds: string[], now = new Date()): Promise<Before | null> {
+  const on = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "TenantSettings" WHERE "tenantId" = ${ctx.tenantId}::uuid AND "deadlinesSince" IS NOT NULL FOR SHARE`;
+  if (!on.length || !selectionIds.length) return null;
+  await tx.$queryRaw`SELECT 1 FROM "DocCasePolicyComponent" WHERE "tenantId" = ${ctx.tenantId}::uuid AND id IN (${Prisma.join(selectionIds.map(id => Prisma.sql`${id}::uuid`))}) ORDER BY id FOR UPDATE`;
+  const standIns = (await loadStandIns(tx, ctx.tenantId))!;
+  return { now, standIns, settled: new Map((await loadHolds(tx, ctx.tenantId, standIns, selectionIds, now)).map(r => [r.id, r])) };
+}
+
+/** After the change: what had happened until now, then the act, saved together with the change itself. */
+export async function recordActs(tx: Tx, ctx: TenantContext, before: Before, acts: Map<string, Recorded>): Promise<void> {
+  const { now, standIns: s, settled } = before;
+  const rows = (await loadRows(tx, ctx.tenantId, [...acts.keys()])).map((r): HoldRow => {
+    const facts = factsOf(r, s), was = settled.get(r.id), past = was?.changes ?? [];
+    if (!r.open) {
+      const gone: HoldChange[] = was?.hold?.holderId ? [{ at: now, from: was.hold.holderId, to: null, why: 'ACT' }] : [];
+      return { ...r, facts, hold: null, changes: [...past, ...gone] };
+    }
+    // Taken up again after it was finished: it starts anew.
+    const start = was?.hold ? { hold: was.hold, changes: past } : begin(facts, now, s.cal);
+    const next = act(facts, start.hold, acts.get(r.id)!.act, s.cal);
+    return { ...r, facts, hold: next.hold, changes: [...start.changes, ...next.changes] };
+  });
+  await save(tx, ctx.tenantId, rows, ctx.userId, now);
+  const closed = rows.filter(r => !r.hold).map(r => r.id);
+  if (closed.length) await tx.componentHold.deleteMany({ where: { tenantId: ctx.tenantId, selectionId: { in: closed } } });
+  for (const r of rows) {
+    const patch = acts.get(r.id)!.patch;
+    if (r.hold && patch) await tx.componentHold.update({ where: { tenantId_selectionId: { tenantId: ctx.tenantId, selectionId: r.id } }, data: patch });
+  }
+}
+
+/**
+ * Around every change of who can act and when: the three people, leave, office days, holidays, roles, people leaving.
+ * What happened until now is written down first, so the change cannot rewrite it. Refused when it would leave a day on
+ * which none of the three can stand in. `moved` is how many components got another Holder by it.
+ */
+export async function keepStandIns<T>(tx: Tx, tenantId: string, change: () => Promise<T>, now = new Date()): Promise<{ result: T; moved: number }> {
+  const on = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "TenantSettings" WHERE "tenantId" = ${tenantId}::uuid AND "deadlinesSince" IS NOT NULL FOR UPDATE`;
+  if (!on.length) return { result: await change(), moved: 0 };
+  const was = (await loadStandIns(tx, tenantId))!, gapBefore = nobodyOn(was, now);
+  const rows = await loadHolds(tx, tenantId, was, 'ALL', now);
+  await save(tx, tenantId, rows, null, now);
+
+  const result = await change();
+
+  const is = (await loadStandIns(tx, tenantId))!, gap = nobodyOn(is, now);
+  if (gap && (!gapBefore || gap < gapBefore)) throw new BusinessRuleViolationError(`On ${dmy(gap)} nobody would be left to hold the deadlines. Name another person first.`);
+  const next = rows.map(r => ({ ...r, facts: factsOf(r, is) })).map((r): HoldRow => ({ ...r, ...repick(r.facts, r.hold!, now, is.cal) }));
+  const moved = next.filter(r => r.changes.length);
+  await save(tx, tenantId, moved, null, now);
+  return { result, moved: moved.length };
+}
+
+/** The first day from today on which none of the three can stand in. It can only begin today or with a leave. */
+export function nobodyOn(s: StandIns, now: Date): Date | null {
+  const today = indiaDay(now);
+  return firstDayWithNobody(s.trio, standsIn(s), [today, ...s.leave.map(l => l.from).filter(d => d > today).sort((a, b) => +a - +b)]);
+}
+
+export async function loadNames(db: Db, tenantId: string, ids: (string | null | undefined)[]): Promise<Map<string, string>> {
+  const unique = [...new Set(ids.filter((x): x is string => !!x))];
+  const people = unique.length ? await db.user.findMany({ where: { tenantId, id: { in: unique } }, select: { id: true, firstName: true, lastName: true, email: true } }) : [];
+  return new Map(people.map(u => [u.id, assigneeDisplayName({ id: u.id, firstName: u.firstName, lastName: u.lastName, emailHandle: u.email.split('@')[0]!, eligible: true })]));
+}
+
+const openAsk = (r: Row) => !!r.askDay && !r.askNo && !!r.askBy && !!r.askAt;
+export const answererOf = (r: HoldRow, s: StandIns, now: Date) => (openAsk(r) && r.hold ? requestAnswerer(r.facts, r.askBy!, r.askAt!, now, s.cal) : null);
+
+/** What a page shows of a hold. Staff get what concerns them, never a manager's own words about the next step. */
+export function viewOf(r: HoldRow, s: StandIns, names: Map<string, string>, reader: { userId: string; viewAll: boolean }, now: Date): HoldView | null {
+  if (!r.hold) return null;
+  const holding = r.hold.holderId === reader.userId, name = (id: string | null) => (id && names.get(id)) || null;
+  return {
+    holderName: name(r.hold.holderId), holding, answerBy: holding || reader.viewAll ? stamp(r.hold.answerBy) : null, accepted: !!r.acceptedAt,
+    ask: openAsk(r) ? { day: toKey(r.askDay!), reason: r.askReason ?? '', byName: name(r.askBy), answererName: name(answererOf(r, s, now)) } : null,
+    refused: r.askNo,
+    ...(reader.viewAll ? { step: r.stepText && r.hold.stepDay ? { text: r.stepText, day: toKey(r.hold.stepDay) } : null } : {}),
+  };
+}
+
+/** The Holder of each of these components, for one reader. Empty while the firm has deadlines off. */
+export async function holdViews(db: Db, tenantId: string, selectionIds: string[], reader: { userId: string; viewAll: boolean }, now = new Date()): Promise<Record<string, HoldView>> {
+  const s = await loadStandIns(db, tenantId);
+  if (!s) return {};
+  const rows = await loadHolds(db, tenantId, s, selectionIds, now);
+  const names = await loadNames(db, tenantId, rows.flatMap(r => [r.hold?.holderId, r.askBy, answererOf(r, s, now)]));
+  return Object.fromEntries(rows.flatMap(r => { const v = viewOf(r, s, names, reader, now); return v ? [[r.id, v]] : []; }));
+}

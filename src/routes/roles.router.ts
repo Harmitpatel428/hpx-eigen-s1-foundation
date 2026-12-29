@@ -1,9 +1,10 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, ScopeType } from '@prisma/client';
+import { Prisma, PrismaClient, ScopeType } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { PermissionService } from '../services/permission.service';
 import { AuditService } from '../services/audit.service';
 import { AdminLockoutService } from '../services/admin-lockout.service';
+import { keepStandIns } from '../services/component-holder.service';
 import { ValidationError, DuplicateResourceError, ResourceNotFoundError } from '../types/exceptions';
 
 export function createRolesRouter(prisma: PrismaClient): Router {
@@ -11,6 +12,9 @@ export function createRolesRouter(prisma: PrismaClient): Router {
   const permissionService = new PermissionService(prisma);
   const auditService = new AuditService(prisma);
   const adminLockoutService = new AdminLockoutService(prisma);
+  /** Every change of who holds which permission goes through here or through keepStandIns: it may not leave the firm's deadlines to nobody. */
+  const keeping = async <T>(tenantId: string, change: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> =>
+    (await prisma.$transaction(tx => keepStandIns(tx, tenantId, () => change(tx)), { timeout: 20000 })).result;
 
   router.use(authMiddleware);
 
@@ -190,11 +194,11 @@ export function createRolesRouter(prisma: PrismaClient): Router {
 
       const beforeState = await prisma.role.findUnique({ where: { id: req.params.id }, include: { permissions: true } });
 
-      await prisma.rolePermission.upsert({
+      await keeping(tenantId, tx => tx.rolePermission.upsert({
         where: { roleId_permissionId: { roleId: req.params.id, permissionId } },
         create: { roleId: req.params.id, permissionId },
         update: {},
-      });
+      }));
 
       const afterState = await prisma.role.findUnique({ where: { id: req.params.id }, include: { permissions: true } });
 
@@ -246,16 +250,14 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         await adminLockoutService.withAdminGuard(
           tenantId,
           { skipRoleId: req.params.id },
-          async (tx) => {
-            await tx.rolePermission.deleteMany({
-              where: { roleId: req.params.id, permissionId: req.params.permissionId },
-            });
-          }
+          tx => keepStandIns(tx, tenantId, () => tx.rolePermission.deleteMany({
+            where: { roleId: req.params.id, permissionId: req.params.permissionId },
+          }))
         );
       } else {
-        await prisma.rolePermission.deleteMany({
+        await keeping(tenantId, tx => tx.rolePermission.deleteMany({
           where: { roleId: req.params.id, permissionId: req.params.permissionId },
-        });
+        }));
       }
 
       try {
@@ -352,7 +354,7 @@ export function createRolesRouter(prisma: PrismaClient): Router {
       });
       await permissionService.assertCanGrant(actorUserId, tenantId, roleGrants.map(g => g.permission.slug));
 
-      await prisma.userRole.upsert({
+      await keeping(tenantId, tx => tx.userRole.upsert({
         where: { userId_roleId: { userId, roleId: req.params.id } },
         create: {
           userId,
@@ -360,7 +362,7 @@ export function createRolesRouter(prisma: PrismaClient): Router {
           scopeType: scopeType ?? ScopeType.OWN,
         },
         update: { scopeType: scopeType ?? ScopeType.OWN },
-      });
+      }));
 
       try {
         await auditService.log({
@@ -404,16 +406,14 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         await adminLockoutService.withAdminGuard(
           tenantId,
           { skipUserRole: { userId: req.params.userId, roleId: req.params.id } },
-          async (tx) => {
-            await tx.userRole.deleteMany({
-              where: { roleId: req.params.id, userId: req.params.userId },
-            });
-          }
+          tx => keepStandIns(tx, tenantId, () => tx.userRole.deleteMany({
+            where: { roleId: req.params.id, userId: req.params.userId },
+          }))
         );
       } else {
-        await prisma.userRole.deleteMany({
+        await keeping(tenantId, tx => tx.userRole.deleteMany({
           where: { roleId: req.params.id, userId: req.params.userId },
-        });
+        }));
       }
 
       try {
@@ -462,20 +462,16 @@ export function createRolesRouter(prisma: PrismaClient): Router {
 
       let affectedUserCount = 0;
 
+      const remove = async (tx: Prisma.TransactionClient) => {
+        affectedUserCount = await tx.userRole.count({ where: { roleId } });
+        await tx.userRole.deleteMany({ where: { roleId } });
+        await tx.rolePermission.deleteMany({ where: { roleId } });
+        await tx.role.delete({ where: { id: roleId } });
+      };
       if (roleHasManage) {
-        await adminLockoutService.withAdminGuard(tenantId, { skipRoleId: roleId }, async (tx) => {
-          affectedUserCount = await tx.userRole.count({ where: { roleId } });
-          await tx.userRole.deleteMany({ where: { roleId } });
-          await tx.rolePermission.deleteMany({ where: { roleId } });
-          await tx.role.delete({ where: { id: roleId } });
-        });
+        await adminLockoutService.withAdminGuard(tenantId, { skipRoleId: roleId }, tx => keepStandIns(tx, tenantId, () => remove(tx)));
       } else {
-        await prisma.$transaction(async (tx) => {
-          affectedUserCount = await tx.userRole.count({ where: { roleId } });
-          await tx.userRole.deleteMany({ where: { roleId } });
-          await tx.rolePermission.deleteMany({ where: { roleId } });
-          await tx.role.delete({ where: { id: roleId } });
-        });
+        await keeping(tenantId, remove);
       }
 
       try {

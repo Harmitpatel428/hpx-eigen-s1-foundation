@@ -1,6 +1,7 @@
 import { PrismaClient, Prisma } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { PlanningCalendar, toKey } from './case-planning.dates';
+import { keepStandIns } from './component-holder.service';
 import { ValidationError, ResourceNotFoundError, DuplicateResourceError } from '../types/exceptions';
 
 export interface UserContext {
@@ -49,7 +50,9 @@ export class CaseCalendarService {
     return cal ?? { id: null, tenantId: ctx.tenantId, workingWeekdays: [...DEFAULT_WEEKDAYS], timezone: null, holidays: [] };
   }
 
-  async upsertCalendar(ctx: UserContext, input: { workingWeekdays?: unknown; timezone?: unknown }) {
+  // The three changes answer with `moved` too: how many components with a deadline got another Holder by it.
+
+  async upsertCalendar(ctx: UserContext, input: { workingWeekdays?: unknown; timezone?: unknown }, now = new Date()) {
     const wd = input?.workingWeekdays;
     if (!Array.isArray(wd) || wd.length === 0 || !wd.every((n) => Number.isInteger(n) && n >= 0 && n <= 6)) {
       throw new ValidationError('workingWeekdays must be a non-empty array of integers 0..6.');
@@ -59,7 +62,7 @@ export class CaseCalendarService {
     const workingWeekdays = [...new Set(wd as number[])].sort((a, b) => a - b);
     const timezone = (tz as string | null | undefined) ?? null;
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => keepStandIns(tx, ctx.tenantId, async () => {
       const cal = await tx.workingCalendar.upsert({
         where: { tenantId: ctx.tenantId },
         create: { tenantId: ctx.tenantId, workingWeekdays, timezone },
@@ -68,15 +71,15 @@ export class CaseCalendarService {
       });
       await this.audit.appendInTx(tx, this.auditRow(ctx, 'CASE_CALENDAR_UPDATED', cal.id, { workingWeekdays, timezone }));
       return cal;
-    }, TX_OPTS);
+    }, now), TX_OPTS);
   }
 
-  async addHoliday(ctx: UserContext, input: { date?: unknown; label?: unknown }) {
+  async addHoliday(ctx: UserContext, input: { date?: unknown; label?: unknown }, now = new Date()) {
     const date = parseDateOnly(input?.date);
     const label = typeof input?.label === 'string' ? input.label.trim() : '';
     if (!label || label.length > 200) throw new ValidationError('label is required and must be 200 characters or fewer.');
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      return await this.prisma.$transaction((tx) => keepStandIns(tx, ctx.tenantId, async () => {
         const cal = await tx.workingCalendar.upsert({
           where: { tenantId: ctx.tenantId }, create: { tenantId: ctx.tenantId }, update: {},
         });
@@ -84,20 +87,20 @@ export class CaseCalendarService {
         const h = await tx.calendarHoliday.create({ data: { tenantId: cal.tenantId, calendarId: cal.id, date, label } });
         await this.audit.appendInTx(tx, this.auditRow(ctx, 'CASE_CALENDAR_HOLIDAY_ADDED', cal.id, { holidayId: h.id, date: toKey(date), label }));
         return h;
-      }, TX_OPTS);
+      }, now), TX_OPTS);
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw new DuplicateResourceError(`A holiday on ${toKey(date)} already exists.`);
       throw err;
     }
   }
 
-  async removeHoliday(ctx: UserContext, holidayId: string) {
-    return this.prisma.$transaction(async (tx) => {
+  async removeHoliday(ctx: UserContext, holidayId: string, now = new Date()) {
+    return this.prisma.$transaction((tx) => keepStandIns(tx, ctx.tenantId, async () => {
       const h = await tx.calendarHoliday.findFirst({ where: { id: holidayId, tenantId: ctx.tenantId } });
       if (!h) throw new ResourceNotFoundError();
       await tx.calendarHoliday.delete({ where: { id: h.id } });
       await this.audit.appendInTx(tx, this.auditRow(ctx, 'CASE_CALENDAR_HOLIDAY_REMOVED', h.calendarId, { holidayId: h.id, date: toKey(h.date), label: h.label }));
       return { id: h.id };
-    }, TX_OPTS);
+    }, now), TX_OPTS);
   }
 }

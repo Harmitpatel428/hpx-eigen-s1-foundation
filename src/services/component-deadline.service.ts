@@ -3,7 +3,8 @@ import { AuditService } from './audit.service';
 import { loadPlanningCalendar, parseDateOnly } from './case-calendar.service';
 import { PlanningCalendar, toKey } from './case-planning.dates';
 import type { TenantContext } from './documentation.service';
-import { actualError, proposedError, suggestProposed } from '../domain/deadline';
+import { actualError, proposedError, Safety, suggestProposed } from '../domain/deadline';
+import { loadSafety } from './component-holder.service';
 import { today as indiaToday } from '../domain/billing';
 import { assigneeDisplayName, loadComponentAssignees } from '../utils/policy-assignment-shape';
 import { BusinessRuleViolationError, ConflictError, ValidationError } from '../types/exceptions';
@@ -53,22 +54,22 @@ function readActual(v: unknown, today: Date): Date {
 }
 
 /** Our date for this Actual Date: needed when one fits, refused when none does. */
-function readProposed(v: unknown, actual: Date, today: Date, cal: PlanningCalendar, whyNoRoom: () => string): Pick<Dates, 'proposedDate' | 'noRoomReason'> {
+function readProposed(v: unknown, actual: Date, today: Date, cal: PlanningCalendar, safety: Safety, whyNoRoom: () => string): Pick<Dates, 'proposedDate' | 'noRoomReason'> {
   const passed = actual < today;
-  if (passed || !suggestProposed(actual, today, cal)) {
+  if (passed || !suggestProposed(actual, today, cal, safety)) {
     if (v !== null && v !== undefined) throw wrong('proposedDate', passed ? 'The Actual Date has passed, so there is no Proposed Date.' : 'No Proposed Date fits before this Actual Date.');
     return { proposedDate: null, noRoomReason: passed ? null : whyNoRoom() };
   }
   const proposedDate = readDay(v, 'proposedDate', 'Choose a Proposed Date.');
-  const error = proposedError(proposedDate, actual, today, cal);
+  const error = proposedError(proposedDate, actual, today, cal, safety);
   if (error) throw wrong('proposedDate', error);
   return { proposedDate, noRoomReason: null };
 }
 
-function readNew(input: unknown, today: Date, cal: PlanningCalendar): Dates {
+function readNew(input: unknown, today: Date, cal: PlanningCalendar, safety: Safety): Dates {
   const v = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const actualDate = readActual(v.actualDate, today);
-  const ours = readProposed(v.proposedDate, actualDate, today, cal, () => readText(v.noRoomReason, 'noRoomReason', 'Say why there is no room for a Proposed Date.'));
+  const ours = readProposed(v.proposedDate, actualDate, today, cal, safety, () => readText(v.noRoomReason, 'noRoomReason', 'Say why there is no room for a Proposed Date.'));
   return { actualDate, ...ours, source: readText(v.source, 'source', 'Say where you read the Actual Date.') };
 }
 
@@ -89,13 +90,13 @@ export async function datesForAssign(tx: Tx, ctx: TenantContext, selectionIds: s
 
   const undated = [...new Set(selectionIds)].filter(id => !dated.has(id));
   if (!undated.length) return { on: true, fresh };
-  const [cal, today] = [await loadPlanningCalendar(tx, ctx.tenantId), indiaToday()];
-  if (!several) return { on: true, fresh: new Map(undated.map(id => [id, readNew(sent.get(id), today, cal)])) };
+  const [cal, safety, today] = [await loadPlanningCalendar(tx, ctx.tenantId), await loadSafety(tx, ctx.tenantId), indiaToday()];
+  if (!several) return { on: true, fresh: new Map(undated.map(id => [id, readNew(sent.get(id), today, cal, safety)])) };
 
   const fields: Record<string, string> = {};
   for (const id of undated) {
     try {
-      const dates = readNew(sent.get(id), today, cal);
+      const dates = readNew(sent.get(id), today, cal, safety);
       if (dates.proposedDate) fresh.set(id, dates); else fields[id] = ALONE;
     } catch (e) {
       if (!(e instanceof ValidationError)) throw e;
@@ -147,12 +148,12 @@ export async function changeDates(
   if (body.version !== now.version) throw new ConflictError();
 
   const reason = readText(body.reason, 'reason', 'Give the reason.');
-  const [cal, today] = [await loadPlanningCalendar(tx, ctx.tenantId), indiaToday()];
+  const [cal, safety, today] = [await loadPlanningCalendar(tx, ctx.tenantId), await loadSafety(tx, ctx.tenantId), indiaToday()];
   const moved = body.actualDate !== undefined;
   const actualDate = moved ? readActual(body.actualDate, today) : now.actualDate;
   if (moved && toKey(actualDate) === toKey(now.actualDate)) throw wrong('actualDate', 'This is the same date.');
   if (!moved && !body.proposedDate) throw wrong('proposedDate', 'Choose a Proposed Date.');
-  const ours = readProposed(body.proposedDate, actualDate, today, cal, () => reason);
+  const ours = readProposed(body.proposedDate, actualDate, today, cal, safety, () => reason);
   if (!moved && dayIn(ours.proposedDate) === dayIn(now.proposedDate)) throw wrong('proposedDate', 'This is the same date.');
 
   const next = { actualDate, ...ours, source: moved ? reason : now.source, version: now.version + 1 };
@@ -173,11 +174,13 @@ export async function changeDates(
 
 /** Everything the screen needs to show and check dates: the present dates and the firm's calendar. */
 export async function caseDeadlines(prisma: PrismaClient, tenantId: string, selectionIds: string[]) {
-  const [rows, calendar] = await Promise.all([
+  const [rows, calendar, safety] = await Promise.all([
     prisma.componentDeadline.findMany({ where: { tenantId, selectionId: { in: selectionIds }, closedAt: null } }),
     prisma.workingCalendar.findUnique({ where: { tenantId }, include: { holidays: { where: { tenantId }, orderBy: { date: 'asc' } } } }),
+    loadSafety(prisma, tenantId),
   ]);
   return {
+    safety,
     today: toKey(indiaToday()),
     workingWeekdays: calendar?.workingWeekdays ?? [1, 2, 3, 4, 5],
     holidays: (calendar?.holidays ?? []).map(h => ({ date: toKey(h.date), name: h.label })),

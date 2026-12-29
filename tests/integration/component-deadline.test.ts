@@ -348,7 +348,7 @@ describe('the case as Process sees it', () => {
     await prisma.calendarHoliday.create({ data: { tenantId: w.tenantId, calendarId: calendar.id, date: new Date('2030-01-26T00:00:00Z'), label: 'Republic Day' } });
     const { deadlines } = (await get(`/cases/${w.caseId}`, w.manager.token)).body.data;
     expect(deadlines).toEqual({
-      today: toKey(today), workingWeekdays: [1, 2, 3, 4, 5, 6], holidays: [{ date: '2030-01-26', name: 'Republic Day' }],
+      safety: { suggested: 5, minimum: 3 }, today: toKey(today), workingWeekdays: [1, 2, 3, 4, 5, 6], holidays: [{ date: '2030-01-26', name: 'Republic Day' }],
       bySelection: { [w.selA]: { actualDate: inDays(60), proposedDate: dates().proposedDate, version: 1 } },
     });
   });

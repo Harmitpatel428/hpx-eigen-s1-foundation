@@ -55,6 +55,7 @@ import { createCaseFieldValuesRouter } from './routes/case-field-values.router';
 import { createCaseTypesRouter, createCaseTypeAssignmentRouter } from './routes/case-types.router';
 import { createCaseStageTemplatesRouter, createCaseTimelineRouter, createCaseStageActionsRouter } from './routes/case-timeline.router';
 import { createCaseCalendarRouter } from './routes/case-calendar.router';
+import { createDeadlineSettingsRouter } from './routes/deadline-settings.router';
 import { createLeadNotesRouter } from './routes/lead-notes.router';
 import { createLeadActivitiesRouter } from './routes/lead-activities.router';
 import { createGlobalLeadActivitiesRouter } from './routes/global-lead-activities.router';
@@ -217,6 +218,7 @@ app.use('/api/v1/case-types/:caseTypeId/stages', createCaseStageTemplatesRouter(
 app.use('/api/v1/cases/:caseId/timeline', createCaseTimelineRouter(prisma));
 app.use('/api/v1/cases/:caseId/stages', createCaseStageActionsRouter(prisma));
 app.use('/api/v1/case-calendar', createCaseCalendarRouter(prisma));
+app.use('/api/v1/settings/deadlines', createDeadlineSettingsRouter(prisma));
 app.use('/api/v1/leads/:leadId/contacts', createLeadContactsRouter(prisma));
 app.use('/api/v1/leads/:leadId/notes', createLeadNotesRouter(prisma));
 app.use('/api/v1/leads/:leadId/activities', createLeadActivitiesRouter(prisma));

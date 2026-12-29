@@ -12,6 +12,10 @@ import express, { Request, Response, NextFunction } from 'express';
 
 import { createProcessRouter } from '../../src/routes/process.router';
 import { createDocumentationRouter } from '../../src/routes/documentation.router';
+import { createCaseCalendarRouter } from '../../src/routes/case-calendar.router';
+import { createDeadlineSettingsRouter } from '../../src/routes/deadline-settings.router';
+import { createRolesRouter } from '../../src/routes/roles.router';
+import { createUsersRouter } from '../../src/routes/users.router';
 import { AppException } from '../../src/types/exceptions';
 
 export const prisma = new PrismaClient();
@@ -23,8 +27,9 @@ const trackedTenants: string[] = [];
 
 export function uid() { return crypto.randomUUID(); }
 
-async function req(method: 'GET' | 'POST' | 'PATCH', path: string, token?: string, body?: unknown) {
-  const res = await fetch(`${baseUrl}/api/v1/process${path}`, {
+/** Any address of the app: call('PUT', '/settings/deadlines/people', token, body). */
+export async function call(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, token?: string, body?: unknown) {
+  const res = await fetch(`${baseUrl}/api/v1${path}`, {
     method,
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     ...(method !== 'GET' ? { body: JSON.stringify(body ?? {}) } : {}),
@@ -33,6 +38,7 @@ async function req(method: 'GET' | 'POST' | 'PATCH', path: string, token?: strin
   try { json = await res.json(); } catch { json = null; }
   return { status: res.status, body: json };
 }
+const req = (method: 'GET' | 'POST' | 'PATCH', p: string, t?: string, b?: unknown) => call(method, `/process${p}`, t, b);
 export const get = (p: string, t?: string) => req('GET', p, t);
 export const post = (p: string, t?: string, b?: unknown) => req('POST', p, t, b);
 export const patch = (p: string, t?: string, b?: unknown) => req('PATCH', p, t, b);
@@ -74,6 +80,10 @@ export async function startServer() {
   app.use(express.json());
   app.use('/api/v1/process', createProcessRouter(prisma));
   app.use('/api/v1/documentation', createDocumentationRouter(prisma));
+  app.use('/api/v1/case-calendar', createCaseCalendarRouter(prisma));
+  app.use('/api/v1/settings/deadlines', createDeadlineSettingsRouter(prisma));
+  app.use('/api/v1/roles', createRolesRouter(prisma));
+  app.use('/api/v1/users', createUsersRouter(prisma));
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppException) { res.status(err.httpStatus).json({ code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) }); return; }
     res.status(500).json({ code: 'INTERNAL_ERROR', message: 'Unexpected error' });
