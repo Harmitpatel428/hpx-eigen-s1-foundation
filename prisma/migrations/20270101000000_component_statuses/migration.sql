@@ -1,8 +1,20 @@
 -- Statuses a firm names itself, claim cycles, and a history that is only added to.
 -- Adds three empty tables and four columns (empty, or 1 on every row). No existing value changes.
 -- SAFETY-REVIEWED: nothing is emptied or dropped; the word TRUNCATE below is the guard that refuses it.
--- Gives up after 5 seconds of waiting for a lock, so it can never hold the site up; it can then be run again.
+-- Takes every lock it needs at once, or none: waiting for one while holding another would make a page that reads both
+-- tables fail. Gives up after 5 seconds with nothing changed; it can then be run again.
 SET lock_timeout = '5s';
+DO $$ BEGIN
+  FOR i IN 1..100 LOOP
+    BEGIN
+      LOCK TABLE "CaseTypeComponent", "DocCasePolicyComponent" IN ACCESS EXCLUSIVE MODE NOWAIT;
+      LOCK TABLE "Tenant", "User" IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+      RETURN;
+    EXCEPTION WHEN lock_not_available THEN PERFORM pg_sleep(0.05); -- leaving this block has let go of what it held
+    END;
+  END LOOP;
+  RAISE EXCEPTION 'The tables stayed busy for 5 seconds. Nothing was changed; run it again.' USING ERRCODE = 'lock_not_available';
+END $$;
 
 -- AlterTable
 ALTER TABLE "CaseTypeComponent" ADD COLUMN     "statusListId" UUID;
