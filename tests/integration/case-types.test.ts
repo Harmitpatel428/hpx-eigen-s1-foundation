@@ -90,7 +90,7 @@ beforeAll(async () => {
 
   mgr = await grant(tenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:view', 'doc:edit', 'doc:case:view-all']);
   viewer = await grant(tenantId, ['case-type:view', 'doc:view', 'doc:case:view-all']);
-  noPerm = await grant(tenantId, [, 'doc:view', 'doc:case:view-all']);
+  noPerm = await grant(tenantId, ['doc:view', 'doc:case:view-all']);
   disabledMgr = await grant(disabledTenantId, ['case-type:view', 'case-type:manage', 'doc:edit', 'doc:view', 'doc:case:view-all']);
   otherMgr = await grant(otherTenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:edit', 'doc:view', 'doc:case:view-all']);
 
