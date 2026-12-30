@@ -57,6 +57,7 @@ export function listError(list: StatusRule[], changed: StatusRule): string | nul
   }
   // The change can close a circle, or spoil a cycle start, that begins at another status.
   for (const s of list) {
+    if (s.archived && s.id !== changed.id) continue; // nobody can choose it, and bringing it back checks it again
     const { path, loop } = pathFrom(list, s);
     if (loop) return `This would go round for ever: ${[...path.slice(path.indexOf(loop)), loop].map(p => p.name).join(' → ')}.`;
     if (s.startsNextCycle && path.slice(1).some(p => p.finishes || p.startsNextCycle)) return 'The next claim cycle cannot begin with a status that completes the component or starts another cycle.';

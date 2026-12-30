@@ -3,7 +3,7 @@ import { PrismaClient, ProcessReturnReason } from '@prisma/client';
 import { authMiddleware, permissionMiddleware, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ProcessHandoffService, ProcessBucket } from '../services/process-handoff.service';
 import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
-import { ProcessComponentService } from '../services/process-component.service';
+import { ProcessComponentService, readShown } from '../services/process-component.service';
 import { ComponentFilingService } from '../services/component-filing.service';
 import { readChoice, readVersion, StatusChangeService } from '../services/status-change.service';
 import type { ComponentAction } from '../domain/component-status';
@@ -185,7 +185,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         const selectionId = uuid(req.params.selectionId, 'Invalid component id.');
         const assignee = uuid(req.body.assigneeUserId, 'assigneeUserId must be a valid uuid.');
-        res.json({ success: true, data: await components.assign({ tenantId, userId }, selectionId, assignee, req.body.dates) });
+        res.json({ success: true, data: await components.assign({ tenantId, userId }, selectionId, assignee, req.body.dates, readShown(req.body.onlyDates)) });
       } catch (err) { next(err); }
     });
 
@@ -282,7 +282,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         if (!UUID_RE.test(req.params.selectionId)) throw new ValidationError('Invalid component id.');
         const action = req.params.action as ComponentAction;
         if (!['start', 'complete', 'reopen'].includes(action)) throw new ValidationError('Invalid action.');
-        res.json({ success: true, data: await components.transition({ tenantId, userId }, req.params.selectionId, action, canViewAll(req)) });
+        res.json({ success: true, data: await components.transition({ tenantId, userId }, req.params.selectionId, action, canViewAll(req), req.body?.version === undefined ? undefined : readVersion(req.body.version)) });
       } catch (err) { next(err); }
     });
 

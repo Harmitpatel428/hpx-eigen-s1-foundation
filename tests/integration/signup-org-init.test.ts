@@ -90,6 +90,7 @@ describe('POST /api/v1/auth/signup/finish', () => {
     expect(userRole).not.toBeNull();
     expect(userRole!.scopeType).toBe('ORGANIZATION');
 
+    expect(await prisma.componentStatusList.findMany({ where: { tenantId: tenant!.id }, select: { isDefault: true, _count: { select: { statuses: true } } } })).toEqual([{ isDefault: true, _count: { statuses: 20 } }]);
     // Admin role carries every permission in the system
     const permissionCount = await prisma.permission.count();
     const rolePermissionCount = await prisma.rolePermission.count({ where: { roleId: role!.id } });

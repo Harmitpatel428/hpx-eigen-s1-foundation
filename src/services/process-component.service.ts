@@ -26,6 +26,14 @@ export type ComponentWriteResult = {
   processStatus: ComponentProcessStatus;
 };
 
+export type ShownDates = { proposedDate: string | null; actualDate: string | null };
+/** As sent by the page; undefined when an ordinary assignment is meant. */
+export function readShown(v: unknown): ShownDates | undefined {
+  if (v === undefined) return undefined;
+  const o = (v ?? {}) as Record<string, unknown>, ok = (d: unknown) => d === null || typeof d === 'string';
+  if (typeof v !== 'object' || !ok(o.proposedDate) || !ok(o.actualDate)) throw new ValidationError('onlyDates must be the two dates shown.');
+  return { proposedDate: o.proposedDate as string | null, actualDate: o.actualDate as string | null };
+}
 export type BulkAssignResult = { caseId: string; assignedTo: string; changed: number; unchanged: number };
 
 export type MyComponentRow = StatusView & {
@@ -112,15 +120,22 @@ export class ProcessComponentService {
   /**
    * Assign or reassign a component selection to an E-component user. Where the firm has deadlines on, a
    * component without dates gets them here (`dates`, as sent), also when its person stays the same.
+   * `onlyDates`: the dates the page showed. The person is then not given anything: if somebody else has the
+   * component by now, or other dates were entered, it is refused.
    */
-  async assign(ctx: TenantContext, selectionId: string, assigneeUserId: string, dates?: unknown): Promise<ComponentWriteResult> {
+  async assign(ctx: TenantContext, selectionId: string, assigneeUserId: string, dates?: unknown, onlyDates?: ShownDates): Promise<ComponentWriteResult> {
     const out = await this.prisma.$transaction(async (tx) => {
       const sel = await this.findSelection(tx, ctx, selectionId);
       const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
       const before = await settleBefore(tx, ctx, [selectionId]);
       before?.settled.forEach(requireAssignable);
 
-      await this.requireComponentAssignee(tx, ctx, assigneeUserId);
+      if (onlyDates) { // read again under the lock
+        const [now, open] = await Promise.all([tx.docCasePolicyComponent.findFirst({ where: { id: selectionId, tenantId: ctx.tenantId, deletedAt: null }, select: { assignedTo: true } }), openDates(tx, ctx.tenantId, selectionId)]);
+        const same = (d: Date | null | undefined, shown: string | null) => (d ? toKey(d) : null) === shown;
+        if (now?.assignedTo !== assigneeUserId || !same(open?.proposedDate, onlyDates.proposedDate) || !same(open?.actualDate, onlyDates.actualDate)) throw new ConflictError();
+        sel.assignedTo = assigneeUserId;
+      } else await this.requireComponentAssignee(tx, ctx, assigneeUserId);
 
       const fresh = await datesForAssign(tx, ctx, before, [selectionId], new Map(dates == null ? [] : [[selectionId, dates]]));
 
@@ -470,7 +485,7 @@ export class ProcessComponentService {
   }
 
   /** Start / complete / reopen a component. Assignee (E-component) or view-all only; Window only. */
-  async transition(ctx: TenantContext, selectionId: string, action: ComponentAction, canViewAll: boolean): Promise<ComponentWriteResult> {
+  async transition(ctx: TenantContext, selectionId: string, action: ComponentAction, canViewAll: boolean, /** What the page showed; an old tab sends none. */ shown?: number): Promise<ComponentWriteResult> {
     return this.prisma.$transaction(async (tx) => {
       const { docCase, cur } = await this.holdForWork(tx, ctx, selectionId, canViewAll);
       const before = await settleBefore(tx, ctx, [selectionId]);
@@ -480,6 +495,7 @@ export class ProcessComponentService {
       const row = before?.settled.get(selectionId);
       if (row?.stoppedAt) throw over(row);
 
+      if (shown !== undefined && shown !== cur.statusVersion) throw new ConflictError();
       const from = cur.processStatus;
       const to = nextComponentStatus(action, from);
       if (!to) throw new BusinessRuleViolationError(`Cannot ${action} a component that is ${from}.`);

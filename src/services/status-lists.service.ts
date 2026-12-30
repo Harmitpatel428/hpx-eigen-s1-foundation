@@ -28,21 +28,25 @@ export class StatusListsService {
   private readonly audit: AuditService;
   constructor(private readonly prisma: PrismaClient) { this.audit = new AuditService(prisma); }
 
-  /** The lists, and which one each component uses. `withStatus` is how many would be marked "Old list" after a change. */
+  /**
+   * The lists, and which one each component uses. One that is off, or of an archived case type, is shown (`off`) while it
+   * has its own list or components in work: it counts for both. `withStatus` is how many would be marked "Old list" after a change.
+   */
   async setup(ctx: UserContext) {
     const [lists, components, open] = await Promise.all([
       loadStatusLists(this.prisma, ctx.tenantId),
       this.prisma.caseTypeComponent.findMany({
-        where: { tenantId: ctx.tenantId, deletedAt: null, isActive: true, caseType: { deletedAt: null, status: { not: 'ARCHIVED' } } },
-        select: { id: true, name: true, statusListId: true, caseType: { select: { name: true } } },
+        where: { tenantId: ctx.tenantId, deletedAt: null },
+        select: { id: true, name: true, statusListId: true, isActive: true, caseType: { select: { name: true, status: true, deletedAt: true } } },
         orderBy: [{ caseType: { name: 'asc' } }, { displayOrder: 'asc' }, { name: 'asc' }],
       }),
       this.open(this.prisma, ctx.tenantId),
     ]);
-    const n = new Map(open.map(o => [o.componentId, o]));
+    const n = new Map(open.map(o => [o.componentId, o])), off = (c: (typeof components)[number]) => !c.isActive || !!c.caseType.deletedAt || c.caseType.status === 'ARCHIVED';
     return {
       lists: lists.filter(l => !l.archived).map(({ archived: _, ...l }) => l),
-      components: components.map(c => ({ id: c.id, name: c.name, policyName: c.caseType.name, listId: c.statusListId, inWork: n.get(c.id)?.inWork ?? 0, withStatus: n.get(c.id)?.withStatus ?? 0 })),
+      components: components.filter(c => !off(c) || c.statusListId || n.has(c.id))
+        .map(c => ({ id: c.id, name: c.name, policyName: c.caseType.name, listId: c.statusListId, inWork: n.get(c.id)?.inWork ?? 0, withStatus: n.get(c.id)?.withStatus ?? 0, ...(off(c) && { off: true }) })),
     };
   }
 

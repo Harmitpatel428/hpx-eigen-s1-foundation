@@ -174,7 +174,7 @@ describe('completing and reopening', () => {
   it('an automatic move into a finishing status completes; Reopen goes back before the choice, also to Not set', async () => {
     await prisma.componentStatus.update({ where: { id: w.id(13) }, data: { finishes: true } });
     await prisma.componentStatus.update({ where: { id: w.id(12) }, data: { autoNextId: w.id(13) } });
-    await w.choose(12, { leadsTo: w.id(13) });
+    await w.choose(12, { leadsTo: w.id(13), completes: true });
     expect(await w.now()).toEqual({ st: 13, cycle: 1, round: 1, work: 'COMPLETED' });
     await w.act('reopen');
     expect(await w.now()).toEqual({ st: null, cycle: 1, round: 1, work: 'IN_PROGRESS' });
@@ -244,4 +244,48 @@ describe('who may, and when', () => {
     const s = await w.now(), e = await w.events();
     expect(s.st === 1 ? e : [null, ...e]).toHaveLength(1);
   });
+});
+
+describe('what the page showed is no longer so', () => {
+  const shown = async () => { const d = await prisma.componentDeadline.findFirst({ where: { selectionId: w.selA, closedAt: null } }); return { proposedDate: d?.proposedDate ? toKey(d.proposedDate) : null, actualDate: d ? toKey(d.actualDate) : null }; };
+  const setDates = (onlyDates: unknown, to: string, n = 1) => post(assignUrl(w.selA), w.manager.token, { assigneeUserId: to, dates: { proposedDate: day(n), actualDate: day(n + 5) }, onlyDates });
+
+  it('dates saved from an old window never give the component back, nor overwrite newer dates', async () => {
+    const old = await shown();
+    await w.give(-3, w.execB.user.id); // another manager reassigned it
+    await nothingChanges(w, () => setDates(old, w.execA.user.id), 409);
+    expect((await sel(w.selA)).assignedTo).toBe(w.execB.user.id);
+    expect((await setDates(old, w.execB.user.id, 2)).status).toBe(200);
+    await nothingChanges(w, () => setDates(old, w.execB.user.id, 9), 409); // somebody typed dates meanwhile
+    await nothingChanges(w, () => setDates('x', w.execB.user.id), 400);
+  });
+  it('dates can be changed while the person may no longer be given components', async () => {
+    await prisma.userRole.deleteMany({ where: { userId: w.execA.user.id } });
+    expect((await w.give(4)).status).toBeGreaterThanOrEqual(400);
+    expect((await setDates(await shown(), w.execA.user.id, 4)).status).toBe(200);
+    expect((await sel(w.selA)).assignedTo).toBe(w.execA.user.id);
+  });
+  it('a status that began to complete the component is refused until the page says so', async () => {
+    await prisma.componentStatus.update({ where: { id: w.id(5) }, data: { finishes: true } });
+    await nothingChanges(w, () => w.choose(5), 409);
+    expect((await w.choose(5, { completes: true })).status).toBe(200);
+    expect((await sel(w.selA)).processStatus).toBe('COMPLETED');
+  });
+  it('Mark complete from an old window is refused; an old tab without a version still works', async () => {
+    await w.choose(3); const { statusVersion } = await sel(w.selA); await w.choose(4);
+    await nothingChanges(w, () => w.act('complete', w.execA.token, { version: statusVersion }), 409);
+    await nothingChanges(w, () => w.act('complete', w.execA.token, { version: 'x' }), 400);
+    expect((await w.act('complete')).status).toBe(200);
+  });
+  it('another list given while the choice waits: the old status is refused', async () => {
+    const second = await prisma.componentStatusList.create({ data: { tenantId: w.tenantId, name: 'New', statuses: { create: { stage: 'CLAIM', name: 'Paid', displayOrder: 1 } } } });
+    let waiting!: Promise<{ status: number }>;
+    await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "ComponentStatusList" WHERE "tenantId" = ${w.tenantId}::uuid ORDER BY id FOR UPDATE`;
+      waiting = w.choose(3); await new Promise(r => setTimeout(r, 700)); // it now waits for the lists
+      await tx.caseTypeComponent.update({ where: { id: w.compA.id }, data: { statusListId: second.id } });
+    }, { timeout: 10_000 });
+    expect((await waiting).status).toBe(409);
+    expect((await sel(w.selA)).statusId).toBeNull();
+  }, 15_000);
 });

@@ -111,3 +111,21 @@ describe('who may', () => {
     expect(JSON.stringify(await b.get())).not.toContain(a.tenantId);
   });
 });
+
+it('a component that is off, or of an archived case type, is still shown while it has its own list or work', async () => {
+  const c = await firm();
+  await prisma.caseTypeComponent.update({ where: { id: c.compA.id }, data: { isActive: false } });
+  await prisma.docCasePolicyComponent.updateMany({ where: { componentId: c.compB.id }, data: { deletedAt: new Date() } });
+  await prisma.caseTypeComponent.update({ where: { id: c.compB.id }, data: { isActive: false } });
+  expect((await c.get()).components).toEqual([expect.objectContaining({ id: c.compA.id, off: true, inWork: 1 })]);
+  const second = await prisma.componentStatusList.create({ data: { tenantId: c.tenantId, name: 'Own' } });
+  await prisma.caseTypeComponent.update({ where: { id: c.compB.id }, data: { statusListId: second.id } });
+  expect((await c.get()).components.map((x: { id: string }) => x.id)).toEqual([c.compA.id, c.compB.id]);
+});
+it('an archived status spoils nothing, and an empty next status is refused in words', async () => {
+  const c = await firm();
+  expect((await c.patch(20, { archived: true })).status).toBe(200);
+  expect((await c.patch(14, { finishes: true, autoNextId: null })).status).toBe(200);
+  expect((await c.patch(20, { archived: false })).status).toBe(400); // it would now start a cycle on a status that completes
+  expect((await c.patch(1, { autoNextId: '' })).status).toBe(400);
+});

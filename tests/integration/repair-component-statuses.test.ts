@@ -52,6 +52,7 @@ describe('done by the old release', () => {
     expect(await repairStatuses(prisma, true, w.tenantId)).toEqual(looked);
     const now = await lines(), after = await sel(w.selA), added = now.slice(was.length);
     expect(now.slice(0, was.length)).toEqual(was);
+    expect(await prisma.auditLog.count({ where: { entityId: w.selA, eventType: 'COMPONENT_STATUS_HISTORY_REPAIRED' } })).toBe(1);
     expect(added.map(l => l.kind)).toEqual(kinds);
     expect(added.every(l => l.recordedLater)).toBe(true);
     expect([after.statusId, after.claimCycle, after.statusVersion]).toEqual([then.statusId && ids[then.statusId - 1], then.cycle, row.statusVersion + 1]);
@@ -66,6 +67,13 @@ it('nothing is found after ordinary work of the present release', async () => {
   expect(await repairStatuses(prisma, false, w.tenantId)).toEqual([]);
   await choose(17); await choose(20, 'FINAL'); await act('reopen');
   expect(await repairStatuses(prisma, false, w.tenantId)).toEqual([]);
+});
+
+it('dates changed after the completion do not change how late it was', async () => {
+  await choose(3); await old('IN_PROGRESS', 'COMPLETED'); await new Promise(r => setTimeout(r, 5));
+  expect((await post(assignUrl(w.selA), w.manager.token, { assigneeUserId: w.execA.user.id, dates: { proposedDate: day(8), actualDate: day(9) } })).status).toBe(200);
+  await repairStatuses(prisma, true, w.tenantId);
+  expect((await lines()).at(-1)).toMatchObject({ kind: 'COMPLETED', daysLate: 3, recordedLater: true });
 });
 
 it('what it cannot explain goes to a person, and is left alone', async () => {

@@ -24,7 +24,7 @@ export function createStatusListsRouter(prisma: PrismaClient): Router {
       try { res.json({ success: true, data: await run(ctxOf(req), req, (req.body ?? {}) as Record<string, unknown>) }); } catch (e) { next(e); }
     });
 
-  const autoNext = (body: Record<string, unknown>) => (body.autoNextId ? { ...body, autoNextId: uuid(body.autoNextId) } : body);
+  const autoNext = (body: Record<string, unknown>) => (body.autoNextId != null ? { ...body, autoNextId: uuid(body.autoNextId) } : body);
   add('get', '/', ctx => service.setup(ctx));
   add('post', '/lists', (ctx, _req, body) => service.createList(ctx, body));
   add('patch', '/lists/:listId', (ctx, req, body) => service.updateList(ctx, uuid(req.params.listId), body));

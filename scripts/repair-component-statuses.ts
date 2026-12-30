@@ -9,11 +9,20 @@
  * A second run finds nothing.
  */
 import { Prisma, PrismaClient } from '@prisma/client';
+import { AuditService } from '../src/services/audit.service';
 import { addStatusHistory, beforeCompletion, EventLine, openDates, resultOf } from '../src/services/component-status.service';
 
 type Tx = Prisma.TransactionClient;
 type Found = { selectionId: string; lines: EventLine[]; at: Date; actor: string; data: { statusId?: string | null; claimCycle?: number } };
 export type Repair = { selectionId: string; caseId: string; does: string[] } | { selectionId: string; caseId: string; person: string };
+
+/** The dates as they were on that day: a change made after it says what stood there before. */
+async function datesThen(tx: Tx, tenantId: string, selectionId: string, round: number, at: Date) {
+  const next = await tx.componentDeadlineEvent.findFirst({ where: { tenantId, selectionId, round, createdAt: { gt: at }, kind: { in: ['DATED', 'PROPOSED_CHANGED', 'ACTUAL_CHANGED'] } }, orderBy: { createdAt: 'asc' } });
+  if (!next) return openDates(tx, tenantId, selectionId);
+  const { before } = next.payload as { before?: { actualDate: string; proposedDate: string | null } };
+  return before ? { actualDate: new Date(before.actualDate), proposedDate: before.proposedDate ? new Date(before.proposedDate) : null } : null;
+}
 
 /** What the history lacks of one component; null when nothing. Text: a person has to look. */
 async function missing(tx: Tx, tenantId: string, id: string): Promise<Found | string | null> {
@@ -45,7 +54,7 @@ async function missing(tx: Tx, tenantId: string, id: string): Promise<Found | st
   }
   if (state === 'open' && s.processStatus === 'COMPLETED') {
     if (!s.statusChangedAt) return 'It is completed, but no day is on record.';
-    lines.push({ kind: 'COMPLETED', ...base, to: status, ...resultOf(await openDates(tx, tenantId, id), s.statusChangedAt) });
+    lines.push({ kind: 'COMPLETED', ...base, to: status, ...resultOf(await datesThen(tx, tenantId, id, s.round, s.statusChangedAt), s.statusChangedAt) });
   }
   if (!lines.length) return null;
   if (!who) return 'It was moved, but nobody is on record for it.';
@@ -58,7 +67,7 @@ export async function repairStatuses(prisma: PrismaClient, write: boolean, tenan
     where: { ...(tenantId && { tenantId }), deletedAt: null, OR: [{ statusEvents: { some: {} } }, { statusId: { not: null } }, { claimCycle: { not: 1 } }] },
     select: { id: true, tenantId: true, caseId: true }, orderBy: [{ tenantId: 'asc' }, { caseId: 'asc' }, { displayOrder: 'asc' }],
   });
-  const out: Repair[] = [];
+  const out: Repair[] = [], audit = new AuditService(prisma);
   for (const r of rows) {
     await prisma.$transaction(async tx => {
       if (write) await tx.$queryRaw`SELECT id FROM "DocCase" WHERE id = ${r.caseId}::uuid AND "tenantId" = ${r.tenantId}::uuid FOR UPDATE`;
@@ -69,6 +78,7 @@ export async function repairStatuses(prisma: PrismaClient, write: boolean, tenan
       if (write) {
         const { statusVersion } = await tx.docCasePolicyComponent.update({ where: { id: r.id }, data: { ...f.data, statusVersion: { increment: 1 } }, select: { statusVersion: true } });
         await addStatusHistory(tx, { tenantId: r.tenantId, userId: f.actor }, r.id, statusVersion, f.at, f.lines.map(l => ({ ...l, recordedLater: true })));
+        await audit.appendInTx(tx, { tenantId: r.tenantId, actorUserId: f.actor, eventType: 'COMPONENT_STATUS_HISTORY_REPAIRED', entityType: 'DocCasePolicyComponent', entityId: r.id, operation: 'UPDATE', payload: { caseId: r.caseId, selectionId: r.id, added: f.lines.map(l => l.kind), ...f.data } });
       }
       out.push({ ...at, does: f.lines.map(l => l.kind) });
     });

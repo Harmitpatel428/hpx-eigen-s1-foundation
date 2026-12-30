@@ -2,7 +2,8 @@
 -- Adds three empty tables and four columns (empty, or 1 on every row). No existing value changes.
 -- SAFETY-REVIEWED: nothing is emptied or dropped; the word TRUNCATE below is the guard that refuses it.
 -- Takes every lock it needs at once, or none: waiting for one while holding another would make a page that reads both
--- tables fail. Gives up after 5 seconds with nothing changed; it can then be run again.
+-- tables fail. Gives up after 5 seconds with nothing changed. Prisma then still counts it as failed; before the next
+-- deploy, run once: npx prisma migrate resolve --rolled-back 20270101000000_component_statuses
 SET lock_timeout = '5s';
 DO $$ BEGIN
   FOR i IN 1..100 LOOP
@@ -13,7 +14,7 @@ DO $$ BEGIN
     EXCEPTION WHEN lock_not_available THEN PERFORM pg_sleep(0.05); -- leaving this block has let go of what it held
     END;
   END LOOP;
-  RAISE EXCEPTION 'The tables stayed busy for 5 seconds. Nothing was changed; run it again.' USING ERRCODE = 'lock_not_available';
+  RAISE EXCEPTION 'The tables stayed busy for 5 seconds. Nothing was changed. Run: prisma migrate resolve --rolled-back 20270101000000_component_statuses, then deploy again.' USING ERRCODE = 'lock_not_available';
 END $$;
 
 -- AlterTable

@@ -11,7 +11,7 @@ import { toKey } from './case-planning.dates';
 import { assigneeDisplayName, loadComponentAssignees } from '../utils/policy-assignment-shape';
 import { BusinessRuleViolationError, ConflictError, ResourceNotFoundError, ValidationError } from '../types/exceptions';
 
-export type Choice = { statusId: string; version: number; leadsTo: string; end?: 'NEXT' | 'FINAL' };
+export type Choice = { statusId: string; version: number; leadsTo: string; /** The page said that it completes the component. */ completes?: boolean; end?: 'NEXT' | 'FINAL' };
 const key = (d: Date | null | undefined) => (d ? toKey(d) : null);
 
 /** Choosing a status, ending a claim cycle, and undoing a cycle that was started by mistake. */
@@ -25,7 +25,9 @@ export class StatusChangeService {
       const { docCase, cur } = await this.open(tx, ctx, selectionId, viewAll, choice.version);
       // An admin who changes the lists waits until this is saved, and this waits for them.
       await tx.$queryRaw`SELECT id FROM "ComponentStatusList" WHERE "tenantId" = ${ctx.tenantId}::uuid ORDER BY id FOR SHARE`;
-      const lists = await loadStatusLists(tx, ctx.tenantId), list = presentList(lists, cur.component.statusListId);
+      // Which list the component uses is read after the wait: it may have been given another one meanwhile.
+      const { component } = await tx.docCasePolicyComponent.findFirstOrThrow({ where: { id: selectionId, tenantId: ctx.tenantId }, select: { component: { select: { statusListId: true } } } });
+      const lists = await loadStatusLists(tx, ctx.tenantId), list = presentList(lists, component.statusListId);
       const chosen = list?.statuses.find(s => s.id === choice.statusId && !s.archived);
       if (!chosen) {
         if (lists.some(l => l.statuses.some(s => s.id === choice.statusId))) throw new ConflictError(); // archived, or the list was changed meanwhile
@@ -36,7 +38,7 @@ export class StatusChangeService {
       const { path } = pathFrom(list!.statuses, chosen), at = path.findIndex(s => s.startsNextCycle);
       if (at >= 0 && !choice.end) throw new BusinessRuleViolationError('This ends the claim cycle. Confirm that first.');
       const steps = choice.end === 'FINAL' && at >= 0 ? path.slice(0, at + 1) : path, last = steps.at(-1)!;
-      if ((at < 0 && choice.end) || last.id !== choice.leadsTo) throw new ConflictError(); // it leads somewhere else than the screen said
+      if ((at < 0 && choice.end) || last.id !== choice.leadsTo || last.finishes !== !!choice.completes) throw new ConflictError(); // it leads somewhere else than the screen said
 
       const now = new Date(), dates = await openDates(tx, ctx.tenantId, selectionId), version = cur.statusVersion + 1, lines: EventLine[] = [];
       let { claimCycle, round } = cur;
@@ -152,7 +154,7 @@ export class StatusChangeService {
 
 export function readChoice(body: Record<string, unknown>, uuid: (v: unknown, message: string) => string): Choice {
   if (body.end !== undefined && body.end !== 'NEXT' && body.end !== 'FINAL') throw new ValidationError('end must be NEXT or FINAL.');
-  return { statusId: uuid(body.statusId, 'Choose a status.'), version: readVersion(body.version), leadsTo: uuid(body.leadsTo, 'leadsTo must be a status.'), end: body.end };
+  return { statusId: uuid(body.statusId, 'Choose a status.'), version: readVersion(body.version), leadsTo: uuid(body.leadsTo, 'leadsTo must be a status.'), completes: body.completes === true, end: body.end };
 }
 export function readVersion(v: unknown): number {
   if (!Number.isInteger(v)) throw new ValidationError('version must be a whole number.');
