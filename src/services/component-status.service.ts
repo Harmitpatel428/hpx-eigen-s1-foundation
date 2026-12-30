@@ -86,7 +86,7 @@ export const resultOf = (dates: Dates, now: Date) => {
 };
 
 export type EventLine = {
-  kind: EventKind; claimCycle: number; round: number; from?: Named; to?: Named; reason?: string; reversesEventId?: string;
+  kind: EventKind; claimCycle: number; round: number; from?: Named; to?: Named; reason?: string; reversesEventId?: string; recordedLater?: true;
 } & Partial<ReturnType<typeof resultOf>>;
 
 /** The lines of one change, in order. They share its version, so they can be told apart from every other change. */
@@ -110,8 +110,8 @@ export async function moveProcess(
     data: { processStatus: to, statusChangedAt: now },
   });
   if (!upd.count) return 0;
-  await tx.docCaseEvent.create({
-    data: { tenantId: ctx.tenantId, caseId, eventType: DocEventType.PROCESS_COMPONENT_STATUS_CHANGED, actorUserId: ctx.userId, payload: { selectionId, from, to, action } },
+  await tx.docCaseEvent.create({ // the one moment of this change, on every record of it: repair-component-statuses.ts tells changes apart by it
+    data: { tenantId: ctx.tenantId, caseId, eventType: DocEventType.PROCESS_COMPONENT_STATUS_CHANGED, actorUserId: ctx.userId, payload: { selectionId, from, to, action }, createdAt: now },
   });
   await audit.appendInTx(tx, {
     tenantId: ctx.tenantId, actorUserId: ctx.userId, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED', entityType: 'DocCasePolicyComponent', entityId: selectionId,
