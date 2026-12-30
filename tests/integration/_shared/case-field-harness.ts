@@ -1,7 +1,7 @@
 /**
  * Shared integration harness for the Case Field Catalog suites.
  * Mirrors crm-settings-case-engine.test.ts: real Postgres, inline fixtures,
- * role grant + invalidatePermissionCache. Requires seeded permissions
+ * role grant. Requires seeded permissions
  * (integration-bootstrap.js runs seed-permissions.ts).
  */
 import * as crypto from 'crypto';
@@ -129,7 +129,6 @@ export async function provisionTenant(
   const view = await grant(prisma, tenantId, [viewPerm]);
   const none = await grant(prisma, tenantId, []);
 
-  await permissionService.invalidatePermissionCache(tenantId);
   return { tenantId, deptId: dept.id, manage, view, none };
 }
 

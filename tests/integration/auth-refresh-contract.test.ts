@@ -9,7 +9,7 @@
  *  - refresh is non-rotating → 5 concurrent refreshes all succeed, hash unchanged
  *  - rate-limit trip maps to 429
  *
- * The test env runs Redis-free (tests/setup-env.js sets REDIS_URL=''), so the real
+ * The limiter is not what this file is about, so the real
  * fail-closed checkRefreshAttempts would deny every call. Per the existing
  * firm-upload-rate-limit precedent we mock ONLY that limiter: resolve for the
  * success paths, reject with RateLimitExceededError for the trip test.

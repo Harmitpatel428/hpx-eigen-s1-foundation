@@ -9,14 +9,6 @@ import { PrismaClient, ScopeType } from '@prisma/client';
 import { PermissionService } from '../../src/services/permission.service';
 import type { Person, World } from '../helpers/world';
 
-/** A Redis that remembers everything it was told and never hears that a role has changed. */
-const remembered = new Map<string, string>();
-jest.mock('../../src/redis', () => ({
-  ...(jest.requireActual('../../src/redis') as object),
-  redisGet: async (key: string) => remembered.get(key) ?? null,
-  redisSet: async (key: string, value: string) => { remembered.set(key, value); },
-  redisIncr: async () => null,
-}));
 
 let w: World, a: { id: string }, b: { id: string }, owner: Person;
 beforeAll(async () => {
@@ -82,17 +74,16 @@ describe('the answer itself', () => {
     expect(await service.getPermissionManifest(randomUUID(), a.id)).toEqual({});
   });
 
-  it('takes one question, and not one to Redis', async () => {
+  it('takes one question', async () => {
     let questions = 0;
     const db = new PrismaClient({ log: [{ emit: 'event', level: 'query' }] });
     db.$on('query', ({ query }) => { if (/^\s*SELECT/i.test(query)) questions++; });
     const person = await w.staff(a, ['lead:view']);
     await db.$connect();
-    questions = 0; remembered.clear();
+    questions = 0;
     await new PermissionService(db).getPermissionManifest(person.id, a.id);
     await new Promise((done) => setTimeout(done, 50));
     expect(questions).toBe(1);
-    expect(remembered.size).toBe(0);
     await db.$disconnect();
   });
 });

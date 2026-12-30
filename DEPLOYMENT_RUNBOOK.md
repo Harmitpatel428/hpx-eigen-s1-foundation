@@ -1,5 +1,8 @@
 # DEPLOYMENT RUNBOOK — Security Audit Release (Phases 1–3)
 
+> Since 30/12/2026 there is no Redis: permissions are read from the database at every request. Skip every step below that
+> mentions `perm_version`, `redis-cli` or `invalidatePermissionCache`.
+
 Covers the backend (`hpx-eigen-s1-foundation`) + frontend (`hpx-eigen-frontend`) security-audit release:
 capability-based Documentation pool, tenant/owner scope enforcement on lead reads + subresources,
 atomic (TOCTOU-free) scope gates on mutations, auth/portal/invite/guard hardening, and dependency fixes.
@@ -14,7 +17,7 @@ Execute top-to-bottom. Do each step in staging first.
 |-----|----------|-------|-----|
 | `TRUST_PROXY_HOPS` | **YES (prod)** | Integer = number of trusted proxy hops in front of the app (e.g. `1` behind a single Render/Vercel/ELB load balancer). | Express `app.set('trust proxy', N)`. Portal `/verify` lockout, invite/refresh IP limits, and audit IPs now key on `req.ip`. **If unset, it defaults to `false` and every client appears as the load-balancer IP → the portal brute-force lockout collapses to one shared bucket.** Set it to the REAL hop count; too high re-introduces `X-Forwarded-For` spoofing, too low collapses buckets. |
 | `DATABASE_URL` | YES | Pooled host for the app (Neon pooled, `pgbouncer=true`); `migrate deploy` uses the DIRECT host. | Existing. |
-| `JWT_SECRET`, `REDIS_URL`, `SENTRY_DSN` | YES/as-configured | — | Existing. |
+| `JWT_SECRET`, `SENTRY_DSN` | YES/as-configured | — | Existing. |
 | `VIRUS_SCAN_ENABLED` | prod: `true` | — | Existing; uploads fail-closed when the scanner is provisioned. |
 | `FIRM_UPLOAD_URL_CAP_PER_HOUR` | optional | default 100 | Existing. |
 | `SEED_ADMIN_EMAILS` | seed-time only | comma-list | Assigns Organization Admin during seed; omit to skip user-role assignment. |

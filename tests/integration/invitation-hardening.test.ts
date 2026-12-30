@@ -334,7 +334,7 @@ describe('Invitation Hardening', () => {
   });
 
   // G: Actor rate limit after 10 invites in the same hour → 429
-  // Redis not available in CI — validate that the route correctly propagates RateLimitExceededError.
+  // Validate that the route correctly propagates RateLimitExceededError.
   it('G: route correctly propagates 429 when checkInviteCreation throws RateLimitExceededError', async () => {
     mockRateLimit.checkInviteCreation.mockRejectedValueOnce(new RateLimitExceededError());
 

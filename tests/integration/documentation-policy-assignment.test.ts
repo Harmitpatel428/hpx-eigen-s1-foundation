@@ -15,11 +15,9 @@ import { PrismaClient, ScopeType, UserStatus, DocCaseStatus } from '@prisma/clie
 
 import { createCaseTypesRouter, createCaseTypeAssignmentRouter } from '../../src/routes/case-types.router';
 import { DocumentationService } from '../../src/services/documentation.service';
-import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
-const permissionService = new PermissionService(prisma);
 const docService = new DocumentationService(prisma);
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
 const uid = () => crypto.randomUUID();
@@ -116,7 +114,6 @@ beforeAll(async () => {
   noEdit = await grant(tenantId, ['case-type:view', 'doc:view', 'doc:case:view-all']);
   disabledMgr = await grant(disabledTenantId, ['case-type:view', 'case-type:manage', 'doc:edit', 'doc:view', 'doc:case:view-all']);
   otherMgr = await grant(otherTenantId, ['case-type:view', 'case-type:manage', 'case-type:publish', 'doc:edit', 'doc:view', 'doc:case:view-all']);
-  await Promise.all(tracked.map((t) => permissionService.invalidatePermissionCache(t)));
   server = http.createServer(makeApp());
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   baseUrl = `http://127.0.0.1:${(server.address() as any).port}`;

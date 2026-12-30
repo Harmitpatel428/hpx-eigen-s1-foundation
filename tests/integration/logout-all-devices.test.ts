@@ -4,7 +4,7 @@
  * The Session row is the gate (authMiddleware re-reads it on every request, refresh
  * requires CREATED|ACTIVE), so flipping every row to INVALIDATED must kill every access
  * and refresh token of the user — and nobody else's. Only checkRefreshAttempts is mocked
- * (test env is Redis-free; the real limiter is fail-closed), same as auth-refresh-contract.
+ * (not what this file is about), same as auth-refresh-contract.
  */
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, beforeEach, expect } from '@jest/globals';

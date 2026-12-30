@@ -8,7 +8,6 @@
  *   2. For each tenant: upserts Organization Admin role with all permissions
  *   3. Assigns Organization Admin to users listed in SEED_ADMIN_EMAILS (comma-separated)
  *   4. Creates the preset roles a tenant lacks (existing roles are never changed)
- *   5. Invalidates Redis permission cache
  *
  * What this does NOT do:
  *   - Does NOT assign Organization Admin to every user in the database
@@ -25,7 +24,6 @@
 import 'dotenv/config';
 import { PrismaClient, ScopeType } from '@prisma/client';
 import { PermissionService } from '../src/services/permission.service';
-import { redisClose } from '../src/redis';
 import { PERMISSION_COPY, missingPermissionCopy, permissionsOutsideCatalog } from './permission-copy';
 import { PRESET_ROLES, createPresetRoles } from '../src/domain/preset-roles';
 
@@ -232,9 +230,6 @@ async function main(): Promise<void> {
         });
       }
     }
-
-    // Invalidate Redis cache for this tenant
-    await permissionService.invalidatePermissionCache(tenant.id);
   }
   console.info(`✓ Organization Admin role configured for ${tenants.length} tenant(s)`);
 
@@ -345,7 +340,6 @@ async function main(): Promise<void> {
       create: { userId: user.id, roleId: adminRole.id, scopeType: ScopeType.ORGANIZATION },
       update: { scopeType: ScopeType.ORGANIZATION },
     });
-    await permissionService.invalidatePermissionCache(user.tenantId);
     assignedCount++;
     console.info(`  ✓ Organization Admin assigned to ${email}`);
   }
@@ -359,8 +353,4 @@ main()
   })
   .finally(async () => {
     await prisma.$disconnect();
-    // Without this, ioredis (lazyConnect) keeps the event loop alive once
-    // invalidatePermissionCache touches it, hanging the deploy when
-    // REDIS_URL is set (prod). See docs/DEPLOYMENT.md.
-    await redisClose();
   });

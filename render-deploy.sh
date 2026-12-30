@@ -19,8 +19,7 @@ fi
 echo "📦 Generating Prisma Client..."
 npx prisma generate
 
-# 2. Run pending migrations, then seed permissions (Redis cache invalidation
-#    for permission slugs granted by raw-SQL migrations — see docs/DEPLOYMENT.md)
+# 2. Run pending migrations, then seed permissions (see docs/DEPLOYMENT.md)
 echo "🗄️  Running database migrations + permission seed..."
 npm run deploy:db
 

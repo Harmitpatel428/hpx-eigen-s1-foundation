@@ -47,7 +47,7 @@ function makeTestApp() {
 
 function uid() { return crypto.randomUUID(); }
 
-// Spoofed unique client IP per request so Redis-backed per-IP rate limiters
+// Spoofed unique client IP per request so per-IP rate limiters
 // don't bleed quota between suites sharing 127.0.0.1.
 const ipSeq = { n: crypto.randomBytes(2).readUInt16BE(0) };
 function testIp(): string {

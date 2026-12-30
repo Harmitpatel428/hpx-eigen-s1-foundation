@@ -14,11 +14,9 @@ import express, { Request, Response, NextFunction } from 'express';
 import { PrismaClient, ScopeType, UserStatus, CaseFieldStatus, CaseFieldType } from '@prisma/client';
 
 import { createCaseFieldValuesRouter } from '../../src/routes/case-field-values.router';
-import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
-const permissionService = new PermissionService(prisma);
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
 const uid = () => crypto.randomUUID();
 
@@ -125,7 +123,6 @@ beforeAll(async () => {
     conditionFieldId: condField.id, conditionOperator: 'IS_NOT_EMPTY', targetFieldId: targetField.id,
   }});
 
-  await Promise.all([tenantId, otherTenantId, disabledTenantId].map((t) => permissionService.invalidatePermissionCache(t)));
   const started = makeApp();
   server = http.createServer(started);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));

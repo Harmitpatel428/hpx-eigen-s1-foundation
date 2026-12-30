@@ -40,7 +40,7 @@ function makeTestApp() {
   return app;
 }
 
-// Spoofed unique client IP per request. With REDIS_URL set, the Redis-backed
+// Spoofed unique client IP per request. The
 // per-IP rate limiters (import:ip:* — 20/hr) are shared by every suite through
 // 127.0.0.1 and persist across runs; trust proxy + X-Forwarded-For gives each
 // suite its own buckets so suites don't exhaust each other's quota.

@@ -69,8 +69,6 @@ beforeAll(async () => {
   const off = await provisionTenant(prisma, permissionService, { engineEnabled: false });
   tracked.push(off.tenantId);
   disabledTok = await actor(off.tenantId, ['doc:view', 'case-timeline:view']);
-  await permissionService.invalidatePermissionCache(t.tenantId);
-  await permissionService.invalidatePermissionCache(off.tenantId);
 
   // Tenant stages: intake OVERDUE x2, AT_RISK x1; review OVERDUE x1; 3 on time, 1 late; deleted case's OVERDUE excluded.
   const c1 = await mkCase(t.tenantId, [['intake', 'OVERDUE'], ['review', 'COMPLETED_ON_TIME']]);

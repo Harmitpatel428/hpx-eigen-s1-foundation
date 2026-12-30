@@ -18,7 +18,7 @@ import * as jwt from 'jsonwebtoken';
 import { Readable } from 'stream';
 import express, { Request, Response, NextFunction } from 'express';
 
-// The real limiter stays the default (REDIS_URL='' in tests -> fail-open); individual tests override it
+// The real limiter stays the default (300 an hour, counted in the database); individual tests override it
 // with mockImplementationOnce to make its latency or verdict observable.
 jest.mock('../../src/services/auth/RateLimitService', () => {
   const actual = jest.requireActual('../../src/services/auth/RateLimitService');

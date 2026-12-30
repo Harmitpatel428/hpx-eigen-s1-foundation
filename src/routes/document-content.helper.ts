@@ -132,7 +132,7 @@ export function mapR2Error(err: unknown): AppException {
  * Denials and failures are NEVER routed through here \u2014 only grants.
  *
  * ponytail: per-process Map, so N app instances yield up to N grant rows per window; bounded and
- * swept so a long-lived process cannot leak. Move to Redis if cross-instance exactness is ever needed.
+ * swept so a long-lived process cannot leak. Move to the database if cross-instance exactness is ever needed.
  */
 const GRANT_WINDOW_MS = 60_000;
 const GRANT_MAX_ENTRIES = 5_000;

@@ -1,5 +1,8 @@
 # Process Department (Phase 0 → 1e) — Consolidated Deploy Runbook
 
+> Since 30/12/2026 there is no Redis: permissions are read from the database at every request. Skip every step below that
+> mentions `perm_version`, `redis-cli` or `invalidatePermissionCache`.
+
 **Target SHAs:** backend `505554c`, frontend `3c209e9` (`origin/main`). If HEAD has moved past
 these, this runbook may be stale — re-verify the migration list before deploying.
 

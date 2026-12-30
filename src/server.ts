@@ -6,7 +6,6 @@ import { forgetOldTries } from './services/auth/RateLimitService';
 import { codesAreOn } from './services/auth/device';
 import { logger } from './utils/logger';
 import { prisma } from './db';
-import { redisClose } from './redis';
 import { RecycleBinCleanupService } from './services/recycle-bin-cleanup.service';
 import { expirePendingMandates, sweepStaleStagingObjects } from './workers/mandate-expiry.worker';
 import { runSlaSweep } from './workers/sla.worker';
@@ -123,7 +122,6 @@ const shutdown = async (signal: string) => {
   server.close(async () => {
     try {
       await prisma.$disconnect();
-      await redisClose();
     } finally {
       process.exit(0);
     }

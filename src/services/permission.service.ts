@@ -5,7 +5,6 @@
  * 218 ms away on every request, and a right taken away while it was out of reach worked again when it came back.
  */
 import { PrismaClient } from '@prisma/client';
-import { redisIncr, redisKeys } from '../redis';
 import { AuthorizationDecision } from '../types/authorization';
 import { AuthorizationError } from '../types/exceptions';
 
@@ -20,19 +19,7 @@ export class PermissionService {
     return this.buildManifestFromDB(userId, tenantId);
   }
 
-  /**
-   * This release remembers nothing, but the one before it does: while both run during a deploy, and after a rollback,
-   * it must not go on with rights from before a change. Goes together with Redis.
-   */
-  async invalidatePermissionCache(tenantId: string): Promise<void> {
-    const key = redisKeys.permVersion(tenantId);
-    const result = await redisIncr(key);
-    if (result === null) {
-      process.stderr.write(`[PermissionService] Cache invalidation skipped for key ${key} — Redis unavailable.\n`);
-    }
-  }
-
-  /** No privilege escalation: nobody hands out a permission they don't hold. Reads the DB, not the cache. */
+  /** No privilege escalation: nobody hands out a permission they don't hold. */
   async assertCanGrant(actorUserId: string, tenantId: string, slugs: string[]): Promise<void> {
     const held = await this.buildManifestFromDB(actorUserId, tenantId);
     if (slugs.some(slug => !(slug in held))) throw new AuthorizationError();

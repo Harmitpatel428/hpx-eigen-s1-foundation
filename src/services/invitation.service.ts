@@ -292,8 +292,6 @@ export class InvitationService {
 
       return { userId: user.id, tenantId: inv.tenantId, roleId: inv.roleId, invitationId: inv.id };
     });
-    // A role was assigned: converge cached permission manifests like every other role write.
-    await new PermissionService(this.prisma).invalidatePermissionCache(accepted.tenantId);
     return accepted;
   }
 

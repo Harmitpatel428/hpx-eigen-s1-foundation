@@ -22,8 +22,7 @@ services:
     healthCheckPath: /health      # unauthenticated, DB-free 200 — zero-downtime deploy gate
     buildCommand: npm ci && npm run build
     # startCommand is idempotent + multi-instance safe — see docs/deploy-native.md.
-    # deploy:db = migrate deploy && permission seed (Redis cache invalidation
-    # for raw-SQL permission migrations — see docs/DEPLOYMENT.md).
+    # deploy:db = migrate deploy && permission seed (see docs/DEPLOYMENT.md).
     startCommand: npm run deploy:db && node dist/src/server.js
     envVars:
       - key: NODE_ENV
@@ -41,8 +40,6 @@ services:
         sync: false
       - key: WEBHOOK_SECRET
         sync: false
-      - key: REDIS_URL
-        sync: false               # permission cache; graceful DB fallback if absent
       - key: R2_ACCOUNT_ID
         sync: false
       - key: R2_ACCESS_KEY_ID

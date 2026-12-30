@@ -27,7 +27,4 @@ ORDER BY r.name, ur."scopeType";
 --   AND r.name IN ('Sales Executive' /*, ... confirmed OWN-scoped roles only */)
 --   AND ur."scopeType" <> 'OWN';
 
--- After ANY scopeType change, invalidate the permission cache. perm_version is PER TENANT
--- (Redis key: tenant:{tenantId}:perm_version — integer, INCR to invalidate). Bump every tenant:
---   psql -At -c 'SELECT id FROM "Tenant"' "$PROD_DATABASE_URL" \
---     | while read -r t; do redis-cli -u "$PROD_REDIS_URL" INCR "tenant:$t:perm_version"; done
+-- A scopeType change counts at the next request; nothing has to be told.

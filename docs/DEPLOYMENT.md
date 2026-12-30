@@ -1,4 +1,4 @@
-# Deployment runbook — database migration + permission cache
+# Deployment runbook — database migration + permission seed
 
 > Base deploy: see [`docs/deploy.md`](deploy.md) (Docker/ClamAV path, currently
 > the rollback path) and [`docs/deploy-native.md`](deploy-native.md) (the live
@@ -23,33 +23,20 @@
 "deploy:db": "npx prisma migrate deploy && npm run prisma:seed-permissions"
 ```
 
-> **Since 30/12/2026** the server reads permissions from the database at every request, so a new grant counts at once.
-> The delay described in (b) and (c) only applies to a release from before that date, for example after a rollback. The
-> seed stays mandatory: it hands new permissions to every Organization Admin.
-
 ## (b) Why step 3 is mandatory
 
-Some migrations grant permissions via raw SQL (`INSERT INTO "Permission"` /
-`"RolePermission"` rows) instead of going through the seed script. Raw-SQL
-inserts do **not** bump the Redis `perm_version` key that the permission
-cache is keyed on. `prisma/seed-permissions.ts` is what actually calls
-`invalidatePermissionCache` per tenant (see the two call sites in that file,
-once for the tenant loop and once per admin-email assignment). Skipping the
-seed after such a migration means:
+The seed hands every new permission to the Organization Admin of every firm. A migration that adds a permission does
+not do that by itself, so without the seed those admins get **403** on the new routes.
 
-- Cached permission manifests (Redis TTL 3600s) keep serving the **old**
-  permission set.
-- Newly granted slugs are invisible to already-cached sessions.
-- Organization Admins get **403** on newly gated routes for up to 3600s after
-  the migration lands, even though the DB rows are correct.
+The server reads permissions from the database at every request (since 30/12/2026), so a grant counts at once and
+there is no cache to clear. Only a rollback to `9a1bd48` or older needs Redis and `REDIS_URL` again.
 
 ## (c) Rule
 
 Every future migration that inserts `Permission` / `RolePermission` rows via
 raw SQL **must** be followed by the permission seed (`npm run
 prisma:seed-permissions`, or `npm run deploy:db` if migrations haven't run
-yet) in the same deploy. Do not rely on the Redis TTL to "catch up" — that's
-a silent up-to-60-minute outage for admins on the new capability.
+yet) in the same deploy.
 
 ## (d) Verification
 
@@ -191,10 +178,7 @@ dist/src/server.js` never runs).
 
 `tsx` (the seed's TS runner) is now a declared `devDependency` and
 `prisma:seed-permissions` invokes the local `node_modules/.bin/tsx` binary
-directly (no `npx` registry fetch at boot). The seed also now closes the
-Redis client (`redisClose()`) in its `finally`, alongside `prisma.$disconnect()`
-— without this, the deploy would hang. See the `finally` block in
-`prisma/seed-permissions.ts` for the underlying ioredis mechanism.
+directly (no `npx` registry fetch at boot).
 
 The manual sequence in (a)–(c) above remains the documented fallback for any
 environment outside Render's three entry points (e.g. a bare VM or a manual

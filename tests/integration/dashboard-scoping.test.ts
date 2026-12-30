@@ -94,7 +94,6 @@ describe('GET /documentation/dashboard — scoping', () => {
     // process:assignable — a Process assignee holds the assignee-pool marker (as the Process Executive preset does)
     const exec  = await mkActor(tenantId, ['doc:view', 'process:assignable']);
     const other = await mkActor(tenantId, ['doc:view']);
-    await permSvc.invalidatePermissionCache(tenantId);
 
     // 2 cases owned by exec (assignedTo), 1 by processAssignedTo, 1 by lead.ownerId, 3 outside exec scope
     await mkCase(tenantId, { assignedTo: exec.id });
@@ -125,7 +124,6 @@ describe('GET /documentation/dashboard — scoping', () => {
     tenantIds.push(tid2);
     await prisma.tenant.create({ data: { id: tid2, name: `DST2-${tid2.slice(0, 8)}` } });
     const foreignActor = await mkActor(tid2, ['doc:view', 'doc:case:view-all']);
-    await permSvc.invalidatePermissionCache(tid2);
 
     // tenantId check is embedded in the JWT — foreign token hits backend scoped to tid2
     // The dashboard returns their own tenant's data (0 cases), not tenantId's
@@ -143,7 +141,6 @@ describe('GET /documentation/dashboard — scoping', () => {
     const admin = await mkActor(tenantId, ['doc:view', 'doc:case:view-all']);
     const exec  = await mkActor(tenantId, ['doc:view']);
     const peer  = await mkActor(tenantId, ['doc:view']);
-    await permSvc.invalidatePermissionCache(tenantId);
 
     const caseId = await mkCase(tenantId, { assignedTo: exec.id });
 
@@ -174,7 +171,6 @@ describe('GET /documentation/dashboard — scoping', () => {
 
     const mgr  = await mkActor(tenantId, ['doc:view', 'doc:case:view-all']);
     const exec = await mkActor(tenantId, ['doc:view']);
-    await permSvc.invalidatePermissionCache(tenantId);
 
     await mkCase(tenantId, { assignedTo: exec.id });
     await mkCase(tenantId, { assignedTo: exec.id });
@@ -197,7 +193,6 @@ describe('GET /documentation/dashboard — scoping', () => {
     const admin = await mkActor(tenantId, ['doc:view', 'doc:case:view-all']);
     const exec  = await mkActor(tenantId, ['doc:view']);
     const other = await mkActor(tenantId, ['doc:view']);
-    await permSvc.invalidatePermissionCache(tenantId);
 
     const mine   = await mkCase(tenantId, { assignedTo: exec.id });
     const viaOwn = await mkCase(tenantId, { ownerId: exec.id });
@@ -235,7 +230,6 @@ describe('GET /documentation/dashboard — scoping', () => {
     await prisma.tenant.create({ data: { id: tenantId, name: `DST5-${tenantId.slice(0, 8)}` } });
     const admin = await mkActor(tenantId, ['doc:view', 'doc:case:view-all']);
     const exec  = await mkActor(tenantId, ['doc:view', 'process:assignable']);
-    await permSvc.invalidatePermissionCache(tenantId);
     const type = await prisma.caseType.create({ data: { tenantId, key: 'kpi', name: 'KPI' } });
 
     const mine = [{ assignedTo: exec.id }, { processAssignedTo: exec.id }, { ownerId: exec.id }, { ownerId: exec.id, processAssignedTo: exec.id }]; // the last one twice over, counted once

@@ -15,12 +15,10 @@ import * as jwt from 'jsonwebtoken';
 import express, { Request, Response, NextFunction } from 'express';
 
 import { createCrmSettingsRouter } from '../../src/routes/crm-settings.router';
-import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 import { CASE_ENGINE_MANAGE_SLUG, ENGINE_PERMISSION_SLUGS } from './_shared/engine-permission-slugs';
 
 const prisma = new PrismaClient();
-const permissionService = new PermissionService(prisma);
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
 
 let server: http.Server;
@@ -134,11 +132,6 @@ beforeAll(async () => {
   await prisma.rolePermission.create({ data: { roleId: roleC.id, permissionId: engineManagePermId } });
   await prisma.userRole.create({ data: { userId: uC.id, roleId: roleC.id, scopeType: ScopeType.ORGANIZATION } });
 
-  await Promise.all([
-    permissionService.invalidatePermissionCache(tenantA),
-    permissionService.invalidatePermissionCache(tenantB),
-    permissionService.invalidatePermissionCache(tenantC),
-  ]);
 
   const [tokA, tokLimited, tokB, tokC] = await Promise.all([
     makeSession(uA.id, tenantA),

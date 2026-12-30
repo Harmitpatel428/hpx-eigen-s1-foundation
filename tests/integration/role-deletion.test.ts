@@ -29,11 +29,9 @@ import * as jwt from 'jsonwebtoken';
 import express, { Request, Response, NextFunction } from 'express';
 
 import { createRolesRouter } from '../../src/routes/roles.router';
-import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
-const permissionService = new PermissionService(prisma);
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
 
 let server: http.Server;
@@ -153,7 +151,6 @@ async function makeIsolatedTenant() {
     data: { userId: admin.id, roleId: adminRole.id, scopeType: ScopeType.ORGANIZATION },
   });
   const token = await makeSession(admin.id, tenantId);
-  await permissionService.invalidatePermissionCache(tenantId);
   return { tenantId, adminId: admin.id, adminRoleId: adminRole.id, token };
 }
 
@@ -276,7 +273,6 @@ describe('DELETE /api/v1/roles/:id — Role Deletion', () => {
 
     const limitedUser = await makeUser(tenantId);
     const limitedToken = await makeSession(limitedUser.id, tenantId);
-    await permissionService.invalidatePermissionCache(tenantId);
 
     const role = await prisma.role.create({ data: { tenantId, name: `Target-${uid().slice(0,6)}` } });
 
@@ -324,7 +320,6 @@ describe('DELETE /api/v1/roles/:id — Role Deletion', () => {
     const secondRole = await prisma.role.create({ data: { tenantId, name: `Admin2-${uid().slice(0,6)}` } });
     await prisma.rolePermission.create({ data: { roleId: secondRole.id, permissionId: managePermId } });
     await prisma.userRole.create({ data: { userId: admin!.userId, roleId: secondRole.id, scopeType: ScopeType.ORGANIZATION } });
-    await permissionService.invalidatePermissionCache(tenantId);
 
     // Now deletion should succeed
     const r2 = await api('DELETE', `/api/v1/roles/${adminRoleId}`, { token });
@@ -378,7 +373,6 @@ describe('DELETE /api/v1/roles/:id — Role Deletion', () => {
     await prisma.rolePermission.create({ data: { roleId: viewerRole.id, permissionId: viewPermId } });
     await prisma.userRole.create({ data: { userId: viewer.id, roleId: viewerRole.id, scopeType: ScopeType.OWN } });
     const viewerToken = await makeSession(viewer.id, tenantId);
-    await permissionService.invalidatePermissionCache(tenantId);
 
     // Viewer can GET /roles before deletion
     const before = await api('GET', '/api/v1/roles', { token: viewerToken });

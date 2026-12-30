@@ -19,13 +19,6 @@ module.exports = async function () {
   const { execSync } = require('child_process');
   const childEnv = { ...process.env, DATABASE_URL: process.env.DATABASE_URL };
   delete childEnv.SEED_ADMIN_EMAILS;               // deterministic: skip user assignment
-  // Same fix as tests/setup-env.js (empty string, not delete): globalSetup's own process.env
-  // still carries the real REDIS_URL from .env (setup-env.js's override only runs inside the
-  // Jest test-worker via setupFiles, not here). seed-permissions.ts's `import 'dotenv/config'`
-  // does not overwrite an already-present env var, so this survives. Without it, the child's
-  // ioredis client keeps a reconnect timer alive after main() finishes, the process never exits,
-  // and this execSync (which waits for child exit) hangs forever — no test file ever runs.
-  childEnv.REDIS_URL = '';
 
   // Not run a second time here: db-safety-check() above already ran `prisma migrate deploy`.
   execSync('npx tsx prisma/seed-permissions.ts', { env: childEnv, stdio: 'inherit' });

@@ -49,7 +49,7 @@ export async function isOrganizationAdmin(prisma: PrismaClient, userId: string):
  *
  * For TEAM and DEPARTMENT scopes, this fetches the member user IDs from the DB.
  * These results are NOT cached — they're expected to be small sets in practice
- * (<100 users per team/department). Add a Redis cache here in a future phase
+ * (<100 users per team/department). Add a cache here in a future phase
  * if query profiling identifies this as a hot path.
  *
  * Pass includeManagerId=true only for Lead queries — Lead is the only model with

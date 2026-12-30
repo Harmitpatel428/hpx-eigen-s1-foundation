@@ -55,7 +55,7 @@ Start command: `npx prisma migrate deploy && node dist/src/server.js`
 - Prisma takes a Postgres **advisory lock** around migration application, so if
   the plan is later upgraded to >1 instance, concurrent boots serialize: one
   instance migrates, the others wait then no-op. No double-apply, no race.
-- The server itself holds no local state (sessions in Postgres, cache in Redis,
+- The server itself holds no local state (sessions and counters of tries in Postgres,
   files in R2), so horizontal scaling needs no code change — only a plan bump.
 
 ## Human steps — create the native service

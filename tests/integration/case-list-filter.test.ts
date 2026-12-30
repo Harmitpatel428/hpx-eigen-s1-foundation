@@ -66,7 +66,6 @@ beforeAll(async () => {
   const sid = uid();
   await prisma.session.create({ data: { id: sid, userId: user.id, tenantId: t.tenantId, status: 'ACTIVE', expiresAt: new Date(Date.now() + 3.6e6), ipAddress: '127.0.0.1', refreshTokenHash: crypto.createHash('sha256').update(uid()).digest('hex') } });
   token = jwt.sign({ sessionId: sid, userId: user.id, tenantId: t.tenantId }, process.env.JWT_SECRET ?? 'test-jwt-secret', { expiresIn: '1h' });
-  await permissionService.invalidatePermissionCache(t.tenantId);
 
   textF = await mkField(t.tenantId, t.deptId, CaseFieldType.TEXT);
   numF = await mkField(t.tenantId, t.deptId, CaseFieldType.NUMBER);

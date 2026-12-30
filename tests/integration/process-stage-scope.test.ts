@@ -18,11 +18,9 @@ import { PrismaClient, ScopeType, UserStatus, CaseTypeStatus, DocCaseStatus, Pro
 
 import { createCaseTimelineRouter, createCaseStageActionsRouter } from '../../src/routes/case-timeline.router';
 import { createProcessRouter } from '../../src/routes/process.router';
-import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
-const permissionService = new PermissionService(prisma);
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
 const uid = () => crypto.randomUUID();
 
@@ -69,7 +67,6 @@ beforeAll(async () => {
   manager = await grant(MGR);
   execA = await grant(EXEC);
   execB = await grant(EXEC);
-  await permissionService.invalidatePermissionCache(tenantId);
 
   const type = await prisma.caseType.create({ data: { tenantId, key: `t_${uid().slice(0, 8)}`, name: 'T', status: CaseTypeStatus.ACTIVE }, select: { id: true } });
   await prisma.caseStageTemplate.create({ data: { tenantId, caseTypeId: type.id, key: 'intake', label: 'Intake', sequence: 0, dependsOnPrevious: false } });

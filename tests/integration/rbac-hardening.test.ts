@@ -186,10 +186,6 @@ beforeAll(async () => {
   limitedA = { id: uLimited.id, token: tokLimited };
   adminB   = { id: uB.id,       token: tokB };
 
-  await Promise.all([
-    permissionService.invalidatePermissionCache(tenantA),
-    permissionService.invalidatePermissionCache(tenantB),
-  ]);
 
   // Start HTTP server
   server = http.createServer(makeTestApp());
@@ -278,7 +274,6 @@ describe('Phase 3 — isSystem Role Protection', () => {
       data: { tenantId: tenantA, name: `Sys-${uid().slice(0, 8)}`, isSystem: true },
     });
     sysRoleId = r.id;
-    await permissionService.invalidatePermissionCache(tenantA);
   });
 
   afterAll(async () => {
@@ -498,7 +493,6 @@ describe('Phase 9 — Admin Lockout (isolated tenant)', () => {
       data: { userId: u1.id, roleId: r.id, scopeType: ScopeType.ORGANIZATION },
     });
 
-    await permissionService.invalidatePermissionCache(lockTenant);
     const [tok1, tok2] = await Promise.all([
       makeSession(u1.id, lockTenant),
       makeSession(u2.id, lockTenant),
@@ -522,7 +516,6 @@ describe('Phase 9 — Admin Lockout (isolated tenant)', () => {
     await prisma.userRole.create({
       data: { userId: secondAdmin.id, roleId: lockRole, scopeType: ScopeType.ORGANIZATION },
     });
-    await permissionService.invalidatePermissionCache(lockTenant);
 
     await expect(
       adminLockoutService.withAdminGuard(
@@ -545,7 +538,6 @@ describe('Phase 9 — Admin Lockout (isolated tenant)', () => {
       data: { userId: onlyAdmin.id, roleId: lockRole, scopeType: ScopeType.ORGANIZATION },
     });
     await prisma.userRole.deleteMany({ where: { userId: secondAdmin.id, roleId: lockRole } });
-    await permissionService.invalidatePermissionCache(lockTenant);
   });
 
   it('C: Unassign the last admin from role → 422', async () => {
@@ -633,7 +625,6 @@ describe('Phase 9 — Admin Lockout (isolated tenant)', () => {
         data: { userId: onlyAdmin.id, roleId: lockRole, scopeType: ScopeType.ORGANIZATION },
       });
     }
-    await permissionService.invalidatePermissionCache(lockTenant);
   }, 20_000);
 });
 
@@ -827,17 +818,14 @@ describe('Phase 21 — Permission Cache Invalidation', () => {
     const u = await makeUser(tenantA);
     await prisma.userRole.create({ data: { userId: u.id, roleId: r.id, scopeType: ScopeType.OWN } });
 
-    await permissionService.invalidatePermissionCache(tenantA);
     const m0 = await permissionService.getPermissionManifest(u.id, tenantA);
     expect(m0['lead:create']).toBeUndefined();
 
     await prisma.rolePermission.create({ data: { roleId: r.id, permissionId: leadCreateId } });
-    await permissionService.invalidatePermissionCache(tenantA);
     const m1 = await permissionService.getPermissionManifest(u.id, tenantA);
     expect(m1['lead:create']).toBeTruthy();
 
     await prisma.rolePermission.deleteMany({ where: { roleId: r.id, permissionId: leadCreateId } });
-    await permissionService.invalidatePermissionCache(tenantA);
     const m2 = await permissionService.getPermissionManifest(u.id, tenantA);
     expect(m2['lead:create']).toBeUndefined();
 
@@ -850,7 +838,6 @@ describe('Phase 21 — Permission Cache Invalidation', () => {
     const r = await prisma.role.create({ data: { tenantId: tenantA, name: `APIc-${uid().slice(0, 8)}` } });
     const u = await makeUser(tenantA);
     await prisma.userRole.create({ data: { userId: u.id, roleId: r.id, scopeType: ScopeType.OWN } });
-    await permissionService.invalidatePermissionCache(tenantA);
     const tok = await makeSession(u.id, tenantA);
 
     // No role:view → 403
@@ -858,13 +845,11 @@ describe('Phase 21 — Permission Cache Invalidation', () => {
 
     // Grant role:view + invalidate
     await prisma.rolePermission.create({ data: { roleId: r.id, permissionId: viewPermId } });
-    await permissionService.invalidatePermissionCache(tenantA);
     // Same token → 200
     expect((await api('GET', '/api/v1/roles', { token: tok })).status).toBe(200);
 
     // Revoke + invalidate
     await prisma.rolePermission.deleteMany({ where: { roleId: r.id, permissionId: viewPermId } });
-    await permissionService.invalidatePermissionCache(tenantA);
     // Same token → 403 (no logout required)
     expect((await api('GET', '/api/v1/roles', { token: tok })).status).toBe(403);
 
@@ -882,13 +867,11 @@ describe('Phase 21 — Permission Cache Invalidation', () => {
     await prisma.userRole.create({ data: { userId: u.id, roleId: r.id, scopeType: ScopeType.OWN } });
     await prisma.rolePermission.create({ data: { roleId: r.id, permissionId: leadViewId } });
 
-    await permissionService.invalidatePermissionCache(tenantA);
     const m1 = await permissionService.getPermissionManifest(u.id, tenantA); // primes vN cache
     expect(m1['lead:view']).toBeTruthy();
 
     // Remove perm + bump to vN+1
     await prisma.rolePermission.deleteMany({ where: { roleId: r.id } });
-    await permissionService.invalidatePermissionCache(tenantA);
 
     // Must NOT serve stale vN value
     const m2 = await permissionService.getPermissionManifest(u.id, tenantA);

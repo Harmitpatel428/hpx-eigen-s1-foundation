@@ -1,14 +1,10 @@
 /**
  * M3 firm-upload-url rate limit — wiring + 429-mapping integration test.
  *
- * The test env forces REDIS_URL='' (tests/setup-env.js) so the real
- * checkFirmUploadUrlAttempts always fails OPEN — a naive N+1 HTTP loop can
- * never observe a 429 here. Instead this mocks checkFirmUploadUrlAttempts
- * directly to prove both firm presign endpoints (a) call it with the
+ * tries.test.ts proves the limit itself. This mocks checkFirmUploadUrlAttempts
+ * to prove both firm presign endpoints (a) call it with the
  * authenticated (userId, tenantId) before presigning, and (b) map a thrown
- * RateLimitExceededError to HTTP 429. The cap arithmetic itself (throws
- * after cap / fails open on null) is covered by
- * tests/unit/firm-upload-rate-limit.test.ts.
+ * RateLimitExceededError to HTTP 429.
  */
 import 'dotenv/config';
 import { describe, it, beforeAll, afterAll, expect } from '@jest/globals';

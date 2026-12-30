@@ -16,7 +16,6 @@ import express, { Request, Response, NextFunction } from 'express';
 import { PrismaClient, ScopeType, UserStatus, CaseTypeStatus, CaseStageDurationType } from '@prisma/client';
 
 import { createCaseTimelineRouter, createCaseStageActionsRouter } from '../../src/routes/case-timeline.router';
-import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 import { forecastCase } from '../../src/services/case-forecast.service';
 import { loadPlanningCalendar } from '../../src/services/case-calendar.service';
@@ -24,7 +23,6 @@ import { addWorkingDays, addCalendarDays, toKey } from '../../src/services/case-
 import { dateOnly } from '../../src/services/case-planning.service';
 
 const prisma = new PrismaClient();
-const permissionService = new PermissionService(prisma);
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
 const uid = () => crypto.randomUUID();
 
@@ -119,7 +117,6 @@ beforeAll(async () => {
   otherAdmin = await grant(otherTenantId, ALL);
   disabledAdmin = await grant(disabledTenantId, ALL);
 
-  await Promise.all(tracked.map((t) => permissionService.invalidatePermissionCache(t)));
   server = http.createServer(makeApp());
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   baseUrl = `http://127.0.0.1:${(server.address() as any).port}`;

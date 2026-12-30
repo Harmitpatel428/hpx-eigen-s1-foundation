@@ -17,11 +17,9 @@ import { PrismaClient, ScopeType, UserStatus, CaseFieldStatus, CaseFieldType, Ca
 
 import { createCaseStageTemplatesRouter, createCaseTimelineRouter, createCaseStageActionsRouter } from '../../src/routes/case-timeline.router';
 import { createCaseFieldValuesRouter } from '../../src/routes/case-field-values.router';
-import { PermissionService } from '../../src/services/permission.service';
 import { AppException } from '../../src/types/exceptions';
 
 const prisma = new PrismaClient();
-const permissionService = new PermissionService(prisma);
 const JWT_SECRET = process.env.JWT_SECRET ?? 'test-jwt-secret';
 const uid = () => crypto.randomUUID();
 
@@ -112,7 +110,6 @@ beforeAll(async () => {
   otherAdmin = await grant(otherTenantId, ALL_STAGE_PERMS);
   disabledAdmin = await grant(disabledTenantId, ALL_STAGE_PERMS);
 
-  await Promise.all(tracked.map((t) => permissionService.invalidatePermissionCache(t)));
   server = http.createServer(makeApp());
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   baseUrl = `http://127.0.0.1:${(server.address() as any).port}`;

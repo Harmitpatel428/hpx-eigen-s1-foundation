@@ -137,7 +137,6 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         console.error('[AUDIT_DELIVERY_FAILURE]', { eventType: 'RoleCloned', entityId: result.id, tenantId }, auditErr);
       }
 
-      await permissionService.invalidatePermissionCache(tenantId);
       res.status(201).json(result);
     } catch (err) {
       next(err);
@@ -222,8 +221,6 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         console.error('[AUDIT_DELIVERY_FAILURE]', { eventType: 'RoleUpdated', entityId: req.params.id, tenantId }, auditErr);
       }
 
-      await permissionService.invalidatePermissionCache(tenantId);
-
       res.status(201).json({ message: 'Permission added.' });
     } catch (err) {
       next(err);
@@ -277,8 +274,6 @@ export function createRolesRouter(prisma: PrismaClient): Router {
       } catch (auditErr) {
         console.error('[AUDIT_DELIVERY_FAILURE]', { eventType: 'RoleUpdated', entityId: req.params.id, tenantId }, auditErr);
       }
-
-      await permissionService.invalidatePermissionCache(tenantId);
 
       res.status(204).send();
     } catch (err) {
@@ -380,8 +375,6 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         console.error('[AUDIT_DELIVERY_FAILURE]', { eventType: 'UserRoleAssigned', entityId: `${userId}:${req.params.id}`, tenantId }, auditErr);
       }
 
-      await permissionService.invalidatePermissionCache(tenantId);
-
       res.status(201).json({ message: 'Role assigned.' });
     } catch (err) {
       next(err);
@@ -431,8 +424,6 @@ export function createRolesRouter(prisma: PrismaClient): Router {
       } catch (auditErr) {
         console.error('[AUDIT_DELIVERY_FAILURE]', { eventType: 'UserRoleUnassigned', entityId: `${req.params.userId}:${req.params.id}`, tenantId }, auditErr);
       }
-
-      await permissionService.invalidatePermissionCache(tenantId);
 
       res.status(204).send();
     } catch (err) {
@@ -490,7 +481,6 @@ export function createRolesRouter(prisma: PrismaClient): Router {
         console.error('[AUDIT_DELIVERY_FAILURE]', { eventType: 'RoleDeleted', entityId: roleId, tenantId }, auditErr);
       }
 
-      await permissionService.invalidatePermissionCache(tenantId);
       res.json({ success: true, message: 'Role deleted successfully.' });
     } catch (err) {
       next(err);

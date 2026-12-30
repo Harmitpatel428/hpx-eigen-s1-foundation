@@ -8,7 +8,7 @@
  * ever produced — and nobody else's.
  *
  * Harness mirrors logout-all-devices.test.ts: in-process express app, real fetch, sessions
- * minted directly, and only checkRefreshAttempts mocked (test env is Redis-free and the
+ * minted directly, and only checkRefreshAttempts mocked (the
  * real limiter is fail-closed).
  */
 import 'dotenv/config';
