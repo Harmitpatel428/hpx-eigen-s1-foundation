@@ -127,7 +127,7 @@ describe('with 10,000 clients', () => {
     questions = 0; const { body: { token } } = await open(); const opening = questions;
     questions = 0; const again = await w.call('GET', '/portal/file', { as: { token } }); const asking = questions;
     expect(again.status).toBe(200);
-    // Opening: file, phone, the try, the visit, and what the page shows (6). Asking again: the visit and what the page shows.
-    expect({ opening, asking }).toEqual({ opening: 10, asking: 7 });
+    // Opening: three tries counted and given back (6), file, phone, the try, the visit, and what the page shows (6). Asking again: the visit and what the page shows.
+    expect({ opening, asking }).toEqual({ opening: 16, asking: 7 });
   }, 60_000);
 });
