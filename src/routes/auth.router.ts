@@ -691,7 +691,7 @@ export function createAuthRouter(prisma: PrismaClient): Router {
    * The ScopeType value tells the frontend which scope the user has for each action.
    */
   router.get('/manifest', authMiddleware, (req: Request, res: Response) => {
-    // permissions are already loaded by authMiddleware via Redis/DB
+    // permissions are already loaded by authMiddleware
     const { permissions } = (req as AuthenticatedRequest).user;
     res.json(permissions);
   });

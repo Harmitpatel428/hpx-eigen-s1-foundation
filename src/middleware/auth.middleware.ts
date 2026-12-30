@@ -43,7 +43,7 @@ export const firmIsClosed = (firm: { status: string; isActive: boolean; deletedA
  * On success, attaches to req.user:
  *   - userId, tenantId, sessionId   (from JWT)
  *   - teamId, departmentId          (from User record — needed by buildOwnerFilter)
- *   - permissions                   (compiled manifest from Redis/DB)
+ *   - permissions                   (compiled manifest, read from the database at this request)
  *
  * JWT payload is STATELESS: contains ONLY userId, tenantId, sessionId.
  * Permissions are NEVER embedded in the JWT.

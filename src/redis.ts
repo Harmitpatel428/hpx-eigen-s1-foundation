@@ -75,7 +75,7 @@ function getClient(): Redis | null {
 
   const url = process.env.REDIS_URL;
   if (!url) {
-    process.stderr.write('[Redis] REDIS_URL not set — permission cache disabled, falling back to DB\n');
+    process.stderr.write('[Redis] REDIS_URL not set — tries are counted in memory or not at all\n');
     _unavailable = true;
     return null;
   }

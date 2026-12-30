@@ -23,6 +23,10 @@
 "deploy:db": "npx prisma migrate deploy && npm run prisma:seed-permissions"
 ```
 
+> **Since 30/12/2026** the server reads permissions from the database at every request, so a new grant counts at once.
+> The delay described in (b) and (c) only applies to a release from before that date, for example after a rollback. The
+> seed stays mandatory: it hands new permissions to every Organization Admin.
+
 ## (b) Why step 3 is mandatory
 
 Some migrations grant permissions via raw SQL (`INSERT INTO "Permission"` /
