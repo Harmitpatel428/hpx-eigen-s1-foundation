@@ -15,6 +15,7 @@ import { createDocumentationRouter } from '../../src/routes/documentation.router
 import { createCaseCalendarRouter } from '../../src/routes/case-calendar.router';
 import { createDeadlineSettingsRouter } from '../../src/routes/deadline-settings.router';
 import { createRolesRouter } from '../../src/routes/roles.router';
+import { createStatusListsRouter } from '../../src/routes/status-lists.router';
 import { createUsersRouter } from '../../src/routes/users.router';
 import { AppException } from '../../src/types/exceptions';
 
@@ -83,6 +84,7 @@ export async function startServer() {
   app.use('/api/v1/case-calendar', createCaseCalendarRouter(prisma));
   app.use('/api/v1/settings/deadlines', createDeadlineSettingsRouter(prisma));
   app.use('/api/v1/roles', createRolesRouter(prisma));
+  app.use('/api/v1/component-statuses', createStatusListsRouter(prisma));
   app.use('/api/v1/users', createUsersRouter(prisma));
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppException) { res.status(err.httpStatus).json({ code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) }); return; }
