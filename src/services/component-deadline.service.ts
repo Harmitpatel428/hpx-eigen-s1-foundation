@@ -167,6 +167,8 @@ export async function saveTwoDates(
     entityType: 'DocCase', entityId: docCase.id, payload: { caseId: docCase.id, caseNumber: docCase.caseNumber, components: set },
   });
   await addHistory(tx, ctx, lines, now);
+  // A window that was open meanwhile shows the old person or dates: its save is refused.
+  if (lines.length) await tx.docCasePolicyComponent.updateMany({ where: { tenantId: ctx.tenantId, id: { in: [...new Set(lines.map(l => l.selectionId))] } }, data: { statusVersion: { increment: 1 } } });
 }
 
 export async function addHistory(tx: Tx, ctx: TenantContext, lines: HistoryLine[], now: Date): Promise<void> {

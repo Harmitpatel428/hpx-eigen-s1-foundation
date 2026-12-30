@@ -96,7 +96,7 @@ const REPLIES: Array<[who: string, path: string, limits?: { ms?: number; questio
   ['owner', '/leads?page=1&pageSize=100'], ['owner', '/leads?search=client%2077&page=1&pageSize=100'], ['sales', '/leads?page=1&pageSize=100'], ['owner', '/leads?deal=closed&page=1&pageSize=100'], ['owner', '/leads/stage-counts'], ['owner', '/lead-activities?filter=OVERDUE&page=1&pageSize=50'],
   ['owner', '/documentation/cases?pageSize=50'], ['owner', '/documentation/cases?search=client%2077&pageSize=50'], ['owner', '/documentation/dashboard'], ['owner', '/cases/incoming'],
   ['docs', '/documentation/cases?pageSize=50'], ['docs', '/documentation/cases?search=client%2077&pageSize=50'], ['docs', '/documentation/dashboard'],
-  ['owner', '/process/cases?pageSize=50'], ['owner', '/process/dashboard'], ['process', '/process/cases?pageSize=50'], ['process', '/process/dashboard'], ['process', '/process/components/mine', { kb: 500 }] /* all of one person's work: the page counts and searches it itself */,
+  ['owner', '/process/cases?pageSize=50'], ['owner', '/process/dashboard'], ['owner', '/process/component-counts'], ['process', '/process/cases?pageSize=50'], ['process', '/process/dashboard'], ['process', '/process/components/mine', { kb: 500 }] /* all of one person's work: the page counts and searches it itself */,
   ['owner', '/invoices?limit=100'], ['owner', '/invoices?owing=true', { kb: 600 }] /* every unpaid invoice, for the payment form */, ['owner', '/payments?limit=100'], ['owner', '/opportunities'],
 ];
 

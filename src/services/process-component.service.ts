@@ -13,6 +13,8 @@ import { addHistory, calendarFor, changeDates, datesForAssign, deadlineHistory, 
 import { Before, type ClosingView, type DeadlineView, HoldRow, type HoldView, holdViews, loadBoard, loadStandIns, extras, NO_REQUEST, Recorded, recordActs, settleBefore, stopAnswererOf, waitsForCheck } from './component-holder.service';
 import { dmy, proposedError } from '../domain/deadline';
 import { stepError } from '../domain/holder';
+import { addStatusHistory, beforeCompletion, inWork, loadResults, moveProcess, openDates, resultOf, STATUS_SELECT, statusHistory, StatusView, statusView } from './component-status.service';
+import { loadStatusLists } from './status-lists.service';
 import { today as indiaToday } from '../domain/billing';
 import { toKey } from './case-planning.dates';
 import { ComponentAssignee, loadComponentAssignees, assigneeDisplayName } from '../utils/policy-assignment-shape';
@@ -26,7 +28,7 @@ export type ComponentWriteResult = {
 
 export type BulkAssignResult = { caseId: string; assignedTo: string; changed: number; unchanged: number };
 
-export type MyComponentRow = {
+export type MyComponentRow = StatusView & {
   selectionId: string;
   componentName: string;
   isMandatory: boolean;
@@ -41,7 +43,7 @@ export type MyComponentRow = {
   closing?: ClosingView | null;
 };
 
-export type ComponentDetail = {
+export type ComponentDetail = StatusView & {
   selectionId: string;
   componentName: string;
   isMandatory: boolean;
@@ -442,19 +444,35 @@ export class ProcessComponentService {
       select: { id: true },
     });
     if (!sel) throw new ResourceNotFoundError();
-    return deadlineHistory(this.prisma, ctx.tenantId, selectionId);
+    const [dates, statuses] = await Promise.all([deadlineHistory(this.prisma, ctx.tenantId, selectionId), statusHistory(this.prisma, ctx.tenantId, selectionId, 500)]);
+    return [...statuses, ...dates].sort((a, b) => b.at.getTime() - a.at.getTime()); // each part keeps its own order within one moment
+  }
+
+  /**
+   * A component somebody works on: theirs (E-component) or any with view-all, its case locked and in the Window,
+   * read again under the lock so nothing acts on an old copy.
+   */
+  async holdForWork(tx: Prisma.TransactionClient, ctx: TenantContext, selectionId: string, canViewAll: boolean) {
+    const sel = await this.findSelection(tx, ctx, selectionId);
+    if (!canViewAll) {
+      const mine = sel.assignedTo === ctx.userId
+        && !!(await tx.user.findFirst({ where: { id: ctx.userId, ...componentAssigneeWhere(ctx.tenantId) }, select: { id: true } }));
+      if (!mine) throw new ResourceNotFoundError();
+    }
+    const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
+    const cur = await tx.docCasePolicyComponent.findFirst({
+      where: { id: selectionId, tenantId: ctx.tenantId, deletedAt: null },
+      select: { ...STATUS_SELECT, assignedTo: true, round: true, status: { select: { id: true, name: true } } },
+    });
+    // Ownership again: a concurrent reassign may have moved it.
+    if (!cur || (!canViewAll && cur.assignedTo !== ctx.userId)) throw new ResourceNotFoundError();
+    return { docCase, cur };
   }
 
   /** Start / complete / reopen a component. Assignee (E-component) or view-all only; Window only. */
   async transition(ctx: TenantContext, selectionId: string, action: ComponentAction, canViewAll: boolean): Promise<ComponentWriteResult> {
     return this.prisma.$transaction(async (tx) => {
-      const sel = await this.findSelection(tx, ctx, selectionId);
-      if (!canViewAll) {
-        const mine = sel.assignedTo === ctx.userId
-          && !!(await tx.user.findFirst({ where: { id: ctx.userId, ...componentAssigneeWhere(ctx.tenantId) }, select: { id: true } }));
-        if (!mine) throw new ResourceNotFoundError();
-      }
-      const docCase = await this.lockCaseInWindow(tx, ctx, sel.caseId);
+      const { docCase, cur } = await this.holdForWork(tx, ctx, selectionId, canViewAll);
       const before = await settleBefore(tx, ctx, [selectionId]);
 
       if (before && action !== 'start') throw new BusinessRuleViolationError(action === 'complete' ? 'Enter the filing. Somebody else then checks it.' : 'This component is finished. A new government date starts it again.');
@@ -462,37 +480,16 @@ export class ProcessComponentService {
       const row = before?.settled.get(selectionId);
       if (row?.stoppedAt) throw over(row);
 
-      // Re-read under the lock so we never act on a stale status.
-      const cur = await tx.docCasePolicyComponent.findFirst({
-        where: { id: selectionId, tenantId: ctx.tenantId, deletedAt: null },
-        select: { processStatus: true, assignedTo: true },
-      });
-      if (!cur) throw new ResourceNotFoundError();
-      // Re-check ownership under the lock: a concurrent reassign may have moved it.
-      if (!canViewAll && cur.assignedTo !== ctx.userId) throw new ResourceNotFoundError();
       const from = cur.processStatus;
       const to = nextComponentStatus(action, from);
       if (!to) throw new BusinessRuleViolationError(`Cannot ${action} a component that is ${from}.`);
 
-      const upd = await tx.docCasePolicyComponent.updateMany({
-        where: { id: selectionId, tenantId: ctx.tenantId, deletedAt: null, processStatus: from },
-        data: { processStatus: to, statusChangedAt: before?.now ?? new Date() },
-      });
-      if (upd.count === 0) throw new ConflictError();
-
-      await tx.docCaseEvent.create({
-        data: {
-          tenantId: ctx.tenantId, caseId: docCase.id, eventType: DocEventType.PROCESS_COMPONENT_STATUS_CHANGED,
-          actorUserId: ctx.userId,
-          payload: { selectionId, from, to, action } as Prisma.InputJsonValue,
-        },
-      });
-      await this.audit.appendInTx(tx, {
-        tenantId: ctx.tenantId, actorUserId: ctx.userId,
-        eventType: 'PROCESS_COMPONENT_STATUS_CHANGED', entityType: 'DocCasePolicyComponent', entityId: selectionId,
-        operation: 'UPDATE',
-        payload: { caseId: docCase.id, selectionId, from, to },
-      });
+      const now = before?.now ?? new Date(), version = cur.statusVersion + 1, { claimCycle, round } = cur;
+      if (!(await moveProcess(tx, this.audit, ctx, { caseId: docCase.id, selectionId, now }, action, from, to))) throw new ConflictError();
+      const back = action === 'reopen' ? await beforeCompletion(tx, ctx.tenantId, selectionId) : undefined;
+      await tx.docCasePolicyComponent.updateMany({ where: { id: selectionId, tenantId: ctx.tenantId }, data: { statusVersion: version, ...(back !== undefined && { statusId: back?.id ?? null }) } });
+      if (action === 'complete') await addStatusHistory(tx, ctx, selectionId, version, now, [{ kind: 'COMPLETED', claimCycle, round, to: cur.status, ...resultOf(await openDates(tx, ctx.tenantId, selectionId), now) }]);
+      if (action === 'reopen') await addStatusHistory(tx, ctx, selectionId, version, now, [{ kind: 'REOPENED', claimCycle, round, from: cur.status, to: back === undefined ? cur.status : back }]);
       if (before) await recordActs(tx, ctx, before, new Map([[selectionId, { act: { kind: 'ANSWER', by: ctx.userId, at: before.now } }]]));
       return { selectionId, assignedTo: cur.assignedTo, processStatus: to };
     });
@@ -508,10 +505,12 @@ export class ProcessComponentService {
     const found = this.prisma.docCasePolicyComponent.findMany({
       where: { ...mine, policyAssignment: handedOver },
       orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
-      select: { id: true, processStatus: true, policyAssignmentId: true, component: { select: { name: true, isMandatory: true } } },
+      select: { ...STATUS_SELECT, policyAssignmentId: true, component: { select: { name: true, isMandatory: true, statusListId: true } } },
     }).then(rows => rows); // one real promise: a Prisma query asks again each time it is awaited
-    const [rows, policies, required, board] = await Promise.all([
+    const [rows, lists, results, policies, required, board] = await Promise.all([
       found,
+      loadStatusLists(this.prisma, ctx.tenantId),
+      found.then(rows => loadResults(this.prisma, ctx.tenantId, rows)),
       this.prisma.docCasePolicyAssignment.findMany({
         where: { ...handedOver, components: { some: mine } },
         select: { id: true, caseType: { select: { name: true } }, case: { select: CASE_SELECT } },
@@ -541,16 +540,17 @@ export class ProcessComponentService {
         processStatus: r.processStatus,
         case: { id: c.id, caseNumber: c.caseNumber, company: c.lead.company, frozen: c.processHandoffState === ProcessHandoffState.COMPLETED },
         requirementStatuses: statusesOf.get(r.id) ?? [],
+        ...statusView(lists, r, c.processHandoffState === ProcessHandoffState.ACCEPTED, results.get(r.id)),
         ...(board && { deadline: board.dates[r.id] ?? null, ...(extras.on && { holder: board.holders[r.id] ?? null, closing: board.closing[r.id] ?? null }) }),
       }];
     });
   }
 
   /**
-   * One component with its linked requirements. View-all sees any selection on a case handed to Process; anyone else
-   * only their own, while ∈ E-component, on a Window/Frozen case. Every miss is the same 404.
+   * One component as this reader may see it, and only the columns asked for: view-all any selection on a case handed to
+   * Process, anyone else their own, while in E-component. Every miss is the same 404.
    */
-  async getComponent(ctx: TenantContext, selectionId: string, canViewAll: boolean): Promise<ComponentDetail> {
+  async readable<S extends Prisma.DocCasePolicyComponentSelect>(ctx: TenantContext, selectionId: string, canViewAll: boolean, select: S) {
     const sel = await this.prisma.docCasePolicyComponent.findFirst({
       where: {
         id: selectionId, tenantId: ctx.tenantId, deletedAt: null,
@@ -560,9 +560,20 @@ export class ProcessComponentService {
           case: { deletedAt: null, ...(canViewAll ? { AND: [handedToProcessWhere] } : { status: DocCaseStatus.TRANSFERRED_TO_PROCESS }) },
         },
       },
-      select: {
-        id: true, processStatus: true, assignedTo: true, assignedAt: true,
-        component: { select: { name: true, isMandatory: true } },
+      select,
+    });
+    if (!sel || (!canViewAll && !(await this.isComponentAssignee(ctx)))) throw new ResourceNotFoundError();
+    return sel as Prisma.DocCasePolicyComponentGetPayload<{ select: S }>;
+  }
+
+  /**
+   * One component with its linked requirements. View-all sees any selection on a case handed to Process; anyone else
+   * only their own, while ∈ E-component, on a Window/Frozen case. Every miss is the same 404.
+   */
+  async getComponent(ctx: TenantContext, selectionId: string, canViewAll: boolean): Promise<ComponentDetail> {
+    const sel = await this.readable(ctx, selectionId, canViewAll, {
+        ...STATUS_SELECT, assignedTo: true, assignedAt: true,
+        component: { select: { name: true, isMandatory: true, statusListId: true } },
         policyAssignment: { select: { caseType: { select: { name: true } }, case: { select: CASE_SELECT } } },
         documentSources: linkedSources({
           id: true, name: true, isMandatory: true, status: true, processRequirementStatus: true,
@@ -576,16 +587,15 @@ export class ProcessComponentService {
             select: { policyComponentId: true, policyComponent: { select: { assignedTo: true, component: { select: { name: true } } } } },
           },
         }),
-      },
     });
-    if (!sel) throw new ResourceNotFoundError();
-    if (!canViewAll && !(await this.isComponentAssignee(ctx))) throw new ResourceNotFoundError();
 
     const docs = uniqueDocs(sel.documentSources);
     const userIds = [sel.assignedTo, ...docs.flatMap(d => d.componentSources.map(s => s.policyComponent.assignedTo))]
       .filter((x): x is string => !!x);
-    const [assignees, board] = await Promise.all([
+    const [assignees, lists, results, board] = await Promise.all([
       loadComponentAssignees(this.prisma, ctx.tenantId, userIds),
+      loadStatusLists(this.prisma, ctx.tenantId),
+      loadResults(this.prisma, ctx.tenantId, [sel]),
       loadBoard(this.prisma, ctx.tenantId, [selectionId], { userId: ctx.userId, viewAll: canViewAll }),
     ]);
     const calendar = extras.on && board ? await calendarFor(this.prisma, ctx.tenantId, board.safety) : null;
@@ -600,6 +610,7 @@ export class ProcessComponentService {
       isMandatory: sel.component.isMandatory,
       policyName: sel.policyAssignment.caseType.name,
       processStatus: sel.processStatus,
+      ...statusView(lists, sel, inWork(sel.policyAssignment.case), results.get(sel.id)),
       assignedAt: sel.assignedAt,
       assignee: (sel.assignedTo && assignees.get(sel.assignedTo)) || null,
       case: {

@@ -30,21 +30,42 @@ import type { TenantContext } from './documentation.service';
 import { caseDeadlines, deadlinesOn } from './component-deadline.service';
 import { extras, keepHolders, loadBoard, loadStandIns, recordActs, settleBefore } from './component-holder.service';
 import { nearestDates } from './deadline-check.service';
+import { inWork, loadStatusViews, STATUS_SELECT, statusView } from './component-status.service';
+import { loadStatusLists } from './status-lists.service';
+import { today as indiaToday } from '../domain/billing';
+import { Urgency, URGENCY_ORDER, urgencyOf } from '../domain/status-rules';
+import { toKey } from './case-planning.dates';
 
 /**
  * Process queue filter vocabulary shared with the frontend pills. These map 1:1 to the
  * KPI counts — NOT raw DocCaseStatus values. `overdue` is a cross-cutting predicate over
  * the (non-terminal) Process queue, not a status.
  */
-export type ProcessBucket = 'incoming' | 'processing' | 'completed' | 'returned' | 'overdue';
+export type ProcessBucket = 'incoming' | 'processing' | 'completed' | 'returned' | 'overdue' | 'late-components' | 'needs-dates';
+
+/** Components Process can work on now: chosen, not completed. The case around them is ACCEPTED and not completed. */
+const OPEN_PART = { deletedAt: null, processStatus: { not: 'COMPLETED' } } satisfies Prisma.DocCasePolicyComponentWhereInput;
+/** Past the Proposed Date; an older row without one counts to its Actual Date. As lateness is counted everywhere (urgencyOf). */
+const latePart = (tenantId: string): Prisma.DocCasePolicyComponentWhereInput => {
+  const today = indiaToday();
+  return { ...OPEN_PART, tenantId, deadlines: { some: { tenantId, closedAt: null, OR: [{ proposedDate: { lt: today } }, { proposedDate: null, actualDate: { lt: today } }] } } };
+};
+/** Somebody has it, and nobody entered its dates. */
+const undatedPart = (tenantId: string): Prisma.DocCasePolicyComponentWhereInput => ({ ...OPEN_PART, tenantId, assignedTo: { not: null }, deadlines: { none: { tenantId, closedAt: null } } });
+const withPart = (tenantId: string, part: Prisma.DocCasePolicyComponentWhereInput): Prisma.DocCaseWhereInput => ({
+  status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.ACCEPTED,
+  policyAssignments: { some: { tenantId, deletedAt: null, components: { some: part } } },
+});
 
 /** What each bucket means, inside PROCESS_QUEUE_STATUSES. The list and the dashboard both use it. */
-const bucketWhere = (bucket: ProcessBucket): Prisma.DocCaseWhereInput => ({
+const bucketWhere = (tenantId: string, bucket: ProcessBucket): Prisma.DocCaseWhereInput => ({
   incoming:   { status: DocCaseStatus.PENDING_PROCESS_REVIEW },
   processing: { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: { not: ProcessHandoffState.COMPLETED } },
   completed:  { status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.COMPLETED },
   returned:   { status: DocCaseStatus.RETURNED_TO_DOCUMENTATION },
   overdue:    { dueDate: { lt: new Date() } },
+  'late-components': withPart(tenantId, latePart(tenantId)),
+  'needs-dates': withPart(tenantId, undatedPart(tenantId)),
 }[bucket]);
 
 /** FE-facing assignee shape (matches the frontend DocCase.assignedUser; never leaks full email). */
@@ -258,7 +279,7 @@ export class ProcessHandoffService {
       });
     }
     // Each pill is a ProcessBucket predicate ANDed with the Process status set.
-    const bucket = opts.bucket ? bucketWhere(opts.bucket) : {};
+    const bucket = opts.bucket ? bucketWhere(ctx.tenantId, opts.bucket) : {};
     const statusSet: Prisma.DocCaseWhereInput = { status: { in: PROCESS_QUEUE_STATUSES } };
 
     const where: Prisma.DocCaseWhereInput = {
@@ -274,8 +295,7 @@ export class ProcessHandoffService {
       AND: [...conjuncts, statusSet],
     };
 
-    const [cases, grouped, overdueCount, completedCount, standIns] = await Promise.all([
-      this.prisma.docCase.findMany({
+    const found = this.prisma.docCase.findMany({
         where,
         include: {
           lead: { select: { id: true, firstName: true, lastName: true, company: true, phone: true } },
@@ -285,7 +305,10 @@ export class ProcessHandoffService {
         orderBy: { processHandoffAt: 'asc' },
         skip,
         take: pageSize,
-      }),
+      }).then(rows => rows); // one real promise: a Prisma query asks again each time it is awaited
+    const [cases, parts, grouped, overdueCount, completedCount, standIns] = await Promise.all([
+      found,
+      found.then(rows => extras.on ? null : this.openParts(ctx.tenantId, rows.filter(inWork).map(c => c.id))),
       this.prisma.docCase.groupBy({
         by: ['status'],
         where: countsWhere,
@@ -322,6 +345,7 @@ export class ProcessHandoffService {
           processHandoffByName: hb ? nameOf(hb) : null,
           assignedUser: assigneeShape(c.processAssignedTo ? userById.get(c.processAssignedTo) : undefined),
           ...(nearest && { nearest: nearest.get(c.id) ?? null }),
+          ...(parts && { components: parts.get(c.id) ?? null }),
         };
       }),
       counts: {
@@ -335,6 +359,38 @@ export class ProcessHandoffService {
       pageSize,
       ...(nearest && { deadlines: true }), // only while the firm has them on
     };
+  }
+
+  /** For each of these cases: how many components are open, how many wait for dates, and the most urgent one. */
+  private async openParts(tenantId: string, caseIds: string[]) {
+    if (!caseIds.length) return new Map<string, never>();
+    const [lists, rows] = await Promise.all([
+      loadStatusLists(this.prisma, tenantId),
+      this.prisma.docCasePolicyComponent.findMany({
+        where: { ...OPEN_PART, tenantId, caseId: { in: caseIds }, policyAssignment: { tenantId, deletedAt: null } },
+        select: {
+          ...STATUS_SELECT, caseId: true, assignedTo: true, component: { select: { name: true, statusListId: true } },
+          deadlines: { where: { tenantId, closedAt: null }, select: { proposedDate: true, actualDate: true, version: true } },
+        },
+      }),
+    ]);
+    const today = indiaToday(), of = new Map<string, { row: (typeof rows)[number]; urgency: Urgency; by: number }[]>();
+    for (const row of rows) {
+      const d = row.deadlines[0], dates = { proposedDate: d?.proposedDate ?? null, actualDate: d?.actualDate ?? null };
+      const one = { row, urgency: urgencyOf({ ...dates, assigned: !!row.assignedTo }, today), by: (dates.proposedDate ?? dates.actualDate)?.getTime() ?? Infinity };
+      const of1 = of.get(row.caseId); if (of1) of1.push(one); else of.set(row.caseId, [one]);
+    }
+    return new Map([...of].map(([caseId, all]) => {
+      const { row } = all.reduce((a, b) => ((URGENCY_ORDER.indexOf(a.urgency) - URGENCY_ORDER.indexOf(b.urgency) || (a.by === b.by ? a.row.id.localeCompare(b.row.id) : a.by - b.by)) <= 0 ? a : b));
+      const d = row.deadlines[0];
+      return [caseId, {
+        open: all.length, needDates: all.filter(a => a.urgency === 'NO_DATES').length,
+        urgent: {
+          selectionId: row.id, componentName: row.component.name, assigned: !!row.assignedTo, processStatus: row.processStatus, ...statusView(lists, row, true),
+          deadline: d ? { actualDate: toKey(d.actualDate), proposedDate: d.proposedDate && toKey(d.proposedDate), version: d.version } : null,
+        },
+      }] as const;
+    }));
   }
 
   /**
@@ -392,8 +448,9 @@ export class ProcessHandoffService {
       : null;
     const { documents, policyAssignments, ...rest } = docCase;
     const partIds = policyAssignments.flatMap(pa => pa.components.map(c => c.id));
-    const [shapedPolicies, deadlines, board] = await Promise.all([
+    const [shapedPolicies, componentStatuses, deadlines, board] = await Promise.all([
       loadShapedPolicyAssignments(this.prisma, ctx.tenantId, policyAssignments, docCase.caseTypeId),
+      loadStatusViews(this.prisma, ctx.tenantId, partIds, inWork(docCase)),
       withDeadlines ? caseDeadlines(this.prisma, ctx.tenantId, partIds, { userId: ctx.userId, viewAll: !opts.restrictToUserId }) : null,
       // The two dates alone are every firm's, and come by themselves: no screen of the other rules then shows.
       extras.on ? null : loadBoard(this.prisma, ctx.tenantId, partIds, { userId: ctx.userId, viewAll: !opts.restrictToUserId }),
@@ -406,6 +463,7 @@ export class ProcessHandoffService {
       processHandoffByName: handoffBy ? nameOf(handoffBy) : null,
       ownerEligible,
       deadlines,
+      componentStatuses,
       ...(board && { componentDates: board.dates }),
     };
   }
@@ -452,13 +510,26 @@ export class ProcessHandoffService {
   async dashboard(ctx: TenantContext, opts: { restrictToUserId?: string } = {}) {
     const scope = processCaseVisibilityWhere(opts.restrictToUserId);
     const count = (bucket: ProcessBucket) => this.prisma.docCase.count({
-      where: { tenantId: ctx.tenantId, deletedAt: null, AND: [scope, { status: { in: PROCESS_QUEUE_STATUSES } }, bucketWhere(bucket)] },
+      where: { tenantId: ctx.tenantId, deletedAt: null, AND: [scope, { status: { in: PROCESS_QUEUE_STATUSES } }, bucketWhere(ctx.tenantId, bucket)] },
     });
 
     const [incoming, processing, completed, returned, overdue] = await Promise.all([
       count('incoming'), count('processing'), count('completed'), count('returned'), count('overdue'),
     ]);
     return { incoming, processing, completed, returned, overdue };
+  }
+
+  /** Cases with a late component, cases with one that waits for dates, and the late components themselves. Asked after the list, which never waits for it. */
+  async componentCounts(ctx: TenantContext, opts: { restrictToUserId?: string } = {}) {
+    const { tenantId } = ctx, scope = processCaseVisibilityWhere(opts.restrictToUserId);
+    const cases = (bucket: ProcessBucket) => this.prisma.docCase.count({ where: { tenantId, deletedAt: null, AND: [scope, bucketWhere(tenantId, bucket)] } });
+    const [lateCases, needDates, late] = await Promise.all([
+      cases('late-components'), cases('needs-dates'),
+      this.prisma.docCasePolicyComponent.count({ where: { ...latePart(tenantId), policyAssignment: { tenantId, deletedAt: null, case: {
+        tenantId, deletedAt: null, status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.ACCEPTED, AND: [scope],
+      } } } }),
+    ]);
+    return { lateCases, needDates, late };
   }
 
   // ─── Internals ─────────────────────────────────────────────────────────────

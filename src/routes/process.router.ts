@@ -5,6 +5,7 @@ import { ProcessHandoffService, ProcessBucket } from '../services/process-handof
 import { ProcessActivitiesService, ProcessActivityFilter } from '../services/process-activities.service';
 import { ProcessComponentService } from '../services/process-component.service';
 import { ComponentFilingService } from '../services/component-filing.service';
+import { readChoice, readVersion, StatusChangeService } from '../services/status-change.service';
 import type { ComponentAction } from '../domain/component-status';
 import { calendarFor, deadlinesOn } from '../services/component-deadline.service';
 import { loadSafety } from '../services/component-holder.service';
@@ -18,7 +19,7 @@ import { ResourceNotFoundError, ValidationError } from '../types/exceptions';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BULK_COMPONENTS = 200;
-const BUCKETS: readonly ProcessBucket[] = ['incoming', 'processing', 'completed', 'returned', 'overdue'];
+const BUCKETS: readonly ProcessBucket[] = ['incoming', 'processing', 'completed', 'returned', 'overdue', 'late-components', 'needs-dates'];
 
 /** A uuid from the request, in the lowercase form Postgres returns (ids are compared as strings). */
 function uuid(v: unknown, message: string): string {
@@ -64,6 +65,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   const activities = new ProcessActivitiesService(prisma);
   const reports = new ProcessReportsService(prisma);
   const components = new ProcessComponentService(prisma);
+  const statuses = new StatusChangeService(prisma, components);
   const files = new DocumentService(prisma);
   const filings = new ComponentFilingService(prisma);
   const deadlines = new DeadlineCheckService(prisma);
@@ -200,11 +202,14 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   /**
    * POST /api/v1/process/components/:selectionId/… — the answers to "what happens with this one?".
    * accept and more-days: its assignee. next-step: its assignee while holding it, or view-all.
+   * status: its assignee, or view-all. status/reverse (a claim cycle started by mistake): process:assign with view-all.
    * more-days/refuse and the first dates (deadline): process:assign. filing: its assignee, or view-all. filing/check:
    * process:case:complete with view-all, and never who filed it. stop and round (a new government date): process:assign; stop/answer: as filing/check, never who asked.
    */
   type Body = Record<string, unknown>;
   const answers: [path: string, permission: string | string[], run: (ctx: { tenantId: string; userId: string }, id: string, body: Body, req: Request) => Promise<unknown>][] = [
+    ['status', 'process:view', (ctx, id, body, req) => statuses.choose(ctx, id, readChoice(body, uuid), canViewAll(req))],
+    ['status/reverse', ['process:assign', 'process:case:view-all'], (ctx, id, body) => statuses.reverse(ctx, id, readVersion(body.version), body.reason)],
     ['accept', 'process:view', (ctx, id) => components.accept(ctx, id)],
     ['next-step', 'process:view', (ctx, id, body, req) => components.nextStep(ctx, id, body, mayOf(req))],
     ['more-days', 'process:view', (ctx, id, body) => components.askMoreDays(ctx, id, body)],
@@ -226,6 +231,15 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         } catch (err) { next(err); }
       });
   }
+
+  /** GET /api/v1/process/components/:selectionId/statuses — what the window to change the status shows. Its assignee, or view-all. */
+  router.get('/components/:selectionId/statuses', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId, permissions } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await statuses.choices({ tenantId, userId }, uuid(req.params.selectionId, 'Invalid component id.'), canViewAll(req), canViewAll(req) && !!permissions['process:assign']) });
+      } catch (err) { next(err); }
+    });
 
   /** GET /api/v1/process/components/:selectionId/closing?number= — what the windows to file, check and stop show. Its assignee, or view-all. */
   router.get('/components/:selectionId/closing', authMiddleware, permissionMiddleware('process:view'),
@@ -278,6 +292,15 @@ export function createProcessRouter(prisma: PrismaClient): Router {
       try {
         const { tenantId, userId } = (req as AuthenticatedRequest).user;
         res.json({ success: true, data: await svc.dashboard({ tenantId, userId }, { restrictToUserId: restrictTo(req) }) });
+      } catch (err) { next(err); }
+    });
+
+  /** GET /api/v1/process/component-counts — the "Late components" and "Needs dates" pills (view-all/self scoped). */
+  router.get('/component-counts', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await svc.componentCounts({ tenantId, userId }, { restrictToUserId: restrictTo(req) }) });
       } catch (err) { next(err); }
     });
 
