@@ -52,3 +52,16 @@ describe('assigning asks the two dates and nothing else', () => {
     for (const action of ['start', 'complete']) expect((await post(`/components/${w.selA}/${action}`, w.manager.token)).status).toBe(200);
   });
 });
+
+describe('what staff are sent: the two dates, and nothing that makes a page show the old rules', () => {
+  it.each([['never switched deadlines on', {}], ['switched them on', { deadlinesSince: indiaToday() }]])('a firm that %s', async (_n, opts) => {
+    const w = await seedWorld(opts);
+    await give(w, two);
+    const [mine] = (await call('GET', '/process/components/mine', w.execA.token)).body.data;
+    const one = (await call('GET', `/process/components/${w.selA}`, w.execA.token)).body.data;
+    for (const sent of [mine, one]) {
+      expect(sent).toMatchObject({ selectionId: w.selA, deadline: two });
+      for (const old of ['holder', 'closing', 'calendar']) expect(sent).not.toHaveProperty(old);
+    }
+  });
+});

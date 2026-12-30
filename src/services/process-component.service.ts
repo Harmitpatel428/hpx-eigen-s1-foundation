@@ -34,8 +34,9 @@ export type MyComponentRow = {
   processStatus: ComponentProcessStatus;
   case: { id: string; caseNumber: string | null; company: string | null; frozen: boolean };
   requirementStatuses: (ProcessRequirementStatus | null)[];
-  /** Only while the firm has deadlines on. */
+  /** The two dates: every firm. */
   deadline?: DeadlineView | null;
+  /** Only while the old deadline rules run for the firm. */
   holder?: HoldView | null;
   closing?: ClosingView | null;
 };
@@ -58,8 +59,9 @@ export type ComponentDetail = {
     sharedWith: { componentName: string; assigneeName: string | null }[];
     file: { id: string; uploadedAt: Date } | null;
   }[];
-  /** Only while the firm has deadlines on. */
+  /** The two dates: every firm. */
   deadline?: DeadlineView | null;
+  /** Only while the old deadline rules run for the firm. */
   holder?: HoldView | null;
   closing?: ClosingView | null;
   calendar?: Awaited<ReturnType<typeof calendarFor>>;
@@ -539,7 +541,7 @@ export class ProcessComponentService {
         processStatus: r.processStatus,
         case: { id: c.id, caseNumber: c.caseNumber, company: c.lead.company, frozen: c.processHandoffState === ProcessHandoffState.COMPLETED },
         requirementStatuses: statusesOf.get(r.id) ?? [],
-        ...(board && { deadline: board.dates[r.id] ?? null, holder: board.holders[r.id] ?? null, closing: board.closing[r.id] ?? null }),
+        ...(board && { deadline: board.dates[r.id] ?? null, ...(extras.on && { holder: board.holders[r.id] ?? null, closing: board.closing[r.id] ?? null }) }),
       }];
     });
   }
@@ -586,7 +588,7 @@ export class ProcessComponentService {
       loadComponentAssignees(this.prisma, ctx.tenantId, userIds),
       loadBoard(this.prisma, ctx.tenantId, [selectionId], { userId: ctx.userId, viewAll: canViewAll }),
     ]);
-    const calendar = board && await calendarFor(this.prisma, ctx.tenantId, board.safety);
+    const calendar = extras.on && board ? await calendarFor(this.prisma, ctx.tenantId, board.safety) : null;
     const nameOf = (id: string | null) => {
       const a = id ? assignees.get(id) : undefined;
       return a ? assigneeDisplayName(a) : null;
@@ -612,7 +614,8 @@ export class ProcessComponentService {
           .map(pc => ({ componentName: pc.component.name, assigneeName: nameOf(pc.assignedTo) })),
         file: d.uploadedFiles[0] ? { id: d.uploadedFiles[0].id, uploadedAt: d.uploadedFiles[0].createdAt } : null,
       })),
-      ...(board && { deadline: board.dates[selectionId] ?? null, holder: board.holders[selectionId] ?? null, closing: board.closing[selectionId] ?? null, calendar: calendar! }),
+      ...(board && { deadline: board.dates[selectionId] ?? null }),
+      ...(board && calendar && { holder: board.holders[selectionId] ?? null, closing: board.closing[selectionId] ?? null, calendar }), // with these the page shows the old rules
     };
   }
 
