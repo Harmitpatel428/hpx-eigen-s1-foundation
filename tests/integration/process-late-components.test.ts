@@ -50,7 +50,7 @@ it('each case shows its most urgent open component, how many are open and how ma
     late: ['late 2', 4, 1], onlyActual: ['onlyActual 0', 1, 0], dueToday: ['dueToday 0', 2, 0], undated: [expect.stringMatching(/undated [12]/), 3, 2],
     nobody: ['nobody 0', 1, 0], doneLate: null, incoming: null, closed: null,
   });
-  expect(d.cases[0].components.urgent).toMatchObject({ claimCycle: 1, status: null, usualNext: 'Registration in Process', deadline: { proposedDate: expect.any(String) } });
+  expect(d.cases[0].components.urgent).toMatchObject({ status: null, usualNext: 'Registration in Process', deadline: { proposedDate: expect.any(String) } });
 });
 
 it('the filters and counts work across all pages; the old counts stay as they were', async () => {
@@ -76,5 +76,5 @@ it('staff count only their own cases; another firm sees none of it', async () =>
 it('the case itself carries the status of every component', async () => {
   const d = (await get(`/cases/${ids.late}`, w.manager.token)).body.data;
   expect(Object.values(d.componentStatuses)).toHaveLength(4);
-  expect(Object.values(d.componentStatuses)[0]).toMatchObject({ status: null, canChangeStatus: true, claimCycle: 1 });
+  expect(Object.values(d.componentStatuses)[0]).toMatchObject({ status: null, canChangeStatus: true });
 });

@@ -19,6 +19,7 @@ export type ResultView = { on: string | null; proposedDate: string | null; actua
 /** Empty while the old deadline rules are on: statuses are not used then. What is not so is left out; a person can have over a thousand rows. */
 export type StatusView = {
   status?: { name: string; stage: Stage; archived?: true; oldList?: true } | null;
+  /** Only from the second cycle on. */
   claimCycle?: number;
   usualNext?: string;
   /** The firm has a list and the case is in work. Whether it is this reader's component is for the page to know. */
@@ -44,7 +45,7 @@ export function statusView(lists: StatusLists, r: StatusRow, window: boolean, re
   const home = lists.find(l => l.statuses.some(s => s.id === r.statusId)), now = home?.statuses.find(s => s.id === r.statusId), next = open ? nextIn(list, r.statusId) : null;
   return {
     status: now ? { name: now.name, stage: now.stage, ...(now.archived && { archived: true }), ...(home !== list && { oldList: true }) } : null,
-    claimCycle: r.claimCycle,
+    ...(r.claimCycle > 1 && { claimCycle: r.claimCycle }),
     ...(next && { usualNext: next.name }),
     ...(window && open && list?.statuses.some(s => !s.archived) && { canChangeStatus: true as const }),
     ...(!open && result && { result }),

@@ -30,8 +30,8 @@ import type { TenantContext } from './documentation.service';
 import { caseDeadlines, deadlinesOn } from './component-deadline.service';
 import { extras, keepHolders, loadBoard, loadStandIns, recordActs, settleBefore } from './component-holder.service';
 import { nearestDates } from './deadline-check.service';
-import { inWork, loadStatusViews, STATUS_SELECT, statusView } from './component-status.service';
-import { loadStatusLists } from './status-lists.service';
+import { inWork, loadStatusViews, StatusRow, statusView } from './component-status.service';
+import { loadStatusLists, StatusLists } from './status-lists.service';
 import { today as indiaToday } from '../domain/billing';
 import { Urgency, URGENCY_ORDER, urgencyOf } from '../domain/status-rules';
 import { toKey } from './case-planning.dates';
@@ -306,9 +306,17 @@ export class ProcessHandoffService {
         skip,
         take: pageSize,
       }).then(rows => rows); // one real promise: a Prisma query asks again each time it is awaited
-    const [cases, parts, grouped, overdueCount, completedCount, standIns] = await Promise.all([
+    const lists = extras.on ? null : loadStatusLists(this.prisma, ctx.tenantId);
+    const [cases, parts, users, grouped, overdueCount, completedCount, standIns] = await Promise.all([
       found,
-      found.then(rows => extras.on ? null : this.openParts(ctx.tenantId, rows.filter(inWork).map(c => c.id))),
+      lists && found.then(rows => this.openParts(ctx.tenantId, rows.filter(inWork).map(c => c.id), lists)),
+      // DocCase has no user relation for processHandoffBy / processAssignedTo — resolve both from
+      // ONE tenant-scoped lookup (cf. the Lead ownerMap pattern). processHandoffByName is a display
+      // string; assignedUser matches the FE shape so the "Assigned" column/field renders a name.
+      found.then(rows => {
+        const ids = [...new Set(rows.flatMap(c => [c.processHandoffBy, c.processAssignedTo]).filter((x): x is string => !!x))];
+        return ids.length ? this.prisma.user.findMany({ where: { id: { in: ids }, tenantId: ctx.tenantId }, select: { id: true, firstName: true, lastName: true, email: true } }) : [];
+      }),
       this.prisma.docCase.groupBy({
         by: ['status'],
         where: countsWhere,
@@ -319,21 +327,10 @@ export class ProcessHandoffService {
       // them out — one extra scoped count, subtracted from processing below.
       this.prisma.docCase.count({ where: { ...countsWhere, status: DocCaseStatus.TRANSFERRED_TO_PROCESS, processHandoffState: ProcessHandoffState.COMPLETED } }),
       loadStandIns(this.prisma, ctx.tenantId),
+      lists, // waited for here too, so that its failure is never left without a listener
     ]);
     const nearest = standIns && await nearestDates(this.prisma, ctx.tenantId, cases.map(c => c.id), standIns);
 
-    // DocCase has no user relation for processHandoffBy / processAssignedTo — resolve both from
-    // ONE tenant-scoped lookup (cf. the Lead ownerMap pattern). processHandoffByName is a display
-    // string; assignedUser matches the FE shape so the "Assigned" column/field renders a name.
-    const userIds = [...new Set(
-      cases.flatMap((c) => [c.processHandoffBy, c.processAssignedTo]).filter((x): x is string => !!x),
-    )];
-    const users = userIds.length
-      ? await this.prisma.user.findMany({
-          where: { id: { in: userIds }, tenantId: ctx.tenantId },
-          select: { id: true, firstName: true, lastName: true, email: true },
-        })
-      : [];
     const userById = new Map(users.map((u) => [u.id, u]));
     const n = (s: DocCaseStatus) => grouped.find((g) => g.status === s)?._count._all ?? 0;
 
@@ -362,32 +359,30 @@ export class ProcessHandoffService {
   }
 
   /** For each of these cases: how many components are open, how many wait for dates, and the most urgent one. */
-  private async openParts(tenantId: string, caseIds: string[]) {
+  private async openParts(tenantId: string, caseIds: string[], listsAsked: Promise<StatusLists>) {
     if (!caseIds.length) return new Map<string, never>();
-    const [lists, rows] = await Promise.all([
-      loadStatusLists(this.prisma, tenantId),
-      this.prisma.docCasePolicyComponent.findMany({
-        where: { ...OPEN_PART, tenantId, caseId: { in: caseIds }, policyAssignment: { tenantId, deletedAt: null } },
-        select: {
-          ...STATUS_SELECT, caseId: true, assignedTo: true, component: { select: { name: true, statusListId: true } },
-          deadlines: { where: { tenantId, closedAt: null }, select: { proposedDate: true, actualDate: true, version: true } },
-        },
-      }),
-    ]);
+    // Joined, one question: every visit to the list waits for it.
+    const rows = await this.prisma.$queryRaw<(Omit<StatusRow, 'component'> & { caseId: string; assigned: boolean; name: string; statusListId: string | null; proposedDate: Date | null; actualDate: Date | null; version: number | null })[]>`
+      SELECT pc.id, pc."caseId", pc."processStatus", pc."statusId", pc."statusVersion", pc."claimCycle", pc."statusChangedAt", pc."assignedTo" IS NOT NULL AS assigned,
+             c.name, c."statusListId", d."proposedDate", d."actualDate", d.version
+      FROM "DocCasePolicyComponent" pc
+      JOIN "DocCasePolicyAssignment" pa ON pa.id = pc."policyAssignmentId" AND pa."tenantId" = pc."tenantId" AND pa."deletedAt" IS NULL
+      JOIN "CaseTypeComponent" c ON c.id = pc."componentId" AND c."tenantId" = pc."tenantId"
+      LEFT JOIN "ComponentDeadline" d ON d."selectionId" = pc.id AND d."tenantId" = pc."tenantId" AND d."closedAt" IS NULL
+      WHERE pc."tenantId" = ${tenantId}::uuid AND pc."caseId" = ANY(${caseIds}::uuid[]) AND pc."deletedAt" IS NULL AND pc."processStatus" <> 'COMPLETED'`;
     const today = indiaToday(), of = new Map<string, { row: (typeof rows)[number]; urgency: Urgency; by: number }[]>();
     for (const row of rows) {
-      const d = row.deadlines[0], dates = { proposedDate: d?.proposedDate ?? null, actualDate: d?.actualDate ?? null };
-      const one = { row, urgency: urgencyOf({ ...dates, assigned: !!row.assignedTo }, today), by: (dates.proposedDate ?? dates.actualDate)?.getTime() ?? Infinity };
+      const one = { row, urgency: urgencyOf(row, today), by: (row.proposedDate ?? row.actualDate)?.getTime() ?? Infinity };
       const of1 = of.get(row.caseId); if (of1) of1.push(one); else of.set(row.caseId, [one]);
     }
+    const lists = await listsAsked;
     return new Map([...of].map(([caseId, all]) => {
       const { row } = all.reduce((a, b) => ((URGENCY_ORDER.indexOf(a.urgency) - URGENCY_ORDER.indexOf(b.urgency) || (a.by === b.by ? a.row.id.localeCompare(b.row.id) : a.by - b.by)) <= 0 ? a : b));
-      const d = row.deadlines[0];
       return [caseId, {
         open: all.length, needDates: all.filter(a => a.urgency === 'NO_DATES').length,
         urgent: {
-          selectionId: row.id, componentName: row.component.name, assigned: !!row.assignedTo, processStatus: row.processStatus, ...statusView(lists, row, true),
-          deadline: d ? { actualDate: toKey(d.actualDate), proposedDate: d.proposedDate && toKey(d.proposedDate), version: d.version } : null,
+          selectionId: row.id, componentName: row.name, assigned: row.assigned, processStatus: row.processStatus, ...statusView(lists, { ...row, component: row }, true),
+          deadline: row.actualDate ? { actualDate: toKey(row.actualDate), proposedDate: row.proposedDate && toKey(row.proposedDate), version: row.version! } : null,
         },
       }] as const;
     }));

@@ -42,7 +42,7 @@ const nothingChanges = async (x: W, act: () => Promise<{ status: number }>, stat
 describe('choosing', () => {
   it('the first choice does what Start does; a later one leaves the day work began', async () => {
     const r = await w.choose(1);
-    expect([r.status, r.body.data]).toEqual([200, expect.objectContaining({ status: { name: 'Registration in Process', stage: 'APPLICATION' }, claimCycle: 1, usualNext: 'Common incentive in process', canChangeStatus: true })]);
+    expect([r.status, r.body.data]).toEqual([200, expect.objectContaining({ status: { name: 'Registration in Process', stage: 'APPLICATION' }, usualNext: 'Common incentive in process', canChangeStatus: true })]);
     const first = await sel(w.selA);
     expect(first.processStatus).toBe('IN_PROGRESS');
     expect(await prisma.auditLog.count({ where: { entityId: w.selA, eventType: 'PROCESS_COMPONENT_STATUS_CHANGED' } })).toBe(1);
@@ -235,7 +235,7 @@ describe('who may, and when', () => {
     extras.on = false;
     const bare = await seedWorld();
     await post(assignUrl(bare.selA), bare.manager.token, { assigneeUserId: bare.execA.user.id, dates: { proposedDate: day(1), actualDate: day(2) } });
-    expect((await get('/components/mine', bare.execA.token)).body.data[0]).toMatchObject({ status: null, claimCycle: 1 });
+    expect((await get('/components/mine', bare.execA.token)).body.data[0]).toMatchObject({ status: null });
     expect((await post(`/components/${bare.selA}/start`, bare.execA.token)).status).toBe(200);
   });
   it('an admin who changes the list at the same moment never leaves a half-saved status', async () => {
