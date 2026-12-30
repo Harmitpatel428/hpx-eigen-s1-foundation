@@ -13,7 +13,7 @@ module.exports = {
   // whole-batch run dies at ~30 suites with "FATAL: sorry, too many clients already",
   // which looks like a regression and isn't. Mirrors jest.config.js (unit).
   maxWorkers: 1,
-  setupFilesAfterEnv: ['./tests/disconnect-clients.js'],
+  setupFilesAfterEnv: ['./tests/disconnect-clients.js', './tests/fresh-counters.js'],
   testTimeout: 60000,
   transform: {
     '^.+\\.tsx?$': [

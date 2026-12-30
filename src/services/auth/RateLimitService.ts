@@ -1,154 +1,93 @@
 import * as crypto from 'crypto';
-import { redisCount, redisDrop, redisExpire, redisIncr, redisUncount } from '../../redis';
+import { prisma } from '../../db';
 import { RateLimitExceededError, TemporaryServiceError } from '../../types/exceptions';
+import { logger } from '../../utils/logger';
+
+/** A key can hold an address or an email: only its hash is written down. */
+const short = (key: string) => crypto.createHash('sha256').update(key).digest('base64url');
 
 /**
- * One counter for every public form. A window starts with the first try. Redis when there is one,
- * otherwise this process's memory, so the limits never simply switch off.
+ * One counter for everything that is limited, in the database, so all servers share it. A window starts with the first try.
  *
  * Count first, then do the work, and undo() when the try turns out to be right. Counting afterwards
  * would let a burst of simultaneous guesses all pass the same check.
+ *
+ * When it cannot count, it refuses: a limit must not switch off because something else is down.
  */
-const inMemory = new Map<string, { count: number; until: number }>();
-const MOST_KEYS = 50_000;
-/** A key can hold an email address, and a visitor chooses how long that is. */
-const short = (key: string) => crypto.createHash('sha256').update(key).digest('base64url');
-
 export const tries = {
   async add(name: string, windowSeconds: number): Promise<{ count: number; until: Date }> {
-    const key = short(name);
-    const shared = await redisCount(`tries:${key}`, windowSeconds);
-    if (shared) return { count: shared.count, until: new Date(Date.now() + shared.msLeft) };
-    const now = Date.now();
-    const known = inMemory.get(key);
-    const entry = known && known.until > now ? known : { count: 0, until: now + windowSeconds * 1000 };
-    entry.count++;
-    inMemory.delete(key); // back to the end of the line, so a flood pushes out idle keys and not this one
-    inMemory.set(key, entry);
-    if (inMemory.size > MOST_KEYS) inMemory.delete(inMemory.keys().next().value!);
-    return { count: entry.count, until: new Date(entry.until) };
+    try {
+      const [now] = await prisma.$queryRaw<{ count: number; until: Date }[]>`
+        INSERT INTO "TryCounter" AS t (key, count, until)
+        VALUES (${short(name)}, 1, now() + ${windowSeconds}::int * interval '1 second')
+        ON CONFLICT (key) DO UPDATE SET
+          count = CASE WHEN t.until > now() THEN t.count + 1 ELSE 1 END,
+          until = CASE WHEN t.until > now() THEN t.until ELSE excluded.until END
+        RETURNING count, until`;
+      return now;
+    } catch (err) {
+      logger.error({ err }, 'A try could not be counted, so it is refused');
+      throw new TemporaryServiceError();
+    }
   },
   async undo(name: string): Promise<void> {
-    const key = short(name);
-    await redisUncount(`tries:${key}`);
-    const entry = inMemory.get(key);
-    if (entry && entry.count > 0) entry.count--;
+    await prisma.$executeRaw`UPDATE "TryCounter" SET count = count - 1 WHERE key = ${short(name)} AND count > 0`;
   },
   /** Start from nothing again. Only for a counter that nobody else shares. */
   async clear(name: string): Promise<void> {
-    const key = short(name);
-    await redisDrop(`tries:${key}`);
-    inMemory.delete(key);
+    await prisma.$executeRaw`DELETE FROM "TryCounter" WHERE key = ${short(name)}`;
   },
 };
 
+/** Hourly, see server.ts. */
+export const forgetOldTries = () => prisma.$executeRaw`DELETE FROM "TryCounter" WHERE until <= now()`;
+
+const HOUR = 3600;
 /** One more try on this key, or 429 when that is one too many. */
-async function allow(key: string, limit: number, windowSeconds: number): Promise<void> {
+async function allow(key: string, limit: number, windowSeconds = HOUR): Promise<void> {
   if ((await tries.add(key, windowSeconds)).count > limit) throw new RateLimitExceededError();
 }
 
 export async function checkInviteCreation(actorUserId: string, tenantId: string, ip: string): Promise<void> {
-  await allow(`invite:actor:${actorUserId}`, 10, 3600);
-  await allow(`invite:tenant:${tenantId}`, 50, 3600);
-  await allow(`invite:ip:${ip}`, 20, 3600);
+  await allow(`invite:actor:${actorUserId}`, 10);
+  await allow(`invite:tenant:${tenantId}`, 50);
+  await allow(`invite:ip:${ip}`, 20);
 }
 
 export const checkInviteTokenLookup = (ip: string) => allow(`invite:lookup:${ip}`, 5, 60);
 export const checkAcceptAttempts = (ip: string) => allow(`invite:accept:${ip}`, 10, 60);
 
-// 30/hr per session-id AND 30/hr per IP — both must pass. fail-CLOSED: refresh is a
-// security-sensitive credential exchange, so a Redis outage denies it (force re-login)
-// rather than letting the limiter be bypassed by disrupting Redis.
 export async function checkRefreshAttempts(sessionId: string, ip: string): Promise<void> {
-  const hour = Math.floor(Date.now() / 3600000);
-  const keys = [
-    { key: `refresh:session:${sessionId}:${hour}`, limit: 30 },
-    { key: `refresh:ip:${ip}:${hour}`, limit: 30 },
-  ];
-  for (const { key, limit } of keys) {
-    const count = await redisIncr(key);
-    if (count === null) throw new TemporaryServiceError(); // fail-CLOSED
-    if (count === 1) await redisExpire(key, 3600);
-    if (count > limit) throw new RateLimitExceededError();
-  }
+  await allow(`refresh:session:${sessionId}`, 30);
+  await allow(`refresh:ip:${ip}`, 30);
 }
 
-// 10 imports/hr per tenant, 20/hr per IP â€” fail-OPEN: a Redis outage should not
-// block all imports; the advisory lock is the correctness guard for concurrent imports.
+/** The advisory lock, not this, keeps two imports apart. */
 export async function checkImportRateLimit(tenantId: string, ip: string): Promise<void> {
-  const hour = Math.floor(Date.now() / 3600000);
-  const keys = [
-    { key: `import:tenant:${tenantId}:${hour}`, limit: 10 },
-    { key: `import:ip:${ip}:${hour}`, limit: 20 },
-  ];
-  for (const { key, limit } of keys) {
-    const count = await redisIncr(key);
-    if (count === null) return; // fail-OPEN: allow import when Redis unavailable
-    if (count === 1) await redisExpire(key, 3600);
-    if (count > limit) throw new RateLimitExceededError();
-  }
+  await allow(`import:tenant:${tenantId}`, 10);
+  await allow(`import:ip:${ip}`, 20);
 }
 
-// 50 bulk ops/hr per actor, 200/hr per tenant â€” fail-OPEN: availability control,
-// not a security primitive; a Redis outage should not block bulk operations.
 export async function checkBulkOperationLimit(actorUserId: string, tenantId: string): Promise<void> {
-  const hour = Math.floor(Date.now() / 3600000);
-  const keys = [
-    { key: `bulk:actor:${actorUserId}:${hour}`, limit: 50 },
-    { key: `bulk:tenant:${tenantId}:${hour}`, limit: 200 },
-  ];
-  for (const { key, limit } of keys) {
-    const count = await redisIncr(key);
-    if (count === null) return; // fail-OPEN: allow bulk op when Redis unavailable
-    if (count === 1) await redisExpire(key, 3600);
-    if (count > limit) throw new RateLimitExceededError();
-  }
+  await allow(`bulk:actor:${actorUserId}`, 50);
+  await allow(`bulk:tenant:${tenantId}`, 200);
 }
 
-// 5/hr per token hash — fail-CLOSED: brute-force protection on public upload endpoints.
-// Called by both upload-url and confirm-upload.
-export async function checkMandateUploadAttempts(tokenHash: string): Promise<void> {
-  const key = `mandate:upload:${tokenHash}:${Math.floor(Date.now() / 3600000)}`;
-  const count = await redisIncr(key);
-  if (count === null) throw new TemporaryServiceError();
-  if (count === 1) await redisExpire(key, 3600);
-  if (count > 5) throw new RateLimitExceededError();
-}
+/** Against guessing on the public upload page. Asking for the address and confirming the upload each count. */
+export const checkMandateUploadAttempts = (tokenHash: string) => allow(`mandate:upload:${tokenHash}`, 5);
 
 /** Opening the upload page. Counted apart from the five tries above, so that a look does not use one up. */
-export const checkUploadPageVisits = (tokenHash: string) => allow(`upload-page:${tokenHash}`, 60, 3600);
+export const checkUploadPageVisits = (tokenHash: string) => allow(`upload-page:${tokenHash}`, 60);
 
-// M3: per-user (userId scoped within tenant) cap on the two firm presign endpoints so an
-// authenticated firm user cannot request unbounded presigned PUT URLs. Generous default,
-// env-overridable (FIRM_UPLOAD_URL_CAP_PER_HOUR). fail-OPEN: this is an availability guard,
-// not a security primitive, so a Redis outage must not block legitimate firm uploads.
-export async function checkFirmUploadUrlAttempts(userId: string, tenantId: string): Promise<void> {
-  const limit = Number(process.env.FIRM_UPLOAD_URL_CAP_PER_HOUR) || 100;
-  const key = `firm-upload-url:${tenantId}:${userId}:${Math.floor(Date.now() / 3600000)}`;
-  const count = await redisIncr(key);
-  if (count === null) return; // fail-OPEN: allow presign when Redis unavailable
-  if (count === 1) await redisExpire(key, 3600);
-  if (count > limit) throw new RateLimitExceededError();
-}
+/** Upload addresses for staff, so that nobody can ask for them without end. */
+export const checkFirmUploadUrlAttempts = (userId: string, tenantId: string) =>
+  allow(`firm-upload-url:${tenantId}:${userId}`, Number(process.env.FIRM_UPLOAD_URL_CAP_PER_HOUR) || 100);
 
-// Document content reads. Counts DOCUMENT-OPENS, not requests: one PDF in a browser viewer
-// issues dozens of 206 Range requests for a single open, so a request-counting limiter would
-// 429 a legitimate user mid-document. The caller increments only when the audit dedupe key
-// MISSES (first touch of tenant:user:document in the window), so a Range storm is one count and
-// the limiter and the audit trail cannot disagree about what "one view" means.
-// Generous default, env-overridable (DOC_CONTENT_CAP_PER_HOUR). fail-OPEN: an availability
-// guard, not a security primitive \u2014 authZ is enforced per request by the route itself.
+/**
+ * Counts opened documents, not requests: a PDF viewer asks dozens of times for one document. The caller counts only when
+ * the audit writes a line too, so the two agree on what "one view" is. Both at once, because the first byte waits for it.
+ */
 export async function checkDocumentContentAttempts(userId: string, tenantId: string, ip: string): Promise<void> {
   const limit = Number(process.env.DOC_CONTENT_CAP_PER_HOUR) || 300;
-  const hour = Math.floor(Date.now() / 3600000);
-  const keys = [`doc-content:user:${tenantId}:${userId}:${hour}`, `doc-content:ip:${ip}:${hour}`];
-  // ONE Redis round trip, not two: this check runs alongside the R2 read on every first open, so
-  // whatever it takes beyond that read lands on the first byte. Awaited one after the other, the
-  // two INCRs measured 0.25-0.5 s slower than the read in prod. The TTL is set without holding the
-  // verdict (redisExpire never rejects). Both counters now count every checked open, so an open
-  // refused on the user cap also counts on the IP cap: stricter, never looser.
-  const counts = await Promise.all(keys.map((key) => redisIncr(key)));
-  counts.forEach((count, i) => { if (count === 1) void redisExpire(keys[i], 3600); });
-  // null = Redis unavailable: fail OPEN for that counter, as before.
-  if (counts.some((count) => count !== null && count > limit)) throw new RateLimitExceededError();
+  await Promise.all([allow(`doc-content:user:${tenantId}:${userId}`, limit), allow(`doc-content:ip:${ip}`, limit)]);
 }

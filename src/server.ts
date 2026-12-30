@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import app from './app';
+import { forgetOldTries } from './services/auth/RateLimitService';
 import { codesAreOn } from './services/auth/device';
 import { logger } from './utils/logger';
 import { prisma } from './db';
@@ -73,6 +74,10 @@ purgeTimer.unref();
 // ─── Mandate expiry (hourly) ────────────────────────────────────────────────
 const mandateExpiryTimer = setInterval(() => void expirePendingMandates(prisma), 60 * 60 * 1000);
 mandateExpiryTimer.unref();
+
+// ─── Counters of tries whose window has ended (hourly) ───────────────────────
+const triesTimer = setInterval(() => void forgetOldTries().catch((err) => logger.error({ err }, 'Old counters of tries were not deleted')), 60 * 60 * 1000);
+triesTimer.unref();
 
 // ─── Stale upload-staging sweep (every 6h) — backstop for abandoned uploads ──
 const stagingSweepTimer = setInterval(() => void sweepStaleStagingObjects(), 6 * 60 * 60 * 1000);

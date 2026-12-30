@@ -10,7 +10,7 @@ module.exports = {
   setupFiles: ['./tests/setup-env.js'],
   // Disconnect every PrismaClient a suite opens, after that suite — otherwise per-file
   // clients accumulate connections across the serial run and exhaust Postgres.
-  setupFilesAfterEnv: ['./tests/disconnect-clients.js'],
+  setupFilesAfterEnv: ['./tests/disconnect-clients.js', './tests/fresh-counters.js'],
   coverageDirectory: 'coverage',
   collectCoverageFrom: ['src/**/*.{ts,js}'],
   transform: {
