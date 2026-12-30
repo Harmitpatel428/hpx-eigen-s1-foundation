@@ -68,7 +68,7 @@ describe('another firm', () => {
     }
     expect(open).toEqual([]);
     expect(await state(theirs.tenantId)).toBe(before);
-  });
+  }, 60_000); // every door for every one of our people: past the 5 s default on a busy run
   it('its people cannot be named here: as Keeper, on leave, or for a component', async () => {
     const before = await state(ours.tenantId), foreign = theirs.keeper.user.id, t = ours.administrator.token;
     expect((await call('PUT', '/settings/deadlines/people', t, { keeperId: foreign, deputyId: ours.deputy.user.id, administratorId: ours.administrator.user.id })).status).toBe(404);

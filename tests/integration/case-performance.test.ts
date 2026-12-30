@@ -62,7 +62,8 @@ async function grant(tenantId: string, slugs: string[]) {
   return { id: user.id, token: await makeSession(user.id, tenantId) };
 }
 
-const ALL = ['case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume'];
+// The cases here are never handed to Process, so only someone who can open them in Documentation reaches them.
+const ALL = ['doc:view', 'doc:case:view-all', 'process:case:view-all', 'case-timeline:view', 'case-timeline:manage', 'case-stage:start', 'case-stage:complete', 'case-stage:skip', 'case-stage:reopen', 'case-stage:pause', 'case-stage:resume'];
 
 let tenantId: string, otherTenantId: string;
 let admin: { id: string; token: string }, otherAdmin: { id: string; token: string };
