@@ -1,8 +1,8 @@
 import { PrismaClient } from '@prisma/client';
 
-/** The only triggers a migration makes (20261229000000): they refuse to change, delete or empty the deadline history. */
-const GUARDS = ['deadline_history_no_change', 'deadline_history_no_truncate']
-  .map((name) => ({ name, found: `trigger ${name} on "ComponentDeadlineEvent"` }));
+/** The only triggers migrations make (20261229000000, 20270101000000): they refuse to change, delete or empty a history. */
+const GUARDS = [['deadline_history', 'ComponentDeadlineEvent'], ['component_status_history', 'ComponentStatusEvent']]
+  .flatMap(([prefix, table]) => ['no_change', 'no_truncate'].map((end) => ({ name: `${prefix}_${end}`, found: `trigger ${prefix}_${end} on "${table}"` })));
 
 /**
  * Every other trigger that is on, every rule, and every guard that is missing or off, in words. A healthy

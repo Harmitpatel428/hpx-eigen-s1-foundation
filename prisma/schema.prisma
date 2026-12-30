@@ -190,6 +190,8 @@ model Tenant {
 
   @@index([status])
   @@index([deletedAt])
+
+  componentStatusLists ComponentStatusList[]
 }
 
 // ─── Organizational Hierarchy ─────────────────────────────────────
@@ -324,6 +326,7 @@ model User {
   acceptedInvitations UserInvitation[]     @relation("AcceptedBy")
   deadlinesSet        ComponentDeadline[]
   deadlineEvents      ComponentDeadlineEvent[]
+  statusEvents        ComponentStatusEvent[]
   keeperOf            TenantSettings[]     @relation("Keeper")
   deputyOf            TenantSettings[]     @relation("Deputy")
   administratorOf     TenantSettings[]     @relation("DeadlineAdministrator")
@@ -1586,6 +1589,7 @@ model CaseTypeComponent {
   isMandatory  Boolean   @default(false)
   displayOrder Int       @default(0)
   isActive     Boolean   @default(true)
+  statusListId String?   @db.Uuid // empty = the firm's default list
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
   deletedAt    DateTime?
@@ -1594,6 +1598,7 @@ model CaseTypeComponent {
   policyComponents DocCasePolicyComponent[]
   documents        CaseTypeComponentDocument[]
   documentSources  DocCaseDocumentComponentSource[]
+  statusList       ComponentStatusList?     @relation(fields: [tenantId, statusListId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([tenantId, caseTypeId, isActive])
   @@index([deletedAt])
@@ -1708,6 +1713,11 @@ model DocCasePolicyComponent {
   round              Int       @default(1)
   // Will not be filed: a second person agreed. It is not open any more, whatever processStatus says.
   stoppedAt          DateTime?
+  // The firm's own status (empty = "Not set"). Every change raises the version, so an old window cannot save over it.
+  statusId           String?   @db.Uuid
+  statusVersion      Int       @default(1)
+  // What people see as "cycle 2". It is not round: round also rises when a component is chosen again, and never goes back.
+  claimCycle         Int       @default(1)
   createdBy          String?   @db.Uuid
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
@@ -1724,6 +1734,8 @@ model DocCasePolicyComponent {
   passedOver         ComponentPassedOver[]
   filings            ComponentFiling[]
   stops              ComponentStop[]
+  status             ComponentStatus?        @relation(fields: [tenantId, statusId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  statusEvents       ComponentStatusEvent[]
 
   @@unique([tenantId, policyAssignmentId, componentId])
   @@unique([tenantId, id])
@@ -1770,6 +1782,84 @@ model ComponentDeadlineEvent {
 
   @@index([tenantId, selectionId, createdAt])
 }
+// ─── ComponentStatusList — a firm's own statuses. Migration-only: one default for each firm, unique names, name lengths ─
+model ComponentStatusList {
+  id         String    @id @default(uuid()) @db.Uuid
+  tenantId   String    @db.Uuid
+  name       String
+  isDefault  Boolean   @default(false)
+  archivedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  tenant     Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  statuses   ComponentStatus[]
+  components CaseTypeComponent[]
+
+  @@unique([tenantId, id])
+}
+
+// ─── ComponentStatus — one status of a list. It is archived, never deleted. autoNext can only be of the same list ─
+model ComponentStatus {
+  id              String    @id @default(uuid()) @db.Uuid
+  tenantId        String    @db.Uuid
+  listId          String    @db.Uuid
+  stage           String // APPLICATION | CLAIM
+  name            String
+  displayOrder    Int
+  autoNextId      String?   @db.Uuid
+  startsNextCycle Boolean   @default(false)
+  finishes        Boolean   @default(false)
+  archivedAt      DateTime?
+  createdAt       DateTime  @default(now())
+
+  list       ComponentStatusList      @relation(fields: [tenantId, listId], references: [tenantId, id], onDelete: Cascade, onUpdate: Restrict)
+  autoNext   ComponentStatus?         @relation("AutoNext", fields: [tenantId, listId, autoNextId], references: [tenantId, listId, id], onDelete: NoAction, onUpdate: NoAction)
+  cameFrom   ComponentStatus[]        @relation("AutoNext")
+  components DocCasePolicyComponent[]
+  eventsFrom ComponentStatusEvent[]   @relation("StatusFrom")
+  eventsTo   ComponentStatusEvent[]   @relation("StatusTo")
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, listId, id])
+}
+
+// ─── ComponentStatusEvent — what happened to a component's status. The database refuses to change, delete or empty it ─
+model ComponentStatusEvent {
+  id              String    @id @default(uuid()) @db.Uuid
+  tenantId        String    @db.Uuid
+  selectionId     String    @db.Uuid
+  version         Int // the statusVersion this change led to
+  step            Int // one change can write several lines
+  kind            String // SELECTED | AUTOMATIC | CYCLE_ENDED | COMPLETED | REOPENED | CYCLE_REVERSED | RESET
+  claimCycle      Int
+  round           Int
+  fromStatusId    String?   @db.Uuid
+  toStatusId      String?   @db.Uuid
+  fromName        String? // the names as they were that day
+  toName          String?
+  // The result, of CYCLE_ENDED and COMPLETED: written before the dates close, so a later date cannot change it.
+  endedOn         DateTime? @db.Date
+  proposedDate    DateTime? @db.Date
+  actualDate      DateTime? @db.Date
+  daysLate        Int? // empty = no dates; 0 = on time
+  reason          String?
+  recordedLater   Boolean   @default(false)
+  reversesEventId String?   @db.Uuid
+  actorUserId     String    @db.Uuid
+  createdAt       DateTime  @default(now())
+
+  selection DocCasePolicyComponent @relation(fields: [tenantId, selectionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  from      ComponentStatus?       @relation("StatusFrom", fields: [tenantId, fromStatusId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  to        ComponentStatus?       @relation("StatusTo", fields: [tenantId, toStatusId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  actor     User                   @relation(fields: [tenantId, actorUserId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict)
+  reverses  ComponentStatusEvent?  @relation("Reverses", fields: [tenantId, selectionId, reversesEventId], references: [tenantId, selectionId, id], onDelete: Restrict, onUpdate: Restrict)
+  reversed  ComponentStatusEvent?  @relation("Reverses")
+
+  @@unique([tenantId, selectionId, id])
+  @@unique([tenantId, selectionId, version, step])
+  @@unique([tenantId, selectionId, reversesEventId])
+}
+
 
 /// Who holds a component and what they were asked, as last saved: `settledTo` says until when it is worked out
 /// (src/domain/holder.ts). No row: nothing has happened yet. Every change also stands in the history.

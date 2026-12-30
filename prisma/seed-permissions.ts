@@ -8,6 +8,7 @@
  *   2. For each tenant: upserts Organization Admin role with all permissions
  *   3. Assigns Organization Admin to users listed in SEED_ADMIN_EMAILS (comma-separated)
  *   4. Creates the preset roles a tenant lacks (existing roles are never changed)
+ *   4a. Gives a tenant without any component status list the default one (existing lists are never changed)
  *
  * What this does NOT do:
  *   - Does NOT assign Organization Admin to every user in the database
@@ -26,6 +27,7 @@ import { PrismaClient, ScopeType } from '@prisma/client';
 import { PermissionService } from '../src/services/permission.service';
 import { PERMISSION_COPY, missingPermissionCopy, permissionsOutsideCatalog } from './permission-copy';
 import { PRESET_ROLES, createPresetRoles } from '../src/domain/preset-roles';
+import { ensureDefaultStatusList } from '../src/domain/default-statuses';
 
 const prisma = new PrismaClient();
 const permissionService = new PermissionService(prisma);
@@ -188,6 +190,7 @@ async function main(): Promise<void> {
 
   // ── Step 3: Per tenant — upsert Organization Admin role + its permissions ─
   // DOES NOT assign any users; only configures the role definition.
+  let newLists = 0;
   for (const tenant of tenants) {
     const adminRole = await prisma.role.upsert({
       where: { tenantId_name: { tenantId: tenant.id, name: 'Organization Admin' } },
@@ -215,6 +218,9 @@ async function main(): Promise<void> {
       { maxWait: 5000, timeout: 15000 },
     );
 
+    // ── Step 4a: The default component statuses, only for a tenant that has no list ─
+    if (await prisma.$transaction((tx) => ensureDefaultStatusList(tx, tenant.id), { maxWait: 5000, timeout: 15000 })) newLists++;
+
     // ── Step 4b: Documentation Executive marker (tenant-defined role; grant only if present) ─
     // Role NAME is seed config (allowed). Documentation Executive is in the assignee pool but
     // NOT the full-queue role, so it gets lead:receive:documentation only (no doc:case:view-all).
@@ -232,6 +238,7 @@ async function main(): Promise<void> {
     }
   }
   console.info(`✓ Organization Admin role configured for ${tenants.length} tenant(s)`);
+  console.info(`✓ Step 4a: default component statuses added for ${newLists} tenant(s)`);
 
   // ── Step 4c: Report roles that assign leads without assigner visibility ────
   // lead:view:assigned-by-me arrives only with a newly created "Sales Manager" preset (Step 4).

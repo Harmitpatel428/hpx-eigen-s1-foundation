@@ -1,6 +1,7 @@
 import { PrismaClient, ScopeType, Prisma } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { createPresetRoles } from '../domain/preset-roles';
+import { ensureDefaultStatusList } from '../domain/default-statuses';
 
 /**
  * The administrative role every new organization must have exactly one of.
@@ -92,6 +93,7 @@ export class OrgInitService {
 
     // Preset roles exist from day one; the new user is assigned none of them.
     const presetRoles = await createPresetRoles(tx, tenantId, allPermissions);
+    await ensureDefaultStatusList(tx, tenantId);
 
     // 5. Assign the role to the user with ORGANIZATION scope
     await tx.userRole.create({
