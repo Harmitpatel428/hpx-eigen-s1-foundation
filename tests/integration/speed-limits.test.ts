@@ -40,6 +40,7 @@ beforeAll(async () => {
   people.docs = await w.staff(firm, DOCUMENTATION_EXECUTIVE, {}, 'OWN');
   people.process = await w.staff(firm, PRESET_ROLES['Process Executive'], {}, 'OWN');
   await fill(firm.id);
+  await w.prisma.tenantSettings.upsert({ where: { tenantId: firm.id }, create: { tenantId: firm.id, caseOperationsEngineEnabled: true }, update: { caseOperationsEngineEnabled: true } });
 }, 180_000);
 
 afterAll(async () => {
@@ -97,6 +98,7 @@ const REPLIES: Array<[who: string, path: string, limits?: { ms?: number; questio
   ['owner', '/documentation/cases?pageSize=50'], ['owner', '/documentation/cases?search=client%2077&pageSize=50'], ['owner', '/documentation/dashboard'], ['owner', '/cases/incoming'],
   ['docs', '/documentation/cases?pageSize=50'], ['docs', '/documentation/cases?search=client%2077&pageSize=50'], ['docs', '/documentation/dashboard'],
   ['owner', '/process/cases?pageSize=50'], ['owner', '/process/dashboard'], ['owner', '/process/component-counts'], ['process', '/process/cases?pageSize=50'], ['process', '/process/dashboard'], ['process', '/process/components/mine', { kb: 500 }] /* all of one person's work: the page counts and searches it itself */,
+  ['owner', '/process/components?pageSize=50'], ['owner', '/process/components?search=client%2077&sort=company&pageSize=50'], ['owner', '/process/components/tracking'], ['owner', '/process/components?state=open&pageSize=5'], ['process', '/process/components?mine=1&pageSize=50'],
   ['owner', '/invoices?limit=100'], ['owner', '/invoices?owing=true', { kb: 600 }] /* every unpaid invoice, for the payment form */, ['owner', '/payments?limit=100'], ['owner', '/opportunities'],
 ];
 

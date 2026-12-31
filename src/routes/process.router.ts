@@ -11,7 +11,7 @@ import { calendarFor, deadlinesOn } from '../services/component-deadline.service
 import { loadSafety } from '../services/component-holder.service';
 import { DeadlineCheckService, LISTS, ListName } from '../services/deadline-check.service';
 import { BoardAsk, BUCKETS as BOARD_BUCKETS, ComponentBoardService, SORTS, STATES } from '../services/component-board.service';
-import { ProcessFiltersService, readRule } from '../services/process-filters.service';
+import { listFilters, ProcessFiltersService, readRule } from '../services/process-filters.service';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { DocumentService } from '../services/document.service';
 import { checkFirmUploadUrlAttempts } from '../services/auth/RateLimitService';
@@ -202,7 +202,10 @@ export function createProcessRouter(prisma: PrismaClient): Router {
    * names: the components that can be ticked. try: what a filter would show, before it is saved. order: all ids in their new order.
    */
   const own: [method: 'get' | 'post' | 'patch' | 'put' | 'delete', path: string, run: (ctx: { tenantId: string; userId: string }, req: Request) => Promise<unknown>, status?: number][] = [
-    ['get', '/names', async ctx => (await board.names(ctx.tenantId)).filter(n => !n.off).map(({ id, name, policyName }) => ({ id, name, policyName }))],
+    ['get', '/names', async ctx => { // one that is switched off is offered only to who has ticked it, to take the tick away
+      const [names, had] = await Promise.all([board.names(ctx.tenantId), listFilters(prisma, ctx)]), ticked = new Set(had.flatMap(f => f.picks));
+      return names.filter(n => !n.off || ticked.has(n.id)).map(({ id, name, policyName }) => ({ id, name, policyName }));
+    }],
     ['post', '/try', (ctx, req) => board.tryFilter(ctx, readRule(req.body ?? {}, uuid, true), !canViewAll(req) || req.body?.mine === true)],
     ['post', '', (ctx, req) => filters.create(ctx, readRule(req.body ?? {}, uuid)), 201],
     ['put', '/order', (ctx, req) => { if (!Array.isArray(req.body?.ids)) throw new ValidationError('ids must be a list.'); return filters.order(ctx, (req.body.ids as unknown[]).map(v => uuid(v, 'Invalid filter id.'))); }],

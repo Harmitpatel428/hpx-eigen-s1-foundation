@@ -19,9 +19,9 @@ export function readRule(body: Record<string, unknown>, uuid: (v: unknown, messa
   if (typeof name !== 'string') throw new ValidationError('Enter a name.');
   if (!Array.isArray(words) || words.some(w => typeof w !== 'string')) throw new ValidationError('The words must be a list of text.');
   if (!Array.isArray(picks)) throw new ValidationError('The components must be a list.');
-  if (!draft && !clean(name)) throw new ValidationError('Enter a name.');
+  if (!draft && !alike(name)) throw new ValidationError('Enter a name.');
   const rule = { name: clean(name), words: tidyWords(words as string[]), picks: [...new Set(picks.map(p => uuid(p, 'Invalid component id.')))] };
-  if (/\u0000/.test(rule.name + rule.words.join(''))) throw new ValidationError('This text cannot be saved.');
+  if (/[\u0000\p{Surrogate}]/u.test(rule.name + rule.words.join(''))) throw new ValidationError('This text cannot be saved.');
   if (rule.name.length > MAX_FILTER_NAME) throw new ValidationError(`The name can have at most ${MAX_FILTER_NAME} characters.`);
   if (rule.words.length > MAX_WORDS || rule.words.some(w => w.length > MAX_WORD)) throw new ValidationError(`At most ${MAX_WORDS} words, each with at most ${MAX_WORD} characters.`);
   if (rule.picks.length > MAX_PICKS) throw new ValidationError(`Tick at most ${MAX_PICKS} components.`);

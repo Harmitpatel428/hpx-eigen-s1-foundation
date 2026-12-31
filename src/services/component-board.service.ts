@@ -24,8 +24,11 @@ export type BoardAsk = {
   search?: string; sort: (typeof SORTS)[number]; page: number; pageSize: number;
 };
 
-/** Where a line stands, most urgent first: 0 overdue, 1 due in 7 days, 2 nobody has it and no dates, 3 needs dates, 4 waits for the case, 5 on track, 6 over. */
-const LAST = 6, OVER = Prisma.raw(`${LAST}`), RECENT_DAYS = 30, DAY = 86_400_000;
+/**
+ * Where a line stands, most urgent first: 0 overdue, 1 due in 7 days, 2 nobody has it and no dates, 3 needs dates, 4 waits for the case, 5 on track, 6 over.
+ * In the list, 7 stands between 4 and 5: over, as all others of its case, while the case itself is not completed.
+ */
+const LAST = 6, CASE_OPEN = Prisma.raw('7'), OVER = Prisma.raw(`${LAST}`), RECENT_DAYS = 30, DAY = 86_400_000;
 /** More clients than this under one search: the database compares the names itself. */
 const MANY_NAMES = 2000;
 const BUCKET: Record<(typeof BUCKETS)[number], Prisma.Sql> = {
@@ -34,7 +37,7 @@ const BUCKET: Record<(typeof BUCKETS)[number], Prisma.Sql> = {
 };
 /** What each state means, over the columns of `live`. The list and every figure use the same words. */
 const STATE: Record<State, Prisma.Sql> = {
-  open: sql`work`, late: sql`grp = 0`, today: sql`grp = 1 AND due = day`, week: sql`grp = 1`, undated: sql`work AND due IS NULL AND "assignedTo" IS NOT NULL`, nobody: sql`work AND "assignedTo" IS NULL`,
+  open: sql`work`, late: sql`grp = 0`, today: sql`grp = 1 AND due = day`, week: sql`grp = 1`, undated: sql`work AND due IS NULL AND held`, nobody: sql`work AND NOT held`,
   blocked: sql`work AND blocked`, done: sql`grp = ${OVER} AND id IS NOT NULL`, recent: sql`recent`,
   'not-started': sql`work AND "processStatus" = 'NOT_STARTED'`, 'in-progress': sql`work AND "processStatus" = 'IN_PROGRESS'`,
 };
@@ -55,9 +58,9 @@ type Line = {
  * fifth time, for a firm of average size, and a large firm then waits many seconds. Only an id can come through here. The day and
  * the numbers below are written in too: the server works them out itself, and sent beside it they double the time of a large firm.
  */
-const firm = (tenantId: string) => {
-  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(tenantId)) throw new Error('Not the id of a firm.');
-  return Prisma.raw(`'${tenantId}'::uuid`);
+const firm = (id: string) => {
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) throw new Error('Not an id.');
+  return Prisma.raw(`'${id}'::uuid`);
 };
 
 const int = (n: number) => Prisma.raw(String(Math.trunc(n)));
@@ -77,8 +80,9 @@ export class ComponentBoardService {
   /**
    * Every component on a case that Process sees, and one line (without an id) for each case that has none. The firm is read
    * once: the list, its page and all figures are taken from these lines, so what is asked for never changes how they are read.
+   * `able`: who can do this work today. What somebody else still has, somebody who left for example, counts as held by nobody.
    */
-  private live(tenantId: string, mine: string | null) {
+  private live(tenantId: string, mine: string | null, able?: string[]) {
     const today = indiaToday(), day = Prisma.raw(`'${toKey(today)}'::date`);
     // Midnight in India, 30 days ago.
     const since = Prisma.raw(`'${new Date(today.getTime() - RECENT_DAYS * DAY - 5.5 * 3_600_000).toISOString()}'::timestamp`);
@@ -88,9 +92,10 @@ export class ComponentBoardService {
       WHERE x."tenantId" = ${firm(tenantId)} AND x."processRequirementStatus" = 'BLOCKED' AND x."deletedAt" IS NULL
     ), live AS MATERIALIZED (
       SELECT *, CASE WHEN "processStatus" = 'COMPLETED' OR state = 'COMPLETED' THEN ${OVER} WHEN NOT work THEN 4
-        WHEN due < day THEN 0 WHEN due <= day + 7 THEN 1 WHEN due IS NOT NULL THEN 5 WHEN "assignedTo" IS NULL THEN 2 ELSE 3 END AS grp
+        WHEN due < day THEN 0 WHEN due <= day + 7 THEN 1 WHEN due IS NOT NULL THEN 5 WHEN NOT held THEN 2 ELSE 3 END AS grp
       FROM (
         SELECT pc.id, pc."componentId", pc."assignedTo", pc."processStatus", pc."statusId", COALESCE(d."proposedDate", d."actualDate") AS due, ${day} AS day, b.id IS NOT NULL AS blocked,
+          ${!able ? sql`pc."assignedTo" IS NOT NULL` : able.length ? sql`COALESCE(pc."assignedTo" IN (${join(able.map(firm))}), false)` : sql`false`} AS held,
           dc.id AS "caseId", dc."leadId", dc."caseNumber", dc."caseCode", dc.status, dc."processHandoffState" AS state, dc."dueDate", dc."processHandoffAt",
           pc.id IS NOT NULL AND dc.status = 'TRANSFERRED_TO_PROCESS' AND dc."processHandoffState" = 'ACCEPTED' AND pc."processStatus" <> 'COMPLETED' AS work,
           pc."processStatus" = 'COMPLETED' AND pc."statusChangedAt" >= ${since} AS recent,
@@ -138,9 +143,11 @@ export class ComponentBoardService {
   /** Whether this person can have components at all, as for GET /process/components/mine. */
   private mayHave = async (ctx: TenantContext) => !!(await this.prisma.user.findFirst({ where: { id: ctx.userId, ...componentAssigneeWhere(ctx.tenantId) }, select: { id: true } }));
 
+  private able = async (tenantId: string) => (await this.prisma.user.findMany({ where: componentAssigneeWhere(tenantId), select: { id: true } })).map(u => u.id);
+
   async list(ctx: TenantContext, ask: BoardAsk) {
     const { tenantId } = ctx, mine = ask.mine ? ctx.userId : null;
-    const [old, names, filters, may, lists] = await Promise.all([this.keepsOldLists(tenantId), this.names(tenantId), listFilters(this.prisma, ctx), mine ? this.mayHave(ctx) : true, loadStatusLists(this.prisma, tenantId)]);
+    const [old, names, filters, may, lists, able] = await Promise.all([this.keepsOldLists(tenantId), this.names(tenantId), listFilters(this.prisma, ctx), mine ? this.mayHave(ctx) : true, loadStatusLists(this.prisma, tenantId), mine ? undefined : this.able(tenantId)]);
     if (old) return { oldLists: true as const };
     const { pageSize } = ask, own = ask.filterId === undefined ? undefined : filters.find(f => f.id === ask.filterId);
     const nothing = { rows: [], total: 0, components: 0, cases: 0, groups: {}, page: 1, pageSize };
@@ -155,15 +162,17 @@ export class ComponentBoardService {
       ...(ask.person === undefined ? [] : [ask.person === null ? sql`"assignedTo" IS NULL` : sql`"assignedTo" = ${ask.person}::uuid`]),
       ...(ask.filterId === undefined ? [] : [sql`"componentId" = ANY(${own ? [...matches(own, names)] : []}::uuid[])`]),
     ], ' AND ');
-    const urgent = sql`grp, CASE WHEN grp < ${OVER} THEN due END NULLS LAST, CASE WHEN grp = ${OVER} THEN ended END DESC NULLS LAST, "processHandoffAt" NULLS LAST, "caseId", id`;
+    // Only for who sees whole cases: the case waits for somebody to complete it.
+    const shelf = mine ? sql`grp` : sql`CASE WHEN grp = ${OVER} AND id IS NOT NULL AND status = 'TRANSFERRED_TO_PROCESS' AND state = 'ACCEPTED' AND "caseId" NOT IN (SELECT "caseId" FROM live WHERE work) THEN ${CASE_OPEN} ELSE grp END`;
+    const urgent = sql`CASE shelf WHEN ${CASE_OPEN} THEN 4.5 ELSE shelf END, CASE WHEN grp < ${OVER} THEN due END NULLS LAST, CASE WHEN grp = ${OVER} THEN ended END DESC NULLS LAST, "processHandoffAt" NULLS LAST, "caseId", id`;
     const order = { urgent, company: sql`lower(firm) NULLS LAST, ${urgent}`, person: sql`"assignedTo" IS NOT NULL, lower(who), "assignedTo", ${urgent}`, newest: sql`"processHandoffAt" DESC NULLS LAST, "caseId", ${urgent}` }[ask.sort];
     const named = { urgent: empty, newest: empty, company: sql`JOIN (SELECT id AS "firmId", company AS firm FROM "Lead" WHERE "tenantId" = ${firm(tenantId)}) f ON "firmId" = "leadId"`,
       person: sql`LEFT JOIN (SELECT id AS "whoId", concat_ws(' ', "firstName", "lastName") AS who FROM "User" WHERE "tenantId" = ${firm(tenantId)}) u ON "whoId" = "assignedTo"` }[ask.sort];
 
     const [{ groups, whole, rows, figures }] = await this.prisma.$queryRaw<[{ groups: { grp: number; n: number }[] | null; whole: { n: number; parts: number; cases: number }; rows: Line[] | null; figures: (Figures & { componentId: string })[] | null }]>`
-      WITH ${this.live(tenantId, mine)}, shown AS MATERIALIZED (SELECT * FROM live WHERE ${where}),
-      page AS (SELECT *, row_number() OVER () AS place FROM (SELECT id, "caseId", "leadId", grp FROM shown ${named} ORDER BY ${order} LIMIT ${int(pageSize)} OFFSET (SELECT least(${int(ask.page - 1)}, greatest(0, count(*) - 1) / ${int(pageSize)}) * ${int(pageSize)} FROM shown)) o)
-      SELECT (SELECT json_agg(g) FROM (SELECT grp, count(*)::int AS n FROM shown GROUP BY grp) g) AS groups,
+      WITH ${this.live(tenantId, mine, able)}, shown AS MATERIALIZED (SELECT *, ${shelf} AS shelf FROM live WHERE ${where}),
+      page AS (SELECT *, row_number() OVER () AS place FROM (SELECT id, "caseId", "leadId", shelf AS grp FROM shown ${named} ORDER BY ${order} LIMIT ${int(pageSize)} OFFSET (SELECT least(${int(ask.page - 1)}, greatest(0, count(*) - 1) / ${int(pageSize)}) * ${int(pageSize)} FROM shown)) o)
+      SELECT (SELECT json_agg(g) FROM (SELECT shelf AS grp, count(*)::int AS n FROM shown GROUP BY 1) g) AS groups,
         (SELECT row_to_json(t) FROM (SELECT count(*)::int AS n, count(id)::int AS parts, (SELECT count(*)::int FROM (SELECT DISTINCT "caseId" FROM shown) c) AS cases FROM shown) t) AS whole,
         (SELECT json_agg(f) FROM (SELECT "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL ${ask.caseId ? sql`AND "caseId" = ${ask.caseId}::uuid` : empty} GROUP BY 1) f) AS figures,
         (SELECT json_agg(r ORDER BY r.place) FROM (
@@ -208,9 +217,9 @@ export class ComponentBoardService {
   /** Open, late, due, undated, blocked and finished components: of each person, and of each component. */
   async tracking(ctx: TenantContext) {
     const { tenantId } = ctx;
-    const [old, names, figures] = await Promise.all([this.keepsOldLists(tenantId), this.names(tenantId),
-      this.prisma.$queryRaw<(Figures & { componentId: string; assignedTo: string | null })[]>`WITH ${this.live(tenantId, null)} SELECT "assignedTo", "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL GROUP BY 1, 2`]);
+    const [old, names, able] = await Promise.all([this.keepsOldLists(tenantId), this.names(tenantId), this.able(tenantId)]);
     if (old) return { oldLists: true as const };
+    const figures = await this.prisma.$queryRaw<(Figures & { componentId: string; assignedTo: string | null })[]>`WITH ${this.live(tenantId, null, able)} SELECT "assignedTo", "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL GROUP BY 1, 2`;
     const people = await loadComponentAssignees(this.prisma, tenantId, figures.map(f => f.assignedTo).filter((x): x is string => !!x)), nameOf = new Map(names.map(n => [n.id, n]));
     const by = <K extends string | null>(key: (f: (typeof figures)[number]) => K) => {
       const of = new Map<K, Figures[]>();

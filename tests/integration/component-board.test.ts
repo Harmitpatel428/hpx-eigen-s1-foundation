@@ -111,6 +111,27 @@ describe('the list', () => {
   });
 });
 
+describe('nothing is forgotten', () => {
+  const row = async (id: string, q = '') => (await board(`?pageSize=100${q}`)).rows.find((r: Row) => r.selectionId === id);
+  it('a case with every component finished, but not itself completed, stands before the ones on track, until it is completed', async () => {
+    const c = await addCase('Zz Finished', [{ of: 'Interest', done: 1 }, { of: 'PCC', done: 2 }]), d = await board('?pageSize=100');
+    const at = (g: number) => d.rows.findIndex((r: Row) => r.group === g);
+    expect([d.groups[7], (await row(c.sels[0])).group]).toEqual([2, 7]); expect(at(4)).toBeLessThan(at(7)); expect(at(7)).toBeLessThan(at(5));
+    expect((await board('?state=done')).total).toBe(d.counts.done);
+    await prisma.docCasePolicyComponent.update({ where: { id: c.sels[0] }, data: { processStatus: 'IN_PROGRESS' } }); expect((await row(c.sels[1])).group).toBe(6);
+    await prisma.docCasePolicyComponent.update({ where: { id: c.sels[0] }, data: { processStatus: 'COMPLETED' } }); await prisma.docCase.update({ where: { id: c.id }, data: { processHandoffState: 'COMPLETED' } }); expect((await row(c.sels[1])).group).toBe(6);
+    await prisma.docCase.update({ where: { id: c.id }, data: { deletedAt: new Date() } });
+  });
+  it('what somebody who left still has counts as unassigned, everywhere alike', async () => {
+    const was = (await board()).counts, id = w.execB.user.id, held = (await board(`?state=open&person=${id}`)).total;
+    await prisma.user.update({ where: { id }, data: { status: 'SUSPENDED' } });
+    try {
+      const d = await board('?state=nobody'), t = (await get('/components/tracking', w.manager.token)).body.data;
+      expect(held).toBeGreaterThan(0); expect([d.total, d.counts.nobody, t.total.nobody]).toEqual(Array(3).fill(was.nobody + held)); expect(d.rows.filter((r: { assignee?: { left?: true } }) => r.assignee?.left)).toHaveLength(held);
+    } finally { await prisma.user.update({ where: { id }, data: { status: 'ACTIVE' } }); }
+  });
+});
+
 describe('who sees what', () => {
   it('staff get their own components only, whatever they ask for', async () => {
     const own = await board('', w.execB.token);
@@ -175,7 +196,7 @@ describe('own filters', () => {
     expect(await ask({ name: 'x', words: ['interest', 'pcc'] }, w.execB.token)).toEqual({ components: 1, cases: 1, names: ['PCC'] });
   });
   it('blank, double and too long names, unknown ticks and more than 30 are refused in words', async () => {
-    for (const [body, status, words] of [[{ name: '  ' }, 400, 'Enter a name.'], [{}, 400, 'Enter a name.'], [{ name: 'hARMIT  ' }, 409, 'already have'], [{ name: 'x'.repeat(41) }, 400, '40'], [{ name: 'a', words: 'b' }, 400, 'list'], [{ name: 'a\u0000b' }, 400, 'cannot'], [{ name: 'a', picks: ['1'] }, 400, 'Invalid'], [{ name: 'a', picks: [w.selA] }, 400, 'not there']] as [object, number, string][]) {
+    for (const [body, status, words] of [[{ name: '  ' }, 400, 'Enter a name.'], [{}, 400, 'Enter a name.'], [{ name: 'hARMIT  ' }, 409, 'already have'], [{ name: 'x'.repeat(41) }, 400, '40'], [{ name: 'a', words: 'b' }, 400, 'list'], [{ name: 'a\u0000b' }, 400, 'cannot'], [{ name: '\ud800x' }, 400, 'cannot'], [{ name: '\u200b\u200d' }, 400, 'Enter a name.'], [{ name: 'Har\u200bmit' }, 409, 'already have'], [{ name: 'Har\u200dmit' }, 409, 'already have'], [{ name: 'a', picks: ['1'] }, 400, 'Invalid'], [{ name: 'a', picks: [w.selA] }, 400, 'not there']] as [object, number, string][]) {
       const r = await make(body); expect([body, r.status]).toEqual([body, status]); expect(r.body.message).toContain(words);
     }
     const u = await mkUser(w.tenantId, EXEC_PERMS);
