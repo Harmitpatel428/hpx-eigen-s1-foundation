@@ -127,13 +127,19 @@ export class ComponentBoardService {
     ], ' OR ')})`;
   }
 
+  /** A firm without the work on components, or with the old deadline rules, has its own lists. */
+  private async keepsOldLists(tenantId: string) {
+    const s = await this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { caseOperationsEngineEnabled: true, deadlinesSince: true } });
+    return !s?.caseOperationsEngineEnabled || (extras.on && !!s.deadlinesSince);
+  }
+
   /** Whether this person can have components at all, as for GET /process/components/mine. */
   private mayHave = async (ctx: TenantContext) => !!(await this.prisma.user.findFirst({ where: { id: ctx.userId, ...componentAssigneeWhere(ctx.tenantId) }, select: { id: true } }));
 
   async list(ctx: TenantContext, ask: BoardAsk) {
-    if (extras.on) return { oldRules: true as const }; // that way of working has its own lists
     const { tenantId } = ctx, mine = ask.mine ? ctx.userId : null;
-    const [names, filters, may, lists] = await Promise.all([this.names(tenantId), listFilters(this.prisma, ctx), mine ? this.mayHave(ctx) : true, loadStatusLists(this.prisma, tenantId)]);
+    const [old, names, filters, may, lists] = await Promise.all([this.keepsOldLists(tenantId), this.names(tenantId), listFilters(this.prisma, ctx), mine ? this.mayHave(ctx) : true, loadStatusLists(this.prisma, tenantId)]);
+    if (old) return { oldLists: true as const };
     const { page, pageSize } = ask, own = ask.filterId === undefined ? undefined : filters.find(f => f.id === ask.filterId);
     const nothing = { rows: [], total: 0, components: 0, cases: 0, groups: {}, page, pageSize };
     if (!may) return { ...nothing, counts: NONE, filters: filters.map(f => ({ ...f, count: 0 })) };
@@ -157,7 +163,7 @@ export class ComponentBoardService {
       page AS (SELECT *, row_number() OVER () AS place FROM (SELECT id, "caseId", "leadId", grp FROM shown ${named} ORDER BY ${order} LIMIT ${Prisma.raw(String(Number(pageSize)))} OFFSET ${Prisma.raw(String((page - 1) * pageSize))}) o)
       SELECT (SELECT json_agg(g) FROM (SELECT grp, count(*)::int AS n FROM shown GROUP BY grp) g) AS groups,
         (SELECT row_to_json(t) FROM (SELECT count(*)::int AS n, count(id)::int AS parts, (SELECT count(*)::int FROM (SELECT DISTINCT "caseId" FROM shown) c) AS cases FROM shown) t) AS whole,
-        (SELECT json_agg(f) FROM (SELECT "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL GROUP BY 1) f) AS figures,
+        (SELECT json_agg(f) FROM (SELECT "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL ${ask.caseId ? sql`AND "caseId" = ${ask.caseId}::uuid` : empty} GROUP BY 1) f) AS figures,
         (SELECT json_agg(r ORDER BY r.place) FROM (
           SELECT p.id, p."caseId", p.grp, p.place, pc."componentId", pc."assignedTo", pc."processStatus", pc."statusId", pc."statusVersion", pc."claimCycle", pc."statusChangedAt", d."proposedDate", d."actualDate", d.version,
             dc."caseNumber", dc.status, dc."processHandoffState", dc."processAssignedTo" AS owner, l.company, l."firstName", l."lastName", (
@@ -198,10 +204,10 @@ export class ComponentBoardService {
 
   /** Open, late, due, undated, blocked and finished components: of each person, and of each component. */
   async tracking(ctx: TenantContext) {
-    if (extras.on) return { oldRules: true as const };
     const { tenantId } = ctx;
-    const [names, figures] = await Promise.all([this.names(tenantId),
+    const [old, names, figures] = await Promise.all([this.keepsOldLists(tenantId), this.names(tenantId),
       this.prisma.$queryRaw<(Figures & { componentId: string; assignedTo: string | null })[]>`WITH ${this.live(tenantId, null)} SELECT "assignedTo", "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL GROUP BY 1, 2`]);
+    if (old) return { oldLists: true as const };
     const people = await loadComponentAssignees(this.prisma, tenantId, figures.map(f => f.assignedTo).filter((x): x is string => !!x)), nameOf = new Map(names.map(n => [n.id, n]));
     const by = <K extends string | null>(key: (f: (typeof figures)[number]) => K) => {
       const of = new Map<K, Figures[]>();

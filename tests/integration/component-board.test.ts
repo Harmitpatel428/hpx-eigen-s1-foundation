@@ -31,6 +31,7 @@ beforeAll(async () => {
   w = await seedWorld(); other = await seedWorld();
   const setUp = async (world: W) => {
     await prisma.$transaction(tx => ensureDefaultStatusList(tx, world.tenantId));
+    await prisma.tenantSettings.upsert({ where: { tenantId: world.tenantId }, create: { tenantId: world.tenantId, caseOperationsEngineEnabled: true }, update: { caseOperationsEngineEnabled: true } });
     await prisma.docCase.updateMany({ where: { tenantId: world.tenantId }, data: { deletedAt: new Date() } });
     await prisma.user.update({ where: { id: world.execA.user.id }, data: { firstName: 'Ravi', lastName: 'Kumar' } });
     await prisma.user.update({ where: { id: world.execB.user.id }, data: { firstName: 'Priya', lastName: 'Nair' } });
@@ -89,7 +90,7 @@ describe('the list', () => {
     expect((await board('?bucket=processing&state=late')).total).toBe(2);
     expect((await board(`?person=${w.execB.user.id}&state=week`)).total).toBe(2);
     expect((await board(`?person=none&state=open`)).total).toBe(2);
-    expect((await board(`?caseId=${mafia.id}`)).total).toBe(3);
+    expect(await board(`?caseId=${mafia.id}`)).toMatchObject({ total: 3, counts: { n: 3, late: 1 } });
   });
 
   it.each([['mafia', 3], ['nisha mehta', 14], ['ravi kumar', 7], ['PCC', 4], ['capital subsidy', 1], ['textile', 4], ['100%', 4], ['%', 4], ['_', 0], ["o'x", 0], ['\\', 0], ['zz', 0]])('search %j finds %i', async (q, n) => {
@@ -210,7 +211,12 @@ describe('own filters', () => {
   });
 });
 
-it('a firm that runs the old deadline rules keeps its own lists', async () => {
-  extras.on = true;
-  try { expect(await board()).toEqual({ oldRules: true }); } finally { extras.on = false; }
+it('a firm without the work on components, or with the old deadline rules, keeps its own lists', async () => {
+  const set = (data: object) => prisma.tenantSettings.update({ where: { tenantId: other.tenantId }, data });
+  await set({ caseOperationsEngineEnabled: false });
+  expect(await board('', other.manager.token)).toEqual({ oldLists: true });
+  expect((await get('/components/tracking', other.manager.token)).body.data).toEqual({ oldLists: true });
+  await set({ caseOperationsEngineEnabled: true });
+  extras.on = true; // switched on for the server, but this firm never had them
+  try { expect((await board('', other.manager.token)).total).toBe(1); } finally { extras.on = false; }
 });
