@@ -343,6 +343,7 @@ model User {
   awaySet             UserAway[]           @relation("AwaySetBy")
   yearsConfirmed      HolidayYear[]
   dayChecks           DeadlineDayCheck[]
+  processFilters      ProcessFilter[]
 
   @@unique([tenantId, email])
   @@unique([tenantId, id]) // so that another table can point at a person of its own firm only
@@ -1599,7 +1600,9 @@ model CaseTypeComponent {
   documents        CaseTypeComponentDocument[]
   documentSources  DocCaseDocumentComponentSource[]
   statusList       ComponentStatusList?     @relation(fields: [tenantId, statusListId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  filterPicks      ProcessFilterPick[]
 
+  @@unique([tenantId, id])
   @@index([tenantId, caseTypeId, isActive])
   @@index([deletedAt])
 }
@@ -2931,4 +2934,35 @@ model StagePerformanceSummary {
 
   @@unique([tenantId, caseTypeId, stageKey])
   @@index([tenantId, stageKey])
+}
+
+// ─── A person's own filters over components (Process) ─────────────────
+// Only its owner sees it. It holds words and ticked components, never a client.
+model ProcessFilter {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  userId    String   @db.Uuid
+  name      String
+  nameKey   String   // the name without capitals: a person has each name once
+  words     String[]
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  user  User                @relation(fields: [tenantId, userId], references: [tenantId, id], onDelete: Cascade, onUpdate: Restrict)
+  picks ProcessFilterPick[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, userId, nameKey])
+}
+
+model ProcessFilterPick {
+  tenantId    String @db.Uuid
+  filterId    String @db.Uuid
+  componentId String @db.Uuid
+
+  filter    ProcessFilter     @relation(fields: [tenantId, filterId], references: [tenantId, id], onDelete: Cascade, onUpdate: Restrict)
+  component CaseTypeComponent @relation(fields: [tenantId, componentId], references: [tenantId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([filterId, componentId])
+  @@index([tenantId, componentId])
 }

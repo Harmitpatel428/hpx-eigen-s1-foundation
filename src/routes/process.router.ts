@@ -10,6 +10,8 @@ import type { ComponentAction } from '../domain/component-status';
 import { calendarFor, deadlinesOn } from '../services/component-deadline.service';
 import { loadSafety } from '../services/component-holder.service';
 import { DeadlineCheckService, LISTS, ListName } from '../services/deadline-check.service';
+import { BoardAsk, BUCKETS as BOARD_BUCKETS, ComponentBoardService, SORTS, STATES } from '../services/component-board.service';
+import { ProcessFiltersService, readRule } from '../services/process-filters.service';
 import { ProcessReportsService } from '../services/process-reports.service';
 import { DocumentService } from '../services/document.service';
 import { checkFirmUploadUrlAttempts } from '../services/auth/RateLimitService';
@@ -69,6 +71,8 @@ export function createProcessRouter(prisma: PrismaClient): Router {
   const files = new DocumentService(prisma);
   const filings = new ComponentFilingService(prisma);
   const deadlines = new DeadlineCheckService(prisma);
+  const board = new ComponentBoardService(prisma);
+  const filters = new ProcessFiltersService(prisma);
 
   /**
    * GET /api/v1/process/cases — Process case queue (the three Process statuses).
@@ -158,6 +162,61 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         res.json({ success: true, data: await svc.assign({ tenantId, userId }, caseId, assignee) });
       } catch (err) { next(err); }
     });
+
+  /**
+   * GET /api/v1/process/components: one line for each component, the most urgent first, with the figures beside the list.
+   * Query, all optional: mine=1, bucket, state, filterId, person (an id, or none), componentId, caseId, search, sort, page, pageSize.
+   * Without process:case:view-all it is always the caller's own components, whatever is asked.
+   */
+  const one = <T extends string>(v: unknown, of: readonly T[], what: string): T | undefined => {
+    if (v === undefined || v === '') return undefined;
+    if (!of.includes(v as T)) throw new ValidationError(`Invalid ${what}.`);
+    return v as T;
+  };
+  router.get('/components', authMiddleware, permissionMiddleware('process:view'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user, q = req.query, id = (v: unknown, what: string) => (v === undefined || v === '' ? undefined : uuid(v, `Invalid ${what}.`));
+        const search = text(q.search, 'search')?.trim();
+        if (search && (search.length > 200 || search.includes('\0'))) throw new ValidationError('Search for at most 200 characters.');
+        const ask: BoardAsk = {
+          mine: !canViewAll(req) || q.mine === '1', bucket: one(q.bucket, BOARD_BUCKETS, 'bucket'), state: one(q.state, STATES, 'state'), filterId: id(q.filterId, 'filter id'),
+          person: q.person === 'none' ? null : id(q.person, 'person'), componentId: id(q.componentId, 'component id'), caseId: id(q.caseId, 'case id'),
+          search: search || undefined, sort: one(q.sort, SORTS, 'sort') ?? 'urgent', page: pageOf(q.page), pageSize: pageSizeOf(q.pageSize),
+        };
+        res.json({ success: true, data: await board.list({ tenantId, userId }, ask) });
+      } catch (err) { next(err); }
+    });
+
+  /** GET /api/v1/process/components/tracking: how the work stands, by person and by component. View-all only. */
+  router.get('/components/tracking', authMiddleware, permissionMiddleware('process:view'), permissionMiddleware('process:case:view-all'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.json({ success: true, data: await board.tracking({ tenantId, userId }) });
+      } catch (err) { next(err); }
+    });
+
+  /**
+   * /api/v1/process/filters: the caller's own filters over components. Another person's, or another firm's, reads as not there.
+   * names: the components that can be ticked. try: what a filter would show, before it is saved. order: all ids in their new order.
+   */
+  const own: [method: 'get' | 'post' | 'patch' | 'put' | 'delete', path: string, run: (ctx: { tenantId: string; userId: string }, req: Request) => Promise<unknown>, status?: number][] = [
+    ['get', '/names', async ctx => (await board.names(ctx.tenantId)).filter(n => !n.off).map(({ id, name, policyName }) => ({ id, name, policyName }))],
+    ['post', '/try', (ctx, req) => board.tryFilter(ctx, readRule(req.body ?? {}, uuid, true), !canViewAll(req) || req.body?.mine === true)],
+    ['post', '', (ctx, req) => filters.create(ctx, readRule(req.body ?? {}, uuid)), 201],
+    ['put', '/order', (ctx, req) => { if (!Array.isArray(req.body?.ids)) throw new ValidationError('ids must be a list.'); return filters.order(ctx, (req.body.ids as unknown[]).map(v => uuid(v, 'Invalid filter id.'))); }],
+    ['patch', '/:id', (ctx, req) => filters.update(ctx, uuid(req.params.id, 'Invalid filter id.'), readRule(req.body ?? {}, uuid))],
+    ['delete', '/:id', (ctx, req) => filters.remove(ctx, uuid(req.params.id, 'Invalid filter id.'))],
+  ];
+  for (const [method, path, run, status = 200] of own) {
+    router[method](`/filters${path}`, authMiddleware, permissionMiddleware('process:view'), async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { tenantId, userId } = (req as AuthenticatedRequest).user;
+        res.status(status).json({ success: true, data: await run({ tenantId, userId }, req) });
+      } catch (err) { next(err); }
+    });
+  }
 
   /** GET /api/v1/process/components/mine — the caller's assigned components (Window or Frozen). */
   router.get('/components/mine', authMiddleware, permissionMiddleware('process:view'),
