@@ -60,6 +60,8 @@ const firm = (tenantId: string) => {
   return Prisma.raw(`'${tenantId}'::uuid`);
 };
 
+const int = (n: number) => Prisma.raw(String(Math.trunc(n)));
+
 export class ComponentBoardService {
   constructor(private readonly prisma: PrismaClient) {}
 
@@ -140,8 +142,8 @@ export class ComponentBoardService {
     const { tenantId } = ctx, mine = ask.mine ? ctx.userId : null;
     const [old, names, filters, may, lists] = await Promise.all([this.keepsOldLists(tenantId), this.names(tenantId), listFilters(this.prisma, ctx), mine ? this.mayHave(ctx) : true, loadStatusLists(this.prisma, tenantId)]);
     if (old) return { oldLists: true as const };
-    const { page, pageSize } = ask, own = ask.filterId === undefined ? undefined : filters.find(f => f.id === ask.filterId);
-    const nothing = { rows: [], total: 0, components: 0, cases: 0, groups: {}, page, pageSize };
+    const { pageSize } = ask, own = ask.filterId === undefined ? undefined : filters.find(f => f.id === ask.filterId);
+    const nothing = { rows: [], total: 0, components: 0, cases: 0, groups: {}, page: 1, pageSize };
     if (!may) return { ...nothing, counts: NONE, filters: filters.map(f => ({ ...f, count: 0 })) };
 
     const found = ask.search ? await this.searched(tenantId, ask.search, names) : null;
@@ -160,7 +162,7 @@ export class ComponentBoardService {
 
     const [{ groups, whole, rows, figures }] = await this.prisma.$queryRaw<[{ groups: { grp: number; n: number }[] | null; whole: { n: number; parts: number; cases: number }; rows: Line[] | null; figures: (Figures & { componentId: string })[] | null }]>`
       WITH ${this.live(tenantId, mine)}, shown AS MATERIALIZED (SELECT * FROM live WHERE ${where}),
-      page AS (SELECT *, row_number() OVER () AS place FROM (SELECT id, "caseId", "leadId", grp FROM shown ${named} ORDER BY ${order} LIMIT ${Prisma.raw(String(Number(pageSize)))} OFFSET ${Prisma.raw(String((page - 1) * pageSize))}) o)
+      page AS (SELECT *, row_number() OVER () AS place FROM (SELECT id, "caseId", "leadId", grp FROM shown ${named} ORDER BY ${order} LIMIT ${int(pageSize)} OFFSET (SELECT least(${int(ask.page - 1)}, greatest(0, count(*) - 1) / ${int(pageSize)}) * ${int(pageSize)} FROM shown)) o)
       SELECT (SELECT json_agg(g) FROM (SELECT grp, count(*)::int AS n FROM shown GROUP BY grp) g) AS groups,
         (SELECT row_to_json(t) FROM (SELECT count(*)::int AS n, count(id)::int AS parts, (SELECT count(*)::int FROM (SELECT DISTINCT "caseId" FROM shown) c) AS cases FROM shown) t) AS whole,
         (SELECT json_agg(f) FROM (SELECT "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL ${ask.caseId ? sql`AND "caseId" = ${ask.caseId}::uuid` : empty} GROUP BY 1) f) AS figures,
@@ -174,6 +176,7 @@ export class ComponentBoardService {
           JOIN "Lead" l ON l.id = p."leadId" AND l."tenantId" = ${firm(tenantId)}
           LEFT JOIN "DocCasePolicyComponent" pc ON pc.id = p.id AND pc."tenantId" = ${firm(tenantId)}
           LEFT JOIN "ComponentDeadline" d ON d."selectionId" = p.id AND d."tenantId" = ${firm(tenantId)} AND d."closedAt" IS NULL) r) AS rows`;
+    const page = Math.min(ask.page, Math.max(1, Math.ceil(whole.n / pageSize))); // a page that is gone shows the last one
     const lines = rows ?? [], each = figures ?? [];
     const parts = lines.filter((r): r is Line & { id: string; componentId: string; processStatus: ComponentProcessStatus } => !!r.id);
     const [people, results] = await Promise.all([

@@ -80,7 +80,7 @@ describe('the list', () => {
     }
     const byFirm = (await board('?sort=company')).rows.map((r: Row) => r.case.company.toLowerCase());
     expect(byFirm).toEqual([...byFirm].sort());
-    const past = await board('?page=9'); expect([past.rows.length, past.total]).toEqual([0, 14]);
+    const past = await board('?page=9&pageSize=4'); expect([past.page, past.rows.length, past.total]).toEqual([4, 2, 14]);
   });
 
   it('a figure is what its list shows', async () => {
