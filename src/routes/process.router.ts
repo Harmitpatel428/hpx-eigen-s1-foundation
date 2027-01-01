@@ -165,13 +165,19 @@ export function createProcessRouter(prisma: PrismaClient): Router {
 
   /**
    * GET /api/v1/process/components: one line for each component, the most urgent first, with the figures beside the list.
-   * Query, all optional: mine=1, bucket, state, filterId, person (an id, or none), componentId, caseId, search, sort, page, pageSize.
+   * Query, all optional: mine=1, bucket, state, filterId, person (an id, or none), componentId, caseId, search, sort, page, pageSize,
+   * folded (sections to count but not list, as in folded=4,6).
    * Without process:case:view-all it is always the caller's own components, whatever is asked.
    */
   const one = <T extends string>(v: unknown, of: readonly T[], what: string): T | undefined => {
     if (v === undefined || v === '') return undefined;
     if (!of.includes(v as T)) throw new ValidationError(`Invalid ${what}.`);
     return v as T;
+  };
+  const foldedOf = (v: unknown): number[] | undefined => {
+    if (v === undefined || v === '') return undefined;
+    if (typeof v !== 'string' || !/^[0-7](,[0-7]){0,7}$/.test(v)) throw new ValidationError('Invalid folded sections.');
+    return v.split(',').map(Number);
   };
   router.get('/components', authMiddleware, permissionMiddleware('process:view'),
     async (req: Request, res: Response, next: NextFunction) => {
@@ -182,7 +188,7 @@ export function createProcessRouter(prisma: PrismaClient): Router {
         const ask: BoardAsk = {
           mine: !canViewAll(req) || q.mine === '1', bucket: one(q.bucket, BOARD_BUCKETS, 'bucket'), state: one(q.state, STATES, 'state'), filterId: id(q.filterId, 'filter id'),
           person: q.person === 'none' ? null : id(q.person, 'person'), componentId: id(q.componentId, 'component id'), caseId: id(q.caseId, 'case id'),
-          search: search || undefined, sort: one(q.sort, SORTS, 'sort') ?? 'urgent', page: pageOf(q.page), pageSize: pageSizeOf(q.pageSize),
+          search: search || undefined, sort: one(q.sort, SORTS, 'sort') ?? 'urgent', page: pageOf(q.page), pageSize: pageSizeOf(q.pageSize), folded: foldedOf(q.folded),
         };
         res.json({ success: true, data: await board.list({ tenantId, userId }, ask) });
       } catch (err) { next(err); }

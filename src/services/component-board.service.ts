@@ -22,6 +22,8 @@ export type BoardAsk = {
   mine: boolean;
   bucket?: (typeof BUCKETS)[number]; state?: State; filterId?: string; /** null: nobody has it. */ person?: string | null; componentId?: string; caseId?: string;
   search?: string; sort: (typeof SORTS)[number]; page: number; pageSize: number;
+  /** Sections (`group`) somebody has folded: counted in every figure, but without lines, so that a page stays full. */
+  folded?: number[];
 };
 
 /**
@@ -169,11 +171,13 @@ export class ComponentBoardService {
     const named = { urgent: empty, newest: empty, company: sql`JOIN (SELECT id AS "firmId", company AS firm FROM "Lead" WHERE "tenantId" = ${firm(tenantId)}) f ON "firmId" = "leadId"`,
       person: sql`LEFT JOIN (SELECT id AS "whoId", concat_ws(' ', "firstName", "lastName") AS who FROM "User" WHERE "tenantId" = ${firm(tenantId)}) u ON "whoId" = "assignedTo"` }[ask.sort];
 
-    const [{ groups, whole, rows, figures }] = await this.prisma.$queryRaw<[{ groups: { grp: number; n: number }[] | null; whole: { n: number; parts: number; cases: number }; rows: Line[] | null; figures: (Figures & { componentId: string })[] | null }]>`
+    const open = ask.folded?.length ? sql`shelf NOT IN (${join(ask.folded.map(int))})` : sql`true`;
+
+    const [{ groups, whole, rows, figures }] = await this.prisma.$queryRaw<[{ groups: { grp: number; n: number }[] | null; whole: { n: number; open: number; parts: number; cases: number }; rows: Line[] | null; figures: (Figures & { componentId: string })[] | null }]>`
       WITH ${this.live(tenantId, mine, able)}, shown AS MATERIALIZED (SELECT *, ${shelf} AS shelf FROM live WHERE ${where}),
-      page AS (SELECT *, row_number() OVER () AS place FROM (SELECT id, "caseId", "leadId", shelf AS grp FROM shown ${named} ORDER BY ${order} LIMIT ${int(pageSize)} OFFSET (SELECT least(${int(ask.page - 1)}, greatest(0, count(*) - 1) / ${int(pageSize)}) * ${int(pageSize)} FROM shown)) o)
+      page AS (SELECT *, row_number() OVER () AS place FROM (SELECT id, "caseId", "leadId", shelf AS grp FROM shown ${named} WHERE ${open} ORDER BY ${order} LIMIT ${int(pageSize)} OFFSET (SELECT least(${int(ask.page - 1)}, greatest(0, count(*) - 1) / ${int(pageSize)}) * ${int(pageSize)} FROM shown WHERE ${open})) o)
       SELECT (SELECT json_agg(g) FROM (SELECT shelf AS grp, count(*)::int AS n FROM shown GROUP BY 1) g) AS groups,
-        (SELECT row_to_json(t) FROM (SELECT count(*)::int AS n, count(id)::int AS parts, (SELECT count(*)::int FROM (SELECT DISTINCT "caseId" FROM shown) c) AS cases FROM shown) t) AS whole,
+        (SELECT row_to_json(t) FROM (SELECT count(*)::int AS n, count(*) FILTER (WHERE ${open})::int AS open, count(id)::int AS parts, (SELECT count(*)::int FROM (SELECT DISTINCT "caseId" FROM shown) c) AS cases FROM shown) t) AS whole,
         (SELECT json_agg(f) FROM (SELECT "componentId", ${FIGURES} FROM live WHERE id IS NOT NULL ${ask.caseId ? sql`AND "caseId" = ${ask.caseId}::uuid` : empty} GROUP BY 1) f) AS figures,
         (SELECT json_agg(r ORDER BY r.place) FROM (
           SELECT p.id, p."caseId", p.grp, p.place, pc."componentId", pc."assignedTo", pc."processStatus", pc."statusId", pc."statusVersion", pc."claimCycle", pc."statusChangedAt", d."proposedDate", d."actualDate", d.version,
@@ -185,7 +189,7 @@ export class ComponentBoardService {
           JOIN "Lead" l ON l.id = p."leadId" AND l."tenantId" = ${firm(tenantId)}
           LEFT JOIN "DocCasePolicyComponent" pc ON pc.id = p.id AND pc."tenantId" = ${firm(tenantId)}
           LEFT JOIN "ComponentDeadline" d ON d."selectionId" = p.id AND d."tenantId" = ${firm(tenantId)} AND d."closedAt" IS NULL) r) AS rows`;
-    const page = Math.min(ask.page, Math.max(1, Math.ceil(whole.n / pageSize))); // a page that is gone shows the last one
+    const page = Math.min(ask.page, Math.max(1, Math.ceil(whole.open / pageSize))); // a page that is gone shows the last one
     const lines = rows ?? [], each = figures ?? [];
     const parts = lines.filter((r): r is Line & { id: string; componentId: string; processStatus: ComponentProcessStatus } => !!r.id);
     const [people, results] = await Promise.all([

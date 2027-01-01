@@ -83,6 +83,17 @@ describe('the list', () => {
     const past = await board('?page=9&pageSize=4'); expect([past.page, past.rows.length, past.total]).toEqual([4, 2, 14]);
   });
 
+  it('folded sections are counted, but their lines take no room on any page', async () => {
+    const whole = await board('?pageSize=100'), figures = ({ total, components, cases, groups, counts }: Record<string, unknown>) => ({ total, components, cases, groups, counts });
+    for (const folded of [[1], [4, 6], [0, 1, 2, 3, 4, 5, 6, 7]]) {
+      const want = whole.rows.filter((r: Row) => !folded.includes(r.group)), got: Row[] = [], last = Math.max(1, Math.ceil(want.length / 3));
+      for (let page = 1; page <= last; page++) { const d = await board(`?folded=${folded}&pageSize=3&page=${page}`); expect(figures(d)).toEqual(figures(whole)); expect(d.page).toBe(page); if (page < last) expect(d.rows).toHaveLength(3); got.push(...d.rows); }
+      expect([folded, got]).toEqual([folded, want]); expect((await board(`?folded=${folded}&pageSize=3&page=9`)).page).toBe(last);
+    }
+    expect(said(await board('?folded=1', w.execB.token))).toEqual([]);
+    expect(await board('?folded=')).toEqual(await board());
+  });
+
   it('a figure is what its list shows', async () => {
     const { counts } = await board();
     for (const s of ['open', 'late', 'today', 'week', 'undated', 'nobody', 'blocked', 'done', 'recent']) expect([s, (await board(`?state=${s}`)).total]).toEqual([s, counts[s]]);
@@ -98,7 +109,7 @@ describe('the list', () => {
   });
 
   it('unusable questions are refused in words', async () => {
-    for (const q of ['state=x', 'bucket=late-components', 'sort=x', 'person=1', 'caseId=x', 'filterId=1', 'search=a&search=b', `search=${'x'.repeat(201)}`, 'search=%00']) expect([q, (await get(`/components?${q}`, w.manager.token)).status]).toEqual([q, 400]);
+    for (const q of ['state=x', 'bucket=late-components', 'sort=x', 'person=1', 'folded=8', 'folded=1,', 'folded=1;2', 'folded=1&folded=2', 'caseId=x', 'filterId=1', 'search=a&search=b', `search=${'x'.repeat(201)}`, 'search=%00']) expect([q, (await get(`/components?${q}`, w.manager.token)).status]).toEqual([q, 400]);
   });
 
   it('completing or reassigning one changes nothing on the others of its company', async () => {
