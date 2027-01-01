@@ -212,7 +212,7 @@ export class ComponentBoardService {
           } : { owner: person(people, r.owner) }),
         };
       }),
-      total: whole.n, components: whole.parts, cases: whole.cases, groups: Object.fromEntries((groups ?? []).map(g => [g.grp, g.n])), page, pageSize,
+      total: whole.n, components: whole.parts, cases: whole.cases, groups: Object.fromEntries((groups ?? []).map(g => [g.grp, g.n])), page, pageSize, ...(ask.folded && { folded: ask.folded }),
       counts: add(each),
       filters: this.counted(filters, names, each, !!mine),
     };
